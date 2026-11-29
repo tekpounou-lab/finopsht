@@ -617,7 +617,8 @@ export function getAdminFirestore(): Firestore {
       cachedWifFirestore = new CloudFirestore({
         projectId: cachedResolvedConfig.projectId,
         databaseId: dbId,
-        auth: googleAuth
+        auth: googleAuth,
+        authClient: cachedResolvedConfig.wifAuthClient
       }) as unknown as Firestore;
     }
     return cachedWifFirestore;

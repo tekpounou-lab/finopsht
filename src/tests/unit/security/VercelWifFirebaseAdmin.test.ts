@@ -259,6 +259,54 @@ describe("FINOPS P0 — Vercel OIDC / Google WIF Firebase Admin Suite", () => {
     );
   });
 
+  it("7b. Confirms @google-cloud/firestore settings and GAPIC pool are explicitly bound to the WIF authClient", async () => {
+    Object.assign(process.env, VERIFIED_WIF_ENV);
+
+    const firestore = getAdminFirestore();
+    const settings = (firestore as any)._settings;
+
+    expect(settings.authClient).toBeDefined();
+    expect(settings.authClient.constructor.name).toBe("IdentityPoolClient");
+    expect(settings.auth).toBeDefined();
+    expect(settings.auth.constructor.name).toBe("GoogleAuth");
+    expect(settings.auth.cachedCredential).toBe(settings.authClient);
+
+    const gapicClient = (firestore as any)._clientPool.acquire("test-wif-binding", false);
+    expect(gapicClient).toBeDefined();
+    expect(gapicClient.auth).toBeDefined();
+
+    const clientFromAuth = await gapicClient.auth.getClient();
+    expect(clientFromAuth).toBe(settings.authClient);
+    expect(typeof clientFromAuth.getRequestHeaders).toBe("function");
+  });
+
+  it("7c. Fails if Firestore document read does not invoke the configured WIF client getRequestHeaders", async () => {
+    Object.assign(process.env, VERIFIED_WIF_ENV);
+
+    const firestore = getAdminFirestore();
+    const wifAuthClient = (firestore as any)._settings.authClient;
+    expect(wifAuthClient).toBeDefined();
+
+    let headersRequested = false;
+    let serviceUrlCalled = "";
+    const originalGetRequestHeaders = wifAuthClient.getRequestHeaders;
+
+    wifAuthClient.getRequestHeaders = async (url?: string) => {
+      headersRequested = true;
+      serviceUrlCalled = String(url || "");
+      return { authorization: "Bearer mock-wif-token" };
+    };
+
+    try {
+      await firestore.doc("invitations/token_test").get().catch(() => {});
+
+      expect(headersRequested).toBe(true);
+      expect(serviceUrlCalled).toContain("firestore.googleapis.com");
+    } finally {
+      wifAuthClient.getRequestHeaders = originalGetRequestHeaders;
+    }
+  });
+
   it("8. Validates WIF Firestore API compatibility for transactions, doc/collection refs, queries, batches, FieldValue & Timestamp", () => {
     Object.assign(process.env, VERIFIED_WIF_ENV);
 
