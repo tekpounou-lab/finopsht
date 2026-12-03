@@ -13,9 +13,9 @@ import {
 import { getFirestore as getAdminSdkFirestore, Firestore } from "firebase-admin/firestore";
 import { getAuth, Auth } from "firebase-admin/auth";
 import {
-  ExternalAccountClient,
   BaseExternalAccountClient,
   GoogleAuth,
+  IdentityPoolClient,
   IdentityPoolClientOptions
 } from "google-auth-library";
 import { Firestore as CloudFirestore } from "@google-cloud/firestore";
@@ -58,11 +58,27 @@ export interface FirebaseAdminResolutionResult {
   credentialSource: FirebaseCredentialSource;
   options: AppOptions;
   wifConfig?: VercelWifConfigSummary;
-  wifAuthClient?: BaseExternalAccountClient;
+  wifAuthClient?: GrpcCompatibleWifAuthClient;
 }
 
 export interface ResolveFirebaseAdminOptions {
   oidcTokenSupplier?: () => Promise<string>;
+}
+
+export class GrpcCompatibleWifAuthClient extends IdentityPoolClient {
+  override async getRequestHeaders(
+    _url?: string | URL
+  ): Promise<Headers & Record<string, string>> {
+    const headers = await super.getRequestHeaders();
+    headers.forEach((value, key) => {
+      Object.defineProperty(headers, key, {
+        configurable: true,
+        enumerable: true,
+        value
+      });
+    });
+    return headers as Headers & Record<string, string>;
+  }
 }
 
 const DEFAULT_PROJECT_ID = "finopsht";
@@ -381,12 +397,7 @@ export function resolveFirebaseAdminConfig(
       wifEnv.params,
       resolveOptions?.oidcTokenSupplier
     );
-    const authClient = ExternalAccountClient.fromJSON(externalAccountConfig);
-    if (!authClient) {
-      throw new Error(
-        "FIREBASE_ADMIN_INVALID_WIF_CONFIG: ExternalAccountClient.fromJSON failed to construct a WIF client."
-      );
-    }
+    const authClient = new GrpcCompatibleWifAuthClient(externalAccountConfig);
     options.credential = new VercelWifCredential(authClient);
     return {
       projectId: targetProjectId,

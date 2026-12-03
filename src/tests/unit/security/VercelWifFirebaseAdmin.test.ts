@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
+import { CallCredentials } from "@grpc/grpc-js";
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import {
   buildVercelWifExternalAccountConfig,
+  GrpcCompatibleWifAuthClient,
   getAdminApp,
   getAdminAuth,
   getAdminFirestore,
@@ -187,6 +189,23 @@ describe("FINOPS P0 — Vercel OIDC / Google WIF Firebase Admin Suite", () => {
     expect(result.expires_in).toBeLessThanOrEqual(3600);
   });
 
+  it("5b. Converts Fetch Headers into enumerable grpc-js authorization metadata", async () => {
+    const resolved = resolveFirebaseAdminConfig(VERIFIED_WIF_ENV as NodeJS.ProcessEnv);
+    const authClient = resolved.wifAuthClient!;
+    expect(authClient).toBeInstanceOf(GrpcCompatibleWifAuthClient);
+
+    vi.spyOn(authClient, "getAccessToken").mockResolvedValue({
+      token: "mock-wif-access-token"
+    });
+
+    const grpcCredentials = CallCredentials.createFromGoogleCredential(authClient);
+    const metadata = await grpcCredentials.generateMetadata({
+      service_url: "https://firestore.googleapis.com"
+    });
+
+    expect(metadata.get("authorization")).toEqual(["Bearer mock-wif-access-token"]);
+  });
+
   it("6. Handles STS + impersonation exchange, caches unexpired tokens, and refreshes expired tokens", async () => {
     vi.useFakeTimers();
     const t0 = new Date("2026-11-26T12:00:00.000Z");
@@ -266,7 +285,7 @@ describe("FINOPS P0 — Vercel OIDC / Google WIF Firebase Admin Suite", () => {
     const settings = (firestore as any)._settings;
 
     expect(settings.authClient).toBeDefined();
-    expect(settings.authClient.constructor.name).toBe("IdentityPoolClient");
+    expect(settings.authClient).toBeInstanceOf(GrpcCompatibleWifAuthClient);
     expect(settings.auth).toBeDefined();
     expect(settings.auth.constructor.name).toBe("GoogleAuth");
     expect(settings.auth.cachedCredential).toBe(settings.authClient);
