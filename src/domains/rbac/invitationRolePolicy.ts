@@ -7,12 +7,11 @@ import {
  * FINOPS ERP — SINGLE SOURCE OF TRUTH: INVITATION ROLE POLICY
  *
  * Explicit Business Decision on SUPERVISOR:
- * - SUPERVISOR is a valid internal oversight Role in `src/types.ts`, but is
- *   EXPLICITLY NON-ASSIGNABLE via ordinary invitation (reserved for direct
- *   internal promotion/role management by OWNER/ADMIN).
+ * - SUPERVISOR is an assignable oversight role (no operational_profile)
+ *   with strict branch/department scoping and zero cash/payroll/ledger/mutation rights.
  * - SUPER_ADMIN is NEVER assignable via invitation.
- * - MANAGER may invite MANAGER and lower assignable roles, but may NEVER
- *   invite OWNER or ADMIN.
+ * - MANAGER may invite MANAGER, SUPERVISOR, and lower assignable roles,
+ *   but may NEVER invite OWNER or ADMIN.
  */
 
 export const ASSIGNABLE_INVITE_ROLES = new Set<string>([
@@ -24,6 +23,7 @@ export const ASSIGNABLE_INVITE_ROLES = new Set<string>([
   "TELLER",
   "ACCOUNTANT",
   "AUDITOR",
+  "SUPERVISOR",
   "MANAGER",
   "ADMIN",
   "OWNER"
@@ -43,7 +43,6 @@ export const MANAGER_RESTRICTED_TARGET_ROLES = new Set<string>([
 
 export const NON_ASSIGNABLE_INVITE_ROLES_POLICY: Record<string, string> = {
   SUPER_ADMIN: "NEVER_ASSIGNABLE_VIA_INVITATION",
-  SUPERVISOR: "RESERVED_INTERNAL_ROLE_PROMOTION_ONLY",
   DIRECTOR: "RESERVED_INTERNAL_ROLE_PROMOTION_ONLY",
   HR_MANAGER: "RESERVED_INTERNAL_ROLE_PROMOTION_ONLY",
   PAYROLL_MANAGER: "RESERVED_INTERNAL_ROLE_PROMOTION_ONLY",

@@ -1137,7 +1137,7 @@ service cloud.firestore {
         data.role.upper() in [
           'EMPLOYEE', 'JUNIOR_TELLER', 'SENIOR_TELLER', 'HEAD_TELLER',
           'MASTER_HEAD_TELLER', 'TELLER', 'ACCOUNTANT', 'AUDITOR',
-          'MANAGER', 'ADMIN', 'OWNER'
+          'SUPERVISOR', 'MANAGER', 'ADMIN', 'OWNER'
         ];
     }
 
