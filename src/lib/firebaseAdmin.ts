@@ -34,6 +34,7 @@ export interface FirebaseAppletConfig {
 }
 
 export type FirebaseCredentialSource =
+  | "emulator_only"
   | "cloud_run_adc"
   | "vercel_wif"
   | "env_split_key"
@@ -92,10 +93,14 @@ export const VERCEL_WIF_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/userinfo.email"
 ];
 
+export const EXPECTED_AUTH_EMULATOR_HOST = "127.0.0.1:9099";
+export const EXPECTED_FIRESTORE_EMULATOR_HOST = "127.0.0.1:8088";
+
 let cachedAppletConfig: FirebaseAppletConfig | null = null;
 let adminApp: App | null = null;
 let cachedResolvedConfig: FirebaseAdminResolutionResult | null = null;
 let cachedWifFirestore: Firestore | null = null;
+let cachedEmulatorFirestore: Firestore | null = null;
 
 /**
  * Resets cached Firebase Admin state (intended strictly for isolated unit tests).
@@ -105,6 +110,7 @@ export async function resetFirebaseAdminStateForTests(): Promise<void> {
   adminApp = null;
   cachedResolvedConfig = null;
   cachedWifFirestore = null;
+  cachedEmulatorFirestore = null;
   const apps = getApps();
   await Promise.all(apps.map((app) => deleteApp(app).catch(() => undefined)));
 }
@@ -263,6 +269,15 @@ export function buildVercelWifExternalAccountConfig(
  * Firebase Admin Credential adapter wrapping Google's BaseExternalAccountClient.
  * Maps { token } + credentials.expiry_date into Firebase Admin's { access_token, expires_in }.
  */
+export class EmulatorOnlyCredential implements Credential {
+  async getAccessToken(): Promise<GoogleOAuthAccessToken> {
+    return {
+      access_token: "owner",
+      expires_in: 3600
+    };
+  }
+}
+
 export class VercelWifCredential implements Credential {
   constructor(private readonly externalAccountClient: BaseExternalAccountClient) {}
 
@@ -348,10 +363,64 @@ export function resolveFirebaseAdminConfig(
   resolveOptions?: ResolveFirebaseAdminOptions
 ): FirebaseAdminResolutionResult {
   const firebaseConfig = readFirebaseAppletConfig();
-  const targetProjectId =
-    firebaseConfig.projectId || env.GOOGLE_CLOUD_PROJECT || DEFAULT_PROJECT_ID;
   const firestoreDatabaseId =
     firebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+
+  // Strict fail-closed emulator-only mode: must be evaluated before ANY cloud/ADC/WIF path
+  if (env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true") {
+    const authHost = env.FIREBASE_AUTH_EMULATOR_HOST?.trim() || "";
+    if (!authHost) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_HOST_MISSING: FIREBASE_AUTH_EMULATOR_HOST must be set to ${EXPECTED_AUTH_EMULATOR_HOST} when FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+    if (authHost !== EXPECTED_AUTH_EMULATOR_HOST) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_HOST_INVALID: FIREBASE_AUTH_EMULATOR_HOST must be strictly ${EXPECTED_AUTH_EMULATOR_HOST} when FINOPS_EMULATOR_ONLY=true (received: ${authHost}).`
+      );
+    }
+
+    const firestoreHost = env.FIRESTORE_EMULATOR_HOST?.trim() || "";
+    if (!firestoreHost) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_HOST_MISSING: FIRESTORE_EMULATOR_HOST must be set to ${EXPECTED_FIRESTORE_EMULATOR_HOST} when FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+    if (firestoreHost !== EXPECTED_FIRESTORE_EMULATOR_HOST) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_HOST_INVALID: FIRESTORE_EMULATOR_HOST must be strictly ${EXPECTED_FIRESTORE_EMULATOR_HOST} when FINOPS_EMULATOR_ONLY=true (received: ${firestoreHost}).`
+      );
+    }
+
+    const explicitAdminProjectId = env.FIREBASE_ADMIN_PROJECT_ID?.trim() || "";
+    const googleCloudProject = env.GOOGLE_CLOUD_PROJECT?.trim() || "";
+    const emulatorProjectId = explicitAdminProjectId || googleCloudProject;
+
+    if (!emulatorProjectId) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_PROJECT_REQUIRED: Explicit non-production FIREBASE_ADMIN_PROJECT_ID (not "${DEFAULT_PROJECT_ID}") is required when FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+    if (emulatorProjectId === DEFAULT_PROJECT_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_PRODUCTION_PROJECT_FORBIDDEN: Production project "${DEFAULT_PROJECT_ID}" is forbidden when FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+
+    return {
+      projectId: emulatorProjectId,
+      firestoreDatabaseId,
+      runtime: "local",
+      credentialSource: "emulator_only",
+      options: {
+        projectId: emulatorProjectId,
+        credential: new EmulatorOnlyCredential()
+      }
+    };
+  }
+
+  const targetProjectId =
+    firebaseConfig.projectId || env.GOOGLE_CLOUD_PROJECT || DEFAULT_PROJECT_ID;
 
   const explicitAdminProjectId = env.FIREBASE_ADMIN_PROJECT_ID?.trim();
   if (explicitAdminProjectId && explicitAdminProjectId !== targetProjectId) {
@@ -588,6 +657,14 @@ export function resolveFirebaseAdminConfig(
  */
 export function getAdminApp(): App {
   if (getApps().length > 0) {
+    if (
+      process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true" &&
+      cachedResolvedConfig?.credentialSource !== "emulator_only"
+    ) {
+      throw new Error(
+        "FIREBASE_ADMIN_EMULATOR_STATE_CONFLICT: Existing Firebase Admin app was not initialized in emulator_only mode."
+      );
+    }
     return getApp();
   }
 
@@ -618,6 +695,31 @@ export function getAdminFirestore(): Firestore {
     );
   }
 
+  if (
+    process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true" ||
+    cachedResolvedConfig?.credentialSource === "emulator_only"
+  ) {
+    if (cachedResolvedConfig?.credentialSource !== "emulator_only") {
+      throw new Error(
+        "FIREBASE_ADMIN_EMULATOR_STATE_CONFLICT: Firestore requested in emulator mode without emulator_only initialization."
+      );
+    }
+    if (process.env.FIRESTORE_EMULATOR_HOST?.trim() !== EXPECTED_FIRESTORE_EMULATOR_HOST) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_HOST_INVALID: FIRESTORE_EMULATOR_HOST must remain ${EXPECTED_FIRESTORE_EMULATOR_HOST} in emulator_only mode.`
+      );
+    }
+    if (!cachedEmulatorFirestore) {
+      cachedEmulatorFirestore = new CloudFirestore({
+        projectId: cachedResolvedConfig.projectId,
+        databaseId: dbId,
+        host: EXPECTED_FIRESTORE_EMULATOR_HOST,
+        ssl: false
+      }) as unknown as Firestore;
+    }
+    return cachedEmulatorFirestore;
+  }
+
   if (cachedResolvedConfig?.credentialSource === "vercel_wif" && cachedResolvedConfig.wifAuthClient) {
     if (!cachedWifFirestore) {
       const googleAuth = new GoogleAuth({
@@ -643,6 +745,21 @@ export function getAdminFirestore(): Firestore {
  */
 export function getAdminAuth(): Auth {
   const app = getAdminApp();
+  if (
+    process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true" ||
+    cachedResolvedConfig?.credentialSource === "emulator_only"
+  ) {
+    if (cachedResolvedConfig?.credentialSource !== "emulator_only") {
+      throw new Error(
+        "FIREBASE_ADMIN_EMULATOR_STATE_CONFLICT: Auth requested in emulator mode without emulator_only initialization."
+      );
+    }
+    if (process.env.FIREBASE_AUTH_EMULATOR_HOST?.trim() !== EXPECTED_AUTH_EMULATOR_HOST) {
+      throw new Error(
+        `FIREBASE_ADMIN_EMULATOR_HOST_INVALID: FIREBASE_AUTH_EMULATOR_HOST must remain ${EXPECTED_AUTH_EMULATOR_HOST} in emulator_only mode.`
+      );
+    }
+  }
   return getAuth(app);
 }
 

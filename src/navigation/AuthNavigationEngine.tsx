@@ -104,6 +104,8 @@ export const AuthNavigationEngine: React.FC = () => {
       isEnterpriseActive &&
       (currentPath === "/waiting-room" || 
        currentPath === "/waiting-approval" || 
+       currentPath === "/accept-invitation" ||
+       currentPath === "/invitation-pending" ||
        currentPath === "/onboarding" || 
        currentPath === "/create-business" || 
        currentPath === "/onboarding-choice" || 

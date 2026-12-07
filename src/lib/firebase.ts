@@ -1,6 +1,28 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, browserSessionPersistence, setPersistence } from "firebase/auth";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache, doc, collection, writeBatch, serverTimestamp, setLogLevel } from "firebase/firestore";
+import {
+  getAuth,
+  connectAuthEmulator,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  browserSessionPersistence,
+  setPersistence,
+  Auth
+} from "firebase/auth";
+import {
+  initializeFirestore,
+  connectFirestoreEmulator,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
+  doc,
+  collection,
+  writeBatch,
+  serverTimestamp,
+  setLogLevel,
+  Firestore
+} from "firebase/firestore";
 import { getFunctions } from "firebase/functions";
 import { getStorage } from "firebase/storage";
 // import { getPerformance } from "firebase/performance";
@@ -8,33 +30,137 @@ import firebaseConfig from "../../firebase-applet-config.json";
 import { LogSanitizer } from "../services/security/LogSanitizer";
 import { logger } from "../services/observability/Logger";
 
+export const EXPECTED_CLIENT_EMULATOR_PROJECT_ID = "demo-finopsht-emulator";
+export const EXPECTED_CLIENT_AUTH_EMULATOR_HOST = "127.0.0.1:9099";
+export const EXPECTED_CLIENT_FIRESTORE_EMULATOR_HOST = "127.0.0.1:8088";
+
 // Set Firestore log level to silent to prevent noisy backend timeout notices in sandboxed/iframe environments
 try {
   setLogLevel("silent");
 } catch {}
 
-// Merge configuration with environment variables if present (safe for both browser & node)
-const env: Record<string, string | undefined> = {
-  VITE_FIREBASE_PROJECT_ID: typeof process !== "undefined" && process.env?.VITE_FIREBASE_PROJECT_ID ? process.env.VITE_FIREBASE_PROJECT_ID : (import.meta.env?.VITE_FIREBASE_PROJECT_ID as string | undefined),
-  VITE_FIREBASE_APP_ID: typeof process !== "undefined" && process.env?.VITE_FIREBASE_APP_ID ? process.env.VITE_FIREBASE_APP_ID : (import.meta.env?.VITE_FIREBASE_APP_ID as string | undefined),
-  VITE_FIREBASE_API_KEY: typeof process !== "undefined" && process.env?.VITE_FIREBASE_API_KEY ? process.env.VITE_FIREBASE_API_KEY : (import.meta.env?.VITE_FIREBASE_API_KEY as string | undefined),
-  VITE_FIREBASE_AUTH_DOMAIN: typeof process !== "undefined" && process.env?.VITE_FIREBASE_AUTH_DOMAIN ? process.env.VITE_FIREBASE_AUTH_DOMAIN : (import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN as string | undefined),
-  VITE_FIREBASE_DATABASE_ID: typeof process !== "undefined" && process.env?.VITE_FIREBASE_DATABASE_ID ? process.env.VITE_FIREBASE_DATABASE_ID : (import.meta.env?.VITE_FIREBASE_DATABASE_ID as string | undefined),
-  VITE_FIREBASE_STORAGE_BUCKET: typeof process !== "undefined" && process.env?.VITE_FIREBASE_STORAGE_BUCKET ? process.env.VITE_FIREBASE_STORAGE_BUCKET : (import.meta.env?.VITE_FIREBASE_STORAGE_BUCKET as string | undefined),
-  VITE_FIREBASE_MESSAGING_SENDER_ID: typeof process !== "undefined" && process.env?.VITE_FIREBASE_MESSAGING_SENDER_ID ? process.env.VITE_FIREBASE_MESSAGING_SENDER_ID : (import.meta.env?.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined),
-  VITE_GA_MEASUREMENT_ID: typeof process !== "undefined" && process.env?.VITE_GA_MEASUREMENT_ID ? process.env.VITE_GA_MEASUREMENT_ID : (import.meta.env?.VITE_GA_MEASUREMENT_ID as string | undefined),
+function readClientEnvValue(key: string, override?: Record<string, string | undefined>): string | undefined {
+  if (override && key in override) {
+    return override[key];
+  }
+  if (typeof process !== "undefined" && process.env && process.env[key] !== undefined) {
+    return process.env[key];
+  }
+  return (import.meta.env as Record<string, string | undefined> | undefined)?.[key];
+}
+
+export function resolveClientFirebaseConfig(envOverride?: Record<string, string | undefined>) {
+  const emulatorOnly =
+    String(readClientEnvValue("VITE_FINOPS_EMULATOR_ONLY", envOverride) || "")
+      .trim()
+      .toLowerCase() === "true";
+
+  if (emulatorOnly) {
+    const projectId = String(readClientEnvValue("VITE_FIREBASE_PROJECT_ID", envOverride) || "").trim();
+    if (!projectId) {
+      throw new Error(
+        `FIREBASE_CLIENT_EMULATOR_CONFIG_INVALID: VITE_FIREBASE_PROJECT_ID must be set to ${EXPECTED_CLIENT_EMULATOR_PROJECT_ID} when VITE_FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+    if (projectId === "finopsht" || projectId !== EXPECTED_CLIENT_EMULATOR_PROJECT_ID) {
+      throw new Error(
+        `FIREBASE_CLIENT_EMULATOR_PROJECT_FORBIDDEN: Project "${projectId}" is forbidden in emulator mode; expected "${EXPECTED_CLIENT_EMULATOR_PROJECT_ID}".`
+      );
+    }
+
+    const authHost = String(readClientEnvValue("VITE_FIREBASE_AUTH_EMULATOR_HOST", envOverride) || "").trim();
+    if (authHost !== EXPECTED_CLIENT_AUTH_EMULATOR_HOST) {
+      throw new Error(
+        `FIREBASE_CLIENT_EMULATOR_HOST_INVALID: VITE_FIREBASE_AUTH_EMULATOR_HOST must be ${EXPECTED_CLIENT_AUTH_EMULATOR_HOST} when VITE_FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+
+    const firestoreHost = String(readClientEnvValue("VITE_FIRESTORE_EMULATOR_HOST", envOverride) || "").trim();
+    if (firestoreHost !== EXPECTED_CLIENT_FIRESTORE_EMULATOR_HOST) {
+      throw new Error(
+        `FIREBASE_CLIENT_EMULATOR_HOST_INVALID: VITE_FIRESTORE_EMULATOR_HOST must be ${EXPECTED_CLIENT_FIRESTORE_EMULATOR_HOST} when VITE_FINOPS_EMULATOR_ONLY=true.`
+      );
+    }
+
+    const databaseId =
+      String(readClientEnvValue("VITE_FIREBASE_DATABASE_ID", envOverride) || "").trim() ||
+      firebaseConfig.firestoreDatabaseId;
+
+    return {
+      emulatorOnly: true as const,
+      authHost,
+      firestoreHost,
+      config: {
+        projectId: EXPECTED_CLIENT_EMULATOR_PROJECT_ID,
+        appId: String(readClientEnvValue("VITE_FIREBASE_APP_ID", envOverride) || "").trim() || "1:000000000000:web:emulator",
+        apiKey: String(readClientEnvValue("VITE_FIREBASE_API_KEY", envOverride) || "").trim() || "demo-emulator-api-key",
+        authDomain: "127.0.0.1",
+        firestoreDatabaseId: databaseId,
+        storageBucket: "",
+        messagingSenderId: "",
+        measurementId: ""
+      }
+    };
+  }
+
+  return {
+    emulatorOnly: false as const,
+    authHost: undefined,
+    firestoreHost: undefined,
+    config: {
+      projectId: readClientEnvValue("VITE_FIREBASE_PROJECT_ID", envOverride) || firebaseConfig.projectId,
+      appId: readClientEnvValue("VITE_FIREBASE_APP_ID", envOverride) || firebaseConfig.appId,
+      apiKey: readClientEnvValue("VITE_FIREBASE_API_KEY", envOverride) || firebaseConfig.apiKey,
+      authDomain: readClientEnvValue("VITE_FIREBASE_AUTH_DOMAIN", envOverride) || firebaseConfig.authDomain,
+      firestoreDatabaseId: readClientEnvValue("VITE_FIREBASE_DATABASE_ID", envOverride) || firebaseConfig.firestoreDatabaseId,
+      storageBucket: readClientEnvValue("VITE_FIREBASE_STORAGE_BUCKET", envOverride) || firebaseConfig.storageBucket,
+      messagingSenderId: readClientEnvValue("VITE_FIREBASE_MESSAGING_SENDER_ID", envOverride) || firebaseConfig.messagingSenderId,
+      measurementId:
+        readClientEnvValue("VITE_GA_MEASUREMENT_ID", envOverride) ||
+        readClientEnvValue("VITE_FIREBASE_MEASUREMENT_ID", envOverride) ||
+        (firebaseConfig as any).measurementId ||
+        ""
+    }
+  };
+}
+
+const connectedEmulatorState = {
+  auth: new WeakSet<object>(),
+  firestore: new WeakSet<object>()
 };
 
-const effectiveConfig = {
-  projectId: env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId,
-  appId: env.VITE_FIREBASE_APP_ID || firebaseConfig.appId,
-  apiKey: env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain,
-  firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || firebaseConfig.firestoreDatabaseId,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
-  measurementId: env.VITE_GA_MEASUREMENT_ID || env.VITE_FIREBASE_MEASUREMENT_ID || (firebaseConfig as any).measurementId || "",
-};
+export function connectClientEmulatorsOnce(
+  authInstance: Auth,
+  dbInstance: Firestore,
+  resolved: ReturnType<typeof resolveClientFirebaseConfig>
+): { authConnected: boolean; firestoreConnected: boolean } {
+  if (!resolved.emulatorOnly) {
+    return { authConnected: false, firestoreConnected: false };
+  }
+
+  let authConnected = false;
+  let firestoreConnected = false;
+
+  const alreadyHasAuthEmulator = Boolean((authInstance as any)?.emulatorConfig);
+  if (!connectedEmulatorState.auth.has(authInstance) && !alreadyHasAuthEmulator) {
+    connectAuthEmulator(authInstance, `http://${EXPECTED_CLIENT_AUTH_EMULATOR_HOST}`, {
+      disableWarnings: true
+    });
+    connectedEmulatorState.auth.add(authInstance);
+    authConnected = true;
+  }
+
+  if (!connectedEmulatorState.firestore.has(dbInstance)) {
+    connectFirestoreEmulator(dbInstance, "127.0.0.1", 8088);
+    connectedEmulatorState.firestore.add(dbInstance);
+    firestoreConnected = true;
+  }
+
+  return { authConnected, firestoreConnected };
+}
+
+const resolvedClientFirebase = resolveClientFirebaseConfig();
+const effectiveConfig = resolvedClientFirebase.config;
 
 // Initialize Firebase App
 export const app = getApps().length > 0 ? getApp() : initializeApp(effectiveConfig);
@@ -68,6 +194,8 @@ export const db = initializeFirestore(
   },
   effectiveConfig.firestoreDatabaseId
 );
+
+connectClientEmulatorsOnce(auth, db, resolvedClientFirebase);
 
 // Explicitly export serverTimestamp for SSOT consistency
 export { serverTimestamp };

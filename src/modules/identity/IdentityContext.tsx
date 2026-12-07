@@ -157,7 +157,7 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setStage("ERROR");
         setError(snapshot.terminalError || "NETWORK_OFFLINE");
         setIdentity(snapshot);
-        return;
+        return snapshot;
       }
 
       // Check whether profile document was found or not
@@ -172,7 +172,7 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // Synchronize permissions immediately before setting state
       if (!auth.currentUser || auth.currentUser.uid !== u.uid) {
         console.log(`[Resolver][${correlationId}] Aborting state update: User state changed during orchestration`);
-        return;
+        return null;
       }
 
       initPermissionsFromSnapshot(snapshot);
@@ -182,11 +182,13 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setError(null);
       resolvedUidRef.current = u.uid;
       console.log(`[IdentityContext][${correlationId}] State READY: role=${snapshot.role}, onboarding=${snapshot.onboardingStatus}, identityStatus=${snapshot.identityStatus}`);
+      return snapshot;
     } catch (err: any) {
-      if (!auth.currentUser || auth.currentUser.uid !== u.uid) return;
+      if (!auth.currentUser || auth.currentUser.uid !== u.uid) return null;
       console.error(`[Resolver][${correlationId}] Orchestration failed:`, err);
       setStage("ERROR");
       setError(err.message || "RESOLUTION_FAILED");
+      return null;
     } finally {
       inFlightResolveRef.current = null;
       if (auth.currentUser && auth.currentUser.uid === u.uid) {
@@ -507,6 +509,14 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             identityStatus: prev.identityStatus === "ACTIVE" ? "ACTIVE" : ("INVITED" as const)
           };
         });
+      } else {
+        setIdentity(prev => {
+          if (!prev || !prev.invitation) return prev;
+          return {
+            ...prev,
+            invitation: null
+          };
+        });
       }
     };
 
@@ -614,7 +624,18 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setLoading(true);
     try {
       await EnterpriseIdentityOrchestrator.acceptInvitation(invitationId, user);
-      await resolve(user);
+      inFlightResolveRef.current = null;
+      const resolvedSnapshot = await resolve(user, false);
+      if (
+        !resolvedSnapshot ||
+        resolvedSnapshot.orchestratorState === "ERROR" ||
+        !resolvedSnapshot.business?.id
+      ) {
+        throw new Error(
+          resolvedSnapshot?.terminalError ||
+            "PROFILE_REFRESH_FAILED: Invitation acceptée mais impossible de charger votre profil entreprise. Veuillez réessayer."
+        );
+      }
     } catch (err: any) {
       setError(err?.message || "Échec de l'acceptation de l'invitation.");
       setLoading(false);

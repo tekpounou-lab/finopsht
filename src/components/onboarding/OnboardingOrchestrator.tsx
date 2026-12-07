@@ -53,10 +53,22 @@ export const OnboardingOrchestrator: React.FC = () => {
       return "OFFLINE";
     }
     if (loading && !identity) return "RESOLVING";
-    if (identity?.identityStatus === "INVITED" || identity?.invitation) return "INVITATION";
-    
-    // Check pending business / approval status
+
     const bizStatus = (identity?.business?.status as string) || "";
+    const isBizActive = bizStatus === "ACTIVE" || bizStatus === "APPROVED";
+
+    // Active business + completed onboarding takes precedence over stale invitation objects
+    if (
+      identity?.business?.id &&
+      (isBizActive || (!identity?.business?.status && identity?.onboardingStatus === "COMPLETED")) &&
+      identity?.identityStatus === "ACTIVE"
+    ) {
+      return "RESOLVING";
+    }
+
+    if (identity?.identityStatus === "INVITED" || identity?.invitation) return "INVITATION";
+
+    // Check pending business / approval status
     const isBizPending = 
       bizStatus === "PENDING" || 
       bizStatus === "PENDING_APPROVAL" || 
@@ -64,8 +76,6 @@ export const OnboardingOrchestrator: React.FC = () => {
       bizStatus === "WAITING" || 
       (identity?.onboardingStatus as string) === "WAITING" ||
       Boolean(identity?.pendingBusiness);
-
-    const isBizActive = bizStatus === "ACTIVE" || bizStatus === "APPROVED";
 
     // Check accountStatus in profile or pendingBusiness
     const accountStatus = (identity as any)?.userProfile?.accountStatus;

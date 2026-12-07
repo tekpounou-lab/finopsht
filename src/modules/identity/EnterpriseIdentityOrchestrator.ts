@@ -121,6 +121,7 @@ export class EnterpriseIdentityOrchestrator {
       this.inFlightProfileBootstrap.delete(uid);
       this.pendingRequestedRoles.delete(uid);
       this.pendingDisplayNames.delete(uid);
+      OptimizedResolver.invalidateProfileCache(uid);
 
       if (typeof window !== "undefined") {
         if (typeof sessionStorage !== "undefined") {
@@ -631,6 +632,36 @@ export class EnterpriseIdentityOrchestrator {
       }
 
       if (!response.ok) {
+        if (response.status === 502 && payload?.error === "CUSTOM_CLAIMS_SYNC_FAILED") {
+          const recRes = await fetch("/api/invitations/reconcile-claims", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${idToken}`
+            },
+            body: JSON.stringify({ uid: user.uid }),
+            signal: controller.signal
+          });
+          const recPayload = typeof (recRes as any)?.json === "function"
+            ? await recRes.json().catch(() => null)
+            : null;
+          if (recRes.ok && recPayload?.success === true) {
+            await user.getIdToken(true);
+            this.inFlightOrchestration.delete(user.uid);
+            this.invalidateCache(user.uid);
+            if (recPayload.businessId) {
+              OptimizedResolver.invalidateTenantCache(recPayload.businessId);
+            }
+            clearResilientCache();
+            return {
+              success: true,
+              alreadyAccepted: true,
+              inviteId: cleanInviteId,
+              businessId: recPayload.businessId,
+              role: recPayload.role
+            };
+          }
+        }
         const errMessage =
           payload?.message ||
           payload?.error ||
@@ -647,9 +678,12 @@ export class EnterpriseIdentityOrchestrator {
       // Force refresh of ID token to pull newly assigned Custom Claims (business_id, role)
       await user.getIdToken(true);
 
-      // Invalidate all identity caches to force fresh orchestration
+      // Invalidate all identity and profile/tenant caches to force fresh orchestration
       this.inFlightOrchestration.delete(user.uid);
       this.invalidateCache(user.uid);
+      if (payload.businessId) {
+        OptimizedResolver.invalidateTenantCache(payload.businessId);
+      }
       clearResilientCache();
       console.log(`[Orchestrator][${correlationId}] Invitation ${cleanInviteId} accepted successfully via backend API.`);
       return payload;

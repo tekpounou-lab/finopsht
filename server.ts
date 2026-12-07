@@ -273,6 +273,22 @@ function repairJsonString(jsonStr: string): string {
   return cleaned;
 }
 
+export function buildContentSecurityPolicy(env: NodeJS.ProcessEnv = process.env): string {
+  const isEmulatorOnly = env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true";
+  const isLocalDev =
+    env.NODE_ENV !== "production" &&
+    env.VERCEL !== "1" &&
+    !env.VERCEL_ENV &&
+    !env.K_SERVICE;
+
+  const connectSrc =
+    isLocalDev && isEmulatorOnly
+      ? "connect-src 'self' https: wss: http://127.0.0.1:9099 http://localhost:9099 http://127.0.0.1:8088 http://localhost:8088 ws://localhost:24678 ws://127.0.0.1:24678;"
+      : "connect-src 'self' https: wss:;";
+
+  return `default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; ${connectSrc} frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://ai.studio https://*.run.app https://*.web.app https://*.cloud.google.com; object-src 'none'; base-uri 'self';`;
+}
+
 export async function createApp() {
   const app = express();
 
@@ -318,10 +334,7 @@ export async function createApp() {
   // Security HTTP Headers Middleware (Enterprise Grade)
   app.use((req, res, next) => {
     // 1. Content Security Policy (permitting AI Studio & Cloud Run iframe embedding and direct preview)
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' https: wss:; frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://ai.studio https://*.run.app https://*.web.app https://*.cloud.google.com; object-src 'none'; base-uri 'self';"
-    );
+    res.setHeader("Content-Security-Policy", buildContentSecurityPolicy());
     // 2. MIME Sniffing Protection
     res.setHeader("X-Content-Type-Options", "nosniff");
     // 3. XSS Protection
