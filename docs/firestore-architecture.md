@@ -79,3 +79,7 @@ To respect Firestore's 1 write/sec per document limit during peak workloads (e.g
 
 - Security rules in `firestore.rules` enforce that authenticated users can only access data where `request.auth.token.business_id == resource.data.business_id`.
 
+## 7. Vercel Workload Identity Federation
+
+Vercel Firebase Admin access uses Google Workload Identity Federation without service-account key files. The WIF auth client normalizes Fetch `Headers` into enumerable header properties because grpc-js builds request metadata from enumerable headers. The adapter is bound to the named Firestore database and does not change Firestore security rules or tenant authorization.
+
