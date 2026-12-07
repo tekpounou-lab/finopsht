@@ -1,7 +1,10 @@
 {
-  "firestore": {
-    "rules": "firestore.rules"
-  },
+  "firestore": [
+    {
+      "database": "ai-studio-finopserp-ef001fee-dd79-4547-8e51-9e59e365e98a",
+      "rules": "firestore.rules"
+    }
+  ],
   "functions": {
     "source": "functions"
   },
