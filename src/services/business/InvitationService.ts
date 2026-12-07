@@ -1,31 +1,14 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { getAdminFirestore, getAdminAuth } from "../../lib/firebaseAdmin";
 import { isInvalidTenantId } from "../../modules/workflow/approval/serverAuthMiddleware";
+import { extractRawOperationalProfileFromRecord } from "../../domains/rbac/operationalProfilePolicy";
 import {
-  extractRawOperationalProfileFromRecord,
-  validateRoleOperationalProfileCompatibility
-} from "../../domains/rbac/operationalProfilePolicy";
+  ASSIGNABLE_INVITE_ROLES,
+  INVITE_SENDER_ROLES,
+  validateInviteRoleAssignment
+} from "../../domains/rbac/invitationRolePolicy";
 
-export const ASSIGNABLE_INVITE_ROLES = new Set([
-  "EMPLOYEE",
-  "JUNIOR_TELLER",
-  "SENIOR_TELLER",
-  "HEAD_TELLER",
-  "MASTER_HEAD_TELLER",
-  "TELLER",
-  "ACCOUNTANT",
-  "AUDITOR",
-  "MANAGER",
-  "ADMIN",
-  "OWNER"
-]);
-
-export const INVITE_SENDER_ROLES = new Set([
-  "OWNER",
-  "ADMIN",
-  "MANAGER",
-  "SUPER_ADMIN"
-]);
+export { ASSIGNABLE_INVITE_ROLES, INVITE_SENDER_ROLES };
 
 export const INACTIVE_BUSINESS_STATUSES = new Set([
   "SUSPENDED",
@@ -110,31 +93,18 @@ export class InvitationService {
       throw new Error("FORBIDDEN_TENANT_ACCESS");
     }
 
-    const senderRole = (sender.role || "").trim().toUpperCase();
-    if (!sender.isSuperAdmin && (!senderRole || !INVITE_SENDER_ROLES.has(senderRole))) {
-      throw new Error("FORBIDDEN_ROLE");
-    }
-
-    const targetRole = (role || "EMPLOYEE").trim().toUpperCase();
-    if (targetRole === "SUPER_ADMIN" || !ASSIGNABLE_INVITE_ROLES.has(targetRole)) {
-      throw new Error("FORBIDDEN_ROLE_ASSIGNMENT");
-    }
-
-    if (
-      !sender.isSuperAdmin &&
-      senderRole === "MANAGER" &&
-      (targetRole === "OWNER" || targetRole === "ADMIN")
-    ) {
-      throw new Error("FORBIDDEN_ROLE_ASSIGNMENT");
-    }
-
-    const compat = validateRoleOperationalProfileCompatibility(targetRole, operationalProfile, {
-      allowLegacyBarberAlias: false,
-      allowMissingForExecutiveOrOversight: true
+    const validation = validateInviteRoleAssignment({
+      senderRole: sender.role,
+      senderIsSuperAdmin: sender.isSuperAdmin,
+      targetRole: role,
+      operationalProfile,
+      allowLegacyBarberAlias: false
     });
-    if (!compat.valid) {
-      throw new Error(compat.code);
+    if (!validation.valid) {
+      throw new Error(validation.code);
     }
+    const targetRole = validation.targetRole;
+    const compat = { normalizedProfile: validation.normalizedProfile };
 
     const db = this.getDb();
     const inviteId = `inv_${Math.random().toString(36).substring(2, 11)}`;
@@ -345,12 +315,24 @@ export class InvitationService {
         throw new Error("INVITATION_RECIPIENT_MISMATCH");
       }
 
-      const targetRole = String(inviteData.role || "EMPLOYEE")
+      const rawTargetRole = String(inviteData.role || "EMPLOYEE")
         .trim()
         .toUpperCase();
-      if (targetRole === "SUPER_ADMIN" || !ASSIGNABLE_INVITE_ROLES.has(targetRole)) {
-        throw new Error("FORBIDDEN_ROLE_ASSIGNMENT");
+      const inviteProfileInfo = extractRawOperationalProfileFromRecord(inviteData);
+      if (inviteProfileInfo.conflict) {
+        throw new Error("CONFLICTING_OPERATIONAL_PROFILE_FIELDS");
       }
+
+      const prePolicyCheck = validateInviteRoleAssignment({
+        targetRole: rawTargetRole,
+        operationalProfile: inviteProfileInfo.rawValue,
+        allowLegacyBarberAlias: true,
+        skipSenderCheck: true
+      });
+      if (!prePolicyCheck.valid) {
+        throw new Error(prePolicyCheck.code);
+      }
+      const targetRole = prePolicyCheck.targetRole;
 
       const invBizSnake =
         typeof inviteData.business_id === "string" ? inviteData.business_id.trim() : "";
@@ -417,10 +399,22 @@ export class InvitationService {
       }
       const preEmpRef = hasValidPreLinkedEmpId ? db.doc(`employees/${preLinkedEmpIdRaw}`) : null;
 
-      const [bizDoc, memDoc, preEmpDoc] = await Promise.all([
+      const rawSenderId = String(
+        inviteData.senderId || inviteData.sender_id || inviteData.invitedBy || ""
+      ).trim();
+      const senderUserRef =
+        rawSenderId && isValidFirestoreDocId(rawSenderId) ? db.doc(`users/${rawSenderId}`) : null;
+      const senderMemRef =
+        rawSenderId && isValidFirestoreDocId(rawSenderId)
+          ? db.doc(`memberships/${businessId}_${rawSenderId}`)
+          : null;
+
+      const [bizDoc, memDoc, preEmpDoc, senderUserDoc, senderMemDoc] = await Promise.all([
         transaction.get(bizRef),
         transaction.get(membershipRef),
-        preEmpRef ? transaction.get(preEmpRef) : Promise.resolve(null)
+        preEmpRef ? transaction.get(preEmpRef) : Promise.resolve(null),
+        senderUserRef ? transaction.get(senderUserRef) : Promise.resolve(null),
+        senderMemRef ? transaction.get(senderMemRef) : Promise.resolve(null)
       ]);
 
       if (!bizDoc.exists) {
@@ -433,6 +427,61 @@ export class InvitationService {
         throw new Error("BUSINESS_INACTIVE");
       }
 
+      if (rawSenderId) {
+        const bizOwnerUid = String(bizData.ownerId || bizData.owner_id || "").trim();
+        const sUserData = senderUserDoc && senderUserDoc.exists ? senderUserDoc.data() || {} : null;
+        const sMemData = senderMemDoc && senderMemDoc.exists ? senderMemDoc.data() || {} : null;
+
+        const sAcctStatus = String(
+          sUserData?.accountStatus || sUserData?.account_status || sUserData?.status || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (
+          sAcctStatus === "SUSPENDED" ||
+          sAcctStatus === "DISABLED" ||
+          sAcctStatus === "REVOKED" ||
+          sAcctStatus === "TERMINATED"
+        ) {
+          throw new Error("FORBIDDEN_ROLE");
+        }
+
+        const sMemStatus = String(sMemData?.status || "").trim().toUpperCase();
+        if (sMemData && (sMemStatus === "SUSPENDED" || sMemStatus === "REVOKED" || sMemStatus === "INACTIVE")) {
+          throw new Error("FORBIDDEN_ROLE");
+        }
+
+        const sUserBiz = String(sUserData?.business_id || sUserData?.businessId || "").trim();
+        const sMemBiz = String(sMemData?.business_id || sMemData?.businessId || "").trim();
+        const sIsSuperAdmin = String(sUserData?.role || "").trim().toUpperCase() === "SUPER_ADMIN";
+        const sBelongsToBiz =
+          bizOwnerUid === rawSenderId ||
+          sIsSuperAdmin ||
+          sUserBiz === businessId ||
+          sMemBiz === businessId;
+        if (!sBelongsToBiz) {
+          throw new Error("FORBIDDEN_ROLE");
+        }
+
+        const resolvedSenderRole =
+          bizOwnerUid === rawSenderId
+            ? "OWNER"
+            : String(sMemData?.role || sUserData?.role || inviteData.senderRole || "")
+                .trim()
+                .toUpperCase();
+
+        const senderPolicyCheck = validateInviteRoleAssignment({
+          senderRole: resolvedSenderRole,
+          senderIsSuperAdmin: sIsSuperAdmin,
+          targetRole,
+          operationalProfile: inviteProfileInfo.rawValue,
+          allowLegacyBarberAlias: true
+        });
+        if (!senderPolicyCheck.valid) {
+          throw new Error(senderPolicyCheck.code);
+        }
+      }
+
       const businessName =
         String(
           bizData.name ||
@@ -443,21 +492,7 @@ export class InvitationService {
             businessId
         ).trim() || businessId;
 
-      const inviteProfileInfo = extractRawOperationalProfileFromRecord(inviteData);
-      if (inviteProfileInfo.conflict) {
-        throw new Error("CONFLICTING_OPERATIONAL_PROFILE_FIELDS");
-      }
-      const profileCompat = validateRoleOperationalProfileCompatibility(
-        targetRole,
-        inviteProfileInfo.rawValue,
-        {
-          allowLegacyBarberAlias: true,
-          allowMissingForExecutiveOrOversight: true
-        }
-      );
-      if (!profileCompat.valid) {
-        throw new Error(profileCompat.code);
-      }
+      const profileCompat = { normalizedProfile: prePolicyCheck.normalizedProfile };
 
       const profileFields = profileCompat.normalizedProfile
         ? {

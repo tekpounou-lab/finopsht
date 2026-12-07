@@ -1131,6 +1131,60 @@ service cloud.firestore {
     }
 
     // === INVITATIONS ===
+    function isAssignableInviteRole(data) {
+      return 'role' in data &&
+        data.role is string &&
+        data.role.upper() in [
+          'EMPLOYEE', 'JUNIOR_TELLER', 'SENIOR_TELLER', 'HEAD_TELLER',
+          'MASTER_HEAD_TELLER', 'TELLER', 'ACCOUNTANT', 'AUDITOR',
+          'MANAGER', 'ADMIN', 'OWNER'
+        ];
+    }
+
+    function canSenderAssignInviteRole(data, bizId) {
+      let targetRole = data.role.upper();
+      return isAssignableInviteRole(data) && (
+        isSuperAdmin() ||
+        !(targetRole in ['OWNER', 'ADMIN']) ||
+        isDocBusinessOwner(bizId) ||
+        request.auth.token.get('role', '').lower() in ['owner', 'admin', 'owner_admin'] ||
+        hasProfileRoleIn(['owner', 'admin', 'owner_admin'])
+      );
+    }
+
+    function hasValidInviteSenderAttribution(data) {
+      return data.get('senderId', '') == request.auth.uid &&
+        (!('sender_id' in data) || data.sender_id == null || data.sender_id == '' || data.sender_id == request.auth.uid) &&
+        (!('invitedBy' in data) || data.invitedBy == null || data.invitedBy == '' || data.invitedBy == request.auth.uid);
+    }
+
+    function hasImmutableInviteFields(oldData, newData) {
+      return !newData.diff(oldData).affectedKeys().hasAny([
+        'id',
+        'business_id', 'businessId', 'tenant_id', 'tenantId',
+        'senderId', 'sender_id', 'invitedBy', 'senderRole',
+        'email', 'normalizedEmail', 'invited_email',
+        'token', 'secure_token',
+        'acceptedAt', 'accepted_at', 'acceptedByUid', 'accepted_by_uid', 'uid'
+      ]);
+    }
+
+    function isValidInviteUpdateTransition(oldData, newData) {
+      let changedKeys = newData.diff(oldData).affectedKeys();
+      let oldStatus = oldData.get('status', 'PENDING').upper();
+      let newStatus = newData.get('status', 'PENDING').upper();
+      return changedKeys.hasOnly([
+          'status', 'expiresAt', 'expiration', 'updatedAt', 'updated_at',
+          'invitedAt', 'resentAt', 'resendCount',
+          'role', 'operational_profile', 'operationalProfile'
+        ]) &&
+        oldStatus != 'ACCEPTED' &&
+        (
+          !changedKeys.hasAny(['status']) ||
+          newStatus in ['PENDING', 'SENT', 'REVOKED', 'EXPIRED']
+        );
+    }
+
     match /invitations/{inviteId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1144,14 +1198,24 @@ service cloud.firestore {
         (getAuthEmail() != '' && (resource.data.get('email', '').lower() == getAuthEmail().lower() || resource.data.get('normalizedEmail', '').lower() == getAuthEmail().lower())) ||
         isTenantAdminOrManager(getBusinessId(resource.data))
       );
-      allow create: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (isTenantAdminOrManager(getBusinessId(request.resource.data)) && isValidRoleProfileCompatibility(request.resource.data))
-      );
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (isTenantAdminOrManager(getBusinessId(resource.data)) && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'operational_profile', 'operationalProfile']) || isValidRoleProfileCompatibility(request.resource.data)))
-      );
+      allow create: if isAuthenticated() &&
+        !(getBusinessId(request.resource.data) in ['none', '', null]) &&
+        isAssignableInviteRole(request.resource.data) &&
+        isValidRoleProfileCompatibility(request.resource.data) &&
+        hasValidInviteSenderAttribution(request.resource.data) &&
+        isTenantAdminOrManager(getBusinessId(request.resource.data)) &&
+        canSenderAssignInviteRole(request.resource.data, getBusinessId(request.resource.data));
+      allow update: if isAuthenticated() &&
+        isTenantAdminOrManager(getBusinessId(resource.data)) &&
+        getBusinessId(request.resource.data) == getBusinessId(resource.data) &&
+        canSenderAssignInviteRole(resource.data, getBusinessId(resource.data)) &&
+        hasImmutableInviteFields(resource.data, request.resource.data) &&
+        isValidInviteUpdateTransition(resource.data, request.resource.data) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'operational_profile', 'operationalProfile']) || (
+          isAssignableInviteRole(request.resource.data) &&
+          isValidRoleProfileCompatibility(request.resource.data) &&
+          canSenderAssignInviteRole(request.resource.data, getBusinessId(resource.data))
+        ));
       allow delete: if isAuthenticated() && (
         isSuperAdmin() || 
         isTenantAdminOrManager(getBusinessId(resource.data))

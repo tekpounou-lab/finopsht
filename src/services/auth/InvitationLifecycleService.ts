@@ -13,10 +13,8 @@ import {
 import { Invitation, Employee } from "../../types";
 import { EmployeeRepository } from "../../repositories/EmployeeRepository";
 import { EmployeeAuditService } from "../audit/EmployeeAuditService";
-import {
-  extractRawOperationalProfileFromRecord,
-  validateRoleOperationalProfileCompatibility
-} from "../../domains/rbac/operationalProfilePolicy";
+import { extractRawOperationalProfileFromRecord } from "../../domains/rbac/operationalProfilePolicy";
+import { validateInviteRoleAssignment } from "../../domains/rbac/invitationRolePolicy";
 
 export const InvitationLifecycleService = {
   /**
@@ -48,13 +46,16 @@ export const InvitationLifecycleService = {
       throw new Error("CONFLICTING_OPERATIONAL_PROFILE_FIELDS: Incohérence entre operational_profile et operationalProfile.");
     }
 
-    const compat = validateRoleOperationalProfileCompatibility(params.role, profileInfo.rawValue, {
-      allowLegacyBarberAlias: false,
-      allowMissingForExecutiveOrOversight: true
+    const roleValidation = validateInviteRoleAssignment({
+      senderRole: actor.role,
+      targetRole: params.role,
+      operationalProfile: profileInfo.rawValue,
+      allowLegacyBarberAlias: false
     });
-    if (!compat.valid) {
-      throw new Error(`${compat.code}: ${compat.reason}`);
+    if (!roleValidation.valid) {
+      throw new Error(`${roleValidation.code}: ${roleValidation.reason}`);
     }
+    const compat = { normalizedProfile: roleValidation.normalizedProfile };
 
     const normalizedProfileFields = compat.normalizedProfile
       ? {
@@ -126,6 +127,9 @@ export const InvitationLifecycleService = {
       branchId: params.branchId,
       departmentId: params.departmentId,
       status: "PENDING",
+      senderId: actor.id,
+      senderName: actor.name,
+      senderRole: roleValidation.senderRole,
       invitedAt: new Date().toISOString(),
       token,
       expiresAt: expiresAt.toISOString()

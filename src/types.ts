@@ -762,6 +762,10 @@ export interface Invitation {
   status: "PENDING" | "ACCEPTED" | "REVOKED" | "EXPIRED" | "REJECTED" | "SENT";
   invitedAt: string;
   invitedBy?: string;
+  senderId?: string;
+  sender_id?: string;
+  senderName?: string;
+  senderRole?: string;
   token?: string; // unique transaction token
   expiresAt?: string; // invitation expiration date
   acceptedAt?: any;

@@ -21,6 +21,7 @@ import {
 import { TillSessionAdminService } from "./src/domains/cash/services/TillSessionAdminService";
 import { BusinessActivationService } from "./src/services/business/BusinessActivationService";
 import { InvitationService, ASSIGNABLE_INVITE_ROLES, INVITE_SENDER_ROLES } from "./src/services/business/InvitationService";
+import { validateInviteRoleAssignment } from "./src/domains/rbac/invitationRolePolicy";
 import {
   RECEIVABLE_READ_ROLES as CANONICAL_RECEIVABLE_READ_ROLES,
   RECEIVABLE_APPROVE_ROLES as CANONICAL_RECEIVABLE_APPROVE_ROLES,
@@ -1469,31 +1470,6 @@ export async function createApp() {
       if (!businessId) return;
 
       const senderRole = (req.user.role || "").trim().toUpperCase();
-      if (!req.user.isSuperAdmin && !INVITE_SENDER_ROLES.has(senderRole)) {
-        return res.status(403).json({
-          error: "FORBIDDEN_ROLE",
-          message: "Your role is not authorized to send invitations."
-        });
-      }
-
-      const targetRole = (role || "EMPLOYEE").trim().toUpperCase();
-      if (targetRole === "SUPER_ADMIN" || !ASSIGNABLE_INVITE_ROLES.has(targetRole)) {
-        return res.status(403).json({
-          error: "FORBIDDEN_ROLE_ASSIGNMENT",
-          message: "Cannot assign SUPER_ADMIN or unapproved role via invitation."
-        });
-      }
-
-      if (
-        !req.user.isSuperAdmin &&
-        senderRole === "MANAGER" &&
-        (targetRole === "OWNER" || targetRole === "ADMIN")
-      ) {
-        return res.status(403).json({
-          error: "FORBIDDEN_ROLE_ASSIGNMENT",
-          message: "Managers cannot invite OWNER or ADMIN roles."
-        });
-      }
 
       if (!email || !String(email).trim()) {
         return res.status(400).json({ error: "MISSING_INVITATION_DETAILS", message: "Missing recipient email." });
@@ -1508,17 +1484,22 @@ export async function createApp() {
         });
       }
 
-      const compat = validateRoleOperationalProfileCompatibility(targetRole, inviteProfileInfo.rawValue, {
-        allowLegacyBarberAlias: false,
-        allowMissingForExecutiveOrOversight: true
+      const roleValidation = validateInviteRoleAssignment({
+        senderRole,
+        senderIsSuperAdmin: req.user.isSuperAdmin,
+        targetRole: role,
+        operationalProfile: inviteProfileInfo.rawValue,
+        allowLegacyBarberAlias: false
       });
-      if (!compat.valid) {
+      if (!roleValidation.valid) {
         return res.status(403).json({
-          error: compat.code,
-          code: compat.code,
-          message: compat.reason
+          error: roleValidation.code,
+          code: roleValidation.code,
+          message: roleValidation.reason
         });
       }
+      const targetRole = roleValidation.targetRole;
+      const compat = { normalizedProfile: roleValidation.normalizedProfile };
 
       const verifiedSender = {
         uid: req.user.uid,
@@ -1678,6 +1659,7 @@ export async function createApp() {
         error instanceof ServerProfileVerificationError ||
         PROFILE_SECURITY_ERROR_CODES.has(msg) ||
         msg === "INVITATION_RECIPIENT_MISMATCH" ||
+        msg === "FORBIDDEN_ROLE" ||
         msg === "FORBIDDEN_ROLE_ASSIGNMENT" ||
         msg === "TENANT_CONFLICT_EXISTING_MEMBERSHIP" ||
         msg === "EMAIL_VERIFICATION_REQUIRED" ||
