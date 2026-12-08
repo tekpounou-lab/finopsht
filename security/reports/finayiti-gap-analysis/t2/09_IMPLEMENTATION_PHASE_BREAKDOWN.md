@@ -1,0 +1,10 @@
+# 09 — DÉCOUPAGE EN PHASES D'IMPLÉMENTATION P0 (Workstream I)
+
+| Phase | Objectif | Fichiers cibles | Dépendances | Critères PASS / FAIL & Stop-Gate |
+|---|---|---|---|---|
+| **Phase P0-1** | Migrer les producteurs GL client UI & créances (`DashboardShell`, `EmployeeReceivableRepository`) | `src/components/DashboardShell.tsx`, `src/repositories/EmployeeReceivableRepository.ts`, `server.ts` (nouveau `POST /api/ledger/entries`) | Aucune | **PASS :** 0 écriture client directe depuis ces 2 fichiers ; tests émulateur PASS. **Rollback :** revert commit. |
+| **Phase P0-2** | Migrer `LedgerRepository` (save/reverse/bulk) & `PayrollRepository` (`sealCycleWithBatch`/`rollbackCycleWithBatch`) vers Admin SDK | `src/repositories/LedgerRepository.ts`, `src/repositories/PayrollRepository.ts`, `server.ts` | P0-1 | **PASS :** `sealCycle` et `reverseTransaction` passent par API serveur avec Maker-Checker. **Stop-gate :** 0 régression paie/GL. |
+| **Phase P0-3** | Supprimer/bloquer les mutations client `balance_cents` legacy (`CashTransferEngine`, `TellerTransactionEngine`, `TillSessionEngine`, `CashManagementRepository`) | `src/repositories/CashManagementRepository.ts`, `src/domains/cash/services/*` | P0-2 | **PASS :** 100 % des mouvements caisse passent par `/api/cash/*`. |
+| **Phase P0-4** | Verrouiller `firestore.rules` (`ledger_transactions` `if false`, `cash_tills`/`branch_safes` `balance_cents` protégé) | `firestore.rules` | P0-1, P0-2, P0-3 | **PASS :** tests `P0-E2E-01` à `P0-E2E-11` verts sur `demo-finopsht-emulator`. **Rollback :** redéploiement rules précédentes. |
+| **Phase P0-5** | Idempotence persistante Firestore (remplacer `activeTillLocks` en mémoire) | `TillSessionDomain.ts`, `TillSessionAdminService.ts` | P0-4 | **PASS :** concurrence multi-requêtes sans double clôture/réouverture. |
+| **Phase P0-6** | Service de réconciliation GL ↔ `balance_cents` (`TillBalanceReconciliationService`) | Nouveau service serveur + route lecture | P0-4 | **PASS :** comparaison automatique sans écart non justifié. |
