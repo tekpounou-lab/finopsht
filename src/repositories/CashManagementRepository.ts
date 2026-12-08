@@ -20,6 +20,7 @@ import { Employee } from "../types";
 import { EmployeeRepository } from "./EmployeeRepository";
 import { CashAccountMapping } from "../domains/cash/validation/cashAccountMapping";
 import { EmployeeCashEligibilityService } from "../domains/cash/services/EmployeeCashEligibilityService";
+import { safeFetchJson } from "../utils/safeFetch";
 
 export class CashManagementRepository {
   // --- CASH TILLS (NIVEAU 3) ---
@@ -53,35 +54,27 @@ export class CashManagementRepository {
   }
 
   static async saveTill(till: CashTill): Promise<void> {
-    if (!db || !till.id) return;
-    try {
-      // Ensure authoritative accounting account mapping
-      if (!till.linked_account_code) {
-        const resolved = CashAccountMapping.resolveTillAccount(till.currency);
-        till.linked_account_code = resolved.accountCode;
-        till.linked_account_name = resolved.accountName;
-      }
-      till.type = "TILL";
-      // Validate mapping integrity (prevent currency mismatch)
-      CashAccountMapping.validateCashLocationMapping("TILL", till.currency, till.linked_account_code);
-
-      const ref = doc(db, "cash_tills", till.id);
-      await setDoc(ref, till, { merge: true });
-    } catch (err) {
-      console.error("Firestore save cash till error:", err);
-      throw err;
+    if (!till.id) return;
+    if (!till.linked_account_code) {
+      const resolved = CashAccountMapping.resolveTillAccount(till.currency);
+      till.linked_account_code = resolved.accountCode;
+      till.linked_account_name = resolved.accountName;
     }
+    till.type = "TILL";
+    CashAccountMapping.validateCashLocationMapping("TILL", till.currency, till.linked_account_code);
+
+    const { balance_cents: _ignoredClientBalance, ...safeTillPayload } = till as any;
+    await safeFetchJson("/api/cash/tills", {
+      method: "POST",
+      headers: { "x-idempotency-key": `till_save_${till.id}_${Date.now()}` },
+      body: JSON.stringify(safeTillPayload)
+    });
   }
 
-  static async deleteTill(tillId: string): Promise<void> {
-    if (!db || !tillId) return;
-    try {
-      const ref = doc(db, "cash_tills", tillId);
-      await deleteDoc(ref);
-    } catch (err) {
-      console.error("Firestore delete cash till error:", err);
-      throw err;
-    }
+  static async deleteTill(_tillId: string): Promise<void> {
+    throw new Error(
+      "[CASH_CLIENT_DELETE_DISABLED] La suppression directe d'une caisse depuis le Client SDK est interdite."
+    );
   }
 
   // --- BRANCH SAFES (NIVEAUX 1 & 2) ---
@@ -115,35 +108,27 @@ export class CashManagementRepository {
   }
 
   static async saveSafe(safe: BranchSafe): Promise<void> {
-    if (!db || !safe.id) return;
-    try {
-      // Ensure authoritative accounting account mapping
-      if (!safe.linked_account_code) {
-        const resolved = CashAccountMapping.resolveSafeAccount(safe.currency);
-        safe.linked_account_code = resolved.accountCode;
-        safe.linked_account_name = resolved.accountName;
-      }
-      safe.type = "SAFE";
-      // Validate mapping integrity (prevent customer receivables or revenue on safes)
-      CashAccountMapping.validateCashLocationMapping("SAFE", safe.currency, safe.linked_account_code);
-
-      const ref = doc(db, "branch_safes", safe.id);
-      await setDoc(ref, safe, { merge: true });
-    } catch (err) {
-      console.error("Firestore save branch safe error:", err);
-      throw err;
+    if (!safe.id) return;
+    if (!safe.linked_account_code) {
+      const resolved = CashAccountMapping.resolveSafeAccount(safe.currency);
+      safe.linked_account_code = resolved.accountCode;
+      safe.linked_account_name = resolved.accountName;
     }
+    safe.type = "SAFE";
+    CashAccountMapping.validateCashLocationMapping("SAFE", safe.currency, safe.linked_account_code);
+
+    const { balance_cents: _ignoredClientBalance, ...safePayload } = safe as any;
+    await safeFetchJson("/api/cash/safes", {
+      method: "POST",
+      headers: { "x-idempotency-key": `safe_save_${safe.id}_${Date.now()}` },
+      body: JSON.stringify(safePayload)
+    });
   }
 
-  static async deleteSafe(safeId: string): Promise<void> {
-    if (!db || !safeId) return;
-    try {
-      const ref = doc(db, "branch_safes", safeId);
-      await deleteDoc(ref);
-    } catch (err) {
-      console.error("Firestore delete branch safe error:", err);
-      throw err;
-    }
+  static async deleteSafe(_safeId: string): Promise<void> {
+    throw new Error(
+      "[CASH_CLIENT_DELETE_DISABLED] La suppression directe d'un coffre-fort depuis le Client SDK est interdite."
+    );
   }
 
   // --- TILL SESSIONS ---
@@ -165,15 +150,10 @@ export class CashManagementRepository {
     }
   }
 
-  static async saveSession(session: TillSession): Promise<void> {
-    if (!db || !session.id) return;
-    try {
-      const ref = doc(db, "till_sessions", session.id);
-      await setDoc(ref, session, { merge: true });
-    } catch (err) {
-      console.error("Firestore save till session error:", err);
-      throw err;
-    }
+  static async saveSession(_session: TillSession): Promise<void> {
+    throw new Error(
+      "[TILL_SESSION_CLIENT_WRITE_DISABLED] La modification directe de till_sessions depuis le Client SDK est interdite."
+    );
   }
 
   // --- INTERNAL TRANSFERS ---
@@ -201,34 +181,19 @@ export class CashManagementRepository {
     }
   }
 
-  static async saveTransfer(transfer: InternalTransfer): Promise<void> {
-    if (!db || !transfer.id) return;
-    try {
-      const ref = doc(db, "internal_transfers", transfer.id);
-      await setDoc(ref, transfer, { merge: true });
-    } catch (err) {
-      console.error("Firestore save internal transfer error:", err);
-      throw err;
-    }
+  static async saveTransfer(_transfer: InternalTransfer): Promise<void> {
+    throw new Error(
+      "[INTERNAL_TRANSFER_CLIENT_WRITE_DISABLED] La modification directe d'un transfert interne depuis le Client SDK est interdite. Utilisez /api/transfers/internal/*."
+    );
   }
 
   static async assignTillTeller(tillId: string, tellerId: string, tellerName: string): Promise<void> {
-    if (!db || !tillId) return;
-    try {
-      const ref = doc(db, "cash_tills", tillId);
-      await setDoc(
-        ref,
-        {
-          assigned_teller_id: tellerId,
-          assigned_teller_name: tellerName,
-          updated_at: new Date().toISOString()
-        },
-        { merge: true }
-      );
-    } catch (err) {
-      console.error("Firestore assignTillTeller error:", err);
-      throw err;
-    }
+    if (!tillId) return;
+    await safeFetchJson(`/api/cash/tills/${encodeURIComponent(tillId)}/assign`, {
+      method: "POST",
+      headers: { "x-idempotency-key": `till_assign_${tillId}_${tellerId}_${Date.now()}` },
+      body: JSON.stringify({ tellerId, tellerName })
+    });
   }
 
   // --- AUTO PROVISIONING & ASSIGNMENT WITH EXISTING EMPLOYEES (SERVER-SIDE ADMIN SDK PATH - PHASE D2) ---

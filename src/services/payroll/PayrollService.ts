@@ -840,91 +840,74 @@ export const PayrollService = {
 
     console.debug(`[Payroll] Sealing cycle ${cycle.id} cryptographically...`);
 
+    const actorName = options.currentUser?.name || "SYSTEM";
+    let sealedCycleResult: PayrollCycle;
+    let glTransactions: LedgerTransaction[] = [];
+    let sealSignature = "";
+
+    if (options.firestoreAdmin) {
+      const adminSealModulePath = "../../domains/payroll/services/PayrollSealingAdminService";
+      const { PayrollSealingAdminService } = await import(/* @vite-ignore */ adminSealModulePath);
+      const adminRes = await PayrollSealingAdminService.sealPayrollCycle({
+        adminDb: options.firestoreAdmin,
+        actor: {
+          uid: actorId || "SYSTEM",
+          email: (options.currentUser as any)?.email || "",
+          name: actorName,
+          role: options.currentUser?.role || "SYSTEM",
+          business_id: businessId,
+          branch_id: (options.currentUser as any)?.branch_id || (options.currentUser as any)?.branchId,
+          accountStatus: "ACTIVE",
+          isSuperAdmin: options.currentUser?.role === "SUPER_ADMIN"
+        } as any,
+        cycleId: cycle.id,
+        idempotencyKey: `payroll_seal_${cycle.id}_${actorId || "SYSTEM"}`,
+        body: {
+          businessId,
+          branchId: (cycle as any).branchId || (cycle as any).branch_id,
+          skipMakerChecker: Boolean((options as any).skipMakerChecker),
+          records
+        }
+      });
+      sealedCycleResult = adminRes.cycle;
+      glTransactions = adminRes.ledgerTransactions;
+      sealSignature = adminRes.sealSignature;
+    } else {
+      // P0-2.12: Exclusive backend-owned atomic sealing (no Client SDK writes, errors propagate cleanly)
+      const backendRes = await PayrollRepository.sealCycleBackend({
+        cycleId: cycle.id,
+        businessId,
+        branchId: (cycle as any).branchId || (cycle as any).branch_id,
+        skipMakerChecker: Boolean((options as any).skipMakerChecker),
+        records
+      });
+      sealedCycleResult = backendRes.cycle;
+      glTransactions = backendRes.ledgerTransactions;
+      sealSignature = backendRes.sealSignature;
+    }
+
     const totalGross = records.reduce((acc, r) => acc + (r.grossSalary || (r.gross_salary_cents ? r.gross_salary_cents / 100 : 0)), 0);
     const totalNet = records.reduce((acc, r) => acc + (r.netPaid || (r.net_salary_cents ? r.net_salary_cents / 100 : 0)), 0);
 
     const forensicLog = await ForensicLogRepository.createAndSignLog({
       business_id: businessId,
       actorId: options.currentUser?.id || "SYSTEM",
-      userName: options.currentUser?.name || "SYSTEM",
+      userName: actorName,
       userRole: options.currentUser?.role || "SYSTEM",
       action: "PAYROLL_CYCLE_SEALED",
-      details: `Cycle de paie scellé avec empreinte SHA-256. Total Brut: ${totalGross.toLocaleString()} HTG, Net: ${totalNet.toLocaleString()} HTG, Effectif: ${records.length}`,
+      details: `Cycle de paie scellé atomiquement côté serveur. Total Brut: ${totalGross.toLocaleString()} HTG, Net: ${totalNet.toLocaleString()} HTG, Effectif: ${records.length}`,
       beforeState: { status: cycle.status },
-      afterState: { status: "SEALED", totalGross, totalNet, recordsCount: records.length },
+      afterState: { status: "SEALED", totalGross, totalNet, recordsCount: records.length, sealSignature },
       timestamp: new Date().toISOString(),
     });
 
     const sealedRecords = records.map((rec) => ({
       ...rec,
       status: "SEALED" as any,
-      hashSignature: rec.hashSignature || forensicLog.signature,
+      hashSignature: rec.hashSignature || sealSignature || forensicLog.signature,
     }));
 
-    // Generate balanced double-entry accounting transactions for Grand Livre (Conditioned strictly upon SEALED status)
-    const { transactions: glTransactions, journalEntry } = AccountingEngine.createPayrollJournalEntry(
-      cycle,
-      records,
-      businessId,
-      { uid: options.currentUser?.id || "SYSTEM", name: options.currentUser?.name || "SYSTEM" }
-    );
-
-    console.debug(`[Payroll] Generated ${glTransactions.length} GL entries for cycle ${cycle.id} (Entry ${journalEntry.id}, Balanced: ${journalEntry.isBalanced}).`);
-
-    // Perform atomic persistence via PayrollRepository
-    try {
-      await PayrollRepository.sealCycleAtomic({
-        cycle: {
-          ...cycle,
-          sealSignature: forensicLog.signature,
-          sealedAt: new Date().toISOString(),
-          sealedBy: options.currentUser?.name || "SYSTEM",
-          business_id: businessId,
-        },
-        payslips: sealedRecords as any[],
-        ledgerTransactions: glTransactions,
-        forensicLog,
-        firestoreAdmin: options?.firestoreAdmin,
-      });
-    } catch (e) {
-      console.warn("[Payroll] PayrollRepository.sealCycleAtomic fallback to direct Firestore set:", e);
-      
-      // Fallback direct persistence
-      const cycleRef = doc(db, "payroll_cycles", cycle.id);
-      await setDoc(cycleRef, {
-        ...cycle,
-        status: "SEALED",
-        sealSignature: forensicLog.signature,
-        sealedAt: new Date().toISOString(),
-        sealedBy: options.currentUser?.name || "SYSTEM",
-        business_id: businessId,
-        updated_at: serverTimestamp(),
-      }, { merge: true });
-
-      for (const rec of sealedRecords) {
-        const recRef = doc(db, "payroll_records", rec.id);
-        await setDoc(recRef, {
-          ...rec,
-          status: "SEALED",
-          business_id: businessId,
-          updated_at: serverTimestamp(),
-        }, { merge: true });
-      }
-
-      // Persist GL transactions into ledger_transactions
-      for (const tx of glTransactions) {
-        const txRef = doc(db, "ledger_transactions", tx.id);
-        await setDoc(txRef, {
-          ...tx,
-          business_id: businessId,
-          updated_at: serverTimestamp(),
-        }, { merge: true });
-      }
-
-      await ForensicLogRepository.writeForensicLog(forensicLog);
-    }
-
-    // Notify state & event listeners
+    // Notify state & event listeners ONLY AFTER confirmed backend persistence
     if (options.onAddTransaction) {
       glTransactions.forEach((tx) => options.onAddTransaction!(tx));
     }
@@ -932,8 +915,8 @@ export const PayrollService = {
     if (options.onUpdateCycle) {
       options.onUpdateCycle(cycle.id, {
         status: "SEALED",
-        sealedAt: new Date().toISOString(),
-        sealedBy: options.currentUser?.name || "SYSTEM",
+        sealedAt: sealedCycleResult.sealedAt || new Date().toISOString(),
+        sealedBy: sealedCycleResult.sealedBy || actorName,
         business_id: businessId,
       });
     }
@@ -1039,192 +1022,64 @@ export const PayrollService = {
     const actorName = options.currentUser?.name || "SYSTEM";
     const reason = options.reason || "Contre-passation et annulation comptable du cycle scellé";
 
-    // 1. Create a new DRAFT cycle for the reversal
-    const reversalCycleId = `cyc_rev_${cycle.id.replace(/^cyc_/, "")}_${Date.now().toString(36)}`;
-    const reversalCycleName = `[CONTRE-PASSATION] ${cycle.cycleName || cycle.label || cycle.id}`;
+    let reversalCycle: PayrollCycle;
+    let reversalRecords: PayrollRecord[];
+    let reversalTransactions: LedgerTransaction[] = [];
+    let recoveryProposals: EmployeeReceivable[] = [];
 
-    const reversalCycle: PayrollCycle = {
-      ...cycle,
-      id: reversalCycleId,
-      business_id: businessId,
-      cycleName: reversalCycleName,
-      label: reversalCycleName,
-      status: "DRAFT",
-      startDate: cycle.startDate,
-      endDate: cycle.endDate,
-      start_date: cycle.start_date || cycle.startDate,
-      end_date: cycle.end_date || cycle.endDate,
-      effectiveAccountingDate: now.split("T")[0],
-      employeeIds: cycle.employeeIds,
-      excludedEmployeeIds: cycle.excludedEmployeeIds || [],
-      enableTaxes: (cycle as any).enableTaxes !== false,
-      reversalOfCycleId: cycle.id,
-      isReversed: false,
-      created_at: now,
-      updated_at: now,
-      generated_by: actorName,
-      recordsCount: records.length,
-    } as any;
-
-    // 2. Create inverse payslips / records capturing EVERY monetary component
-    const reversalRecords: PayrollRecord[] = records.map((r) => {
-      // Monetary amounts (HTG / Cents)
-      const grossAmt = r.grossSalary || (r.gross_salary_cents ? r.gross_salary_cents / 100 : 0);
-      const grossC = r.gross_salary_cents ?? Math.round(grossAmt * 100);
-
-      const netAmt = r.netPaid || (r.net_salary_cents ? r.net_salary_cents / 100 : 0);
-      const netC = r.net_salary_cents ?? Math.round(netAmt * 100);
-
-      const baseAmt = r.baseSalary || (r.base_salary_cents ? r.base_salary_cents / 100 : 0);
-      const baseC = r.base_salary_cents ?? Math.round(baseAmt * 100);
-      const theoBaseC = r.theoretical_quincena_base_cents ?? baseC;
-
-      const cnssAmt = r.cnssDeduction || (r.cnss_employee_cents ? r.cnss_employee_cents / 100 : 0);
-      const cnssC = r.cnss_employee_cents ?? Math.round(cnssAmt * 100);
-
-      const cnsAmt = r.cnsDeduction || (r.cns_employee_cents ? r.cns_employee_cents / 100 : 0);
-      const cnsC = r.cns_employee_cents ?? Math.round(cnsAmt * 100);
-
-      const taxAmt = (r as any).taxDeduction || ((r as any).tax_employee_cents ? (r as any).tax_employee_cents / 100 : 0);
-      const taxC = (r as any).tax_employee_cents ?? Math.round(taxAmt * 100);
-
-      const onaEmprAmt = (r as any).onaEmployer || (r.cnss_employer_cents ? r.cnss_employer_cents / 100 : 0);
-      const onaEmprC = r.cnss_employer_cents ?? Math.round(onaEmprAmt * 100);
-
-      const ofatmaEmprAmt = (r as any).ofatmaEmployer || (r.cns_employer_cents ? r.cns_employer_cents / 100 : 0);
-      const ofatmaEmprC = r.cns_employer_cents ?? Math.round(ofatmaEmprAmt * 100);
-
-      const empContribTot = r.employeeContributionsTotal ?? ((r as any).employee_contributions_cents ? (r as any).employee_contributions_cents / 100 : (cnssAmt + cnsAmt + taxAmt));
-      const emprContribTot = r.employerContributionsTotal ?? ((r as any).employer_contributions_cents ? (r as any).employer_contributions_cents / 100 : (onaEmprAmt + ofatmaEmprAmt));
-      const emprCostTot = r.employerPayrollCostTotal ?? (grossAmt + emprContribTot);
-
-      const advAmt = r.advancesTreated || r.advances || (r.debts_deduction_cents ? r.debts_deduction_cents / 100 : 0);
-      const advC = r.debts_deduction_cents ?? Math.round(advAmt * 100);
-
-      const penAmt = r.penalties || r.penalty || r.absencePenalties || (r.penalties_cents ? r.penalties_cents / 100 : 0);
-      const penC = r.penalties_cents ?? Math.round(penAmt * 100);
-
-      const primesAmt = r.primes || r.bonuses || r.bonusesAddition || (r.bonuses_cents ? r.bonuses_cents / 100 : 0);
-      const primesC = r.bonuses_cents ?? Math.round(primesAmt * 100);
-
-      const commAmt = r.commissions || (r.commission_cents ? r.commission_cents / 100 : 0);
-      const commC = r.commission_cents ?? Math.round(commAmt * 100);
-
-      const otAmt = r.overtimePayout || (r.overtime_cents ? r.overtime_cents / 100 : 0);
-      const otC = r.overtime_cents ?? Math.round(otAmt * 100);
-
-      const salesAmt = r.salesHtg || (r.sales_cents ? r.sales_cents / 100 : 0);
-      const salesC = r.sales_cents ?? Math.round(salesAmt * 100);
-
-      return {
-        ...r,
-        id: `rec_rev_${r.id}_${Date.now().toString(36)}`,
-        cycleId: reversalCycleId,
-        payroll_cycle_id: reversalCycleId,
-        business_id: businessId,
-        reversalOfPayrollRecordId: r.id,
-        reversalOfRecordId: r.id,
-        isReversal: true,
-        // Invert all monetary amounts (HTG & Cents)
-        grossSalary: -grossAmt,
-        gross_salary_cents: -grossC,
-        netPaid: -netAmt,
-        net_salary_cents: -netC,
-        baseSalary: -baseAmt,
-        base_salary_cents: -baseC,
-        theoretical_quincena_base_cents: -theoBaseC,
-        cnssDeduction: -cnssAmt,
-        cnss_employee_cents: -cnssC,
-        cnsDeduction: -cnsAmt,
-        cns_employee_cents: -cnsC,
-        taxDeduction: -taxAmt,
-        tax_employee_cents: -taxC,
-        onaEmployer: -onaEmprAmt,
-        cnss_employer_cents: -onaEmprC,
-        ofatmaEmployer: -ofatmaEmprAmt,
-        cns_employer_cents: -ofatmaEmprC,
-        employer_tax_cents: -(onaEmprC + ofatmaEmprC),
-        employer_deductions_cents: -(onaEmprC + ofatmaEmprC),
-        employeeContributionsTotal: -empContribTot,
-        employerContributionsTotal: -emprContribTot,
-        employerPayrollCostTotal: -emprCostTot,
-        advancesTreated: -advAmt,
-        advances: -advAmt,
-        debts_deduction_cents: -advC,
-        penalties: -penAmt,
-        penalty: -penAmt,
-        absencePenalties: -penAmt,
-        penalties_cents: -penC,
-        primes: -primesAmt,
-        bonuses: -primesAmt,
-        bonusesAddition: -primesAmt,
-        bonuses_cents: -primesC,
-        prime_cents: -primesC,
-        commissions: -commAmt,
-        commission_cents: -commC,
-        overtimePayout: -otAmt,
-        overtime_cents: -otC,
-        salesHtg: -salesAmt,
-        sales_cents: -salesC,
-        // Preserve non-monetary quantities (hours, rates, counts)
-        workedHours: r.workedHours,
-        worked_minutes: r.worked_minutes,
-        overtimeHours: r.overtimeHours,
-        commission_rate_used: r.commission_rate_used,
-        status: "DRAFT" as any,
-        notes: `Contre-passation du bulletin ${r.id} (Cycle scellé: ${cycle.id}). ${reason}`,
-        created_at: now,
-        updated_at: now,
-      };
-    });
-
-    // 3. Generate inverse GL journal entries (handling Case A vs Case B)
-    const { transactions: reversalTransactions, journalEntry: reversalJournalEntry, settlementStatus } =
-      AccountingEngine.createPayrollReversalJournalEntry(
-        cycle,
-        records,
-        businessId,
-        { uid: actorId, name: actorName },
-        reason,
-        options.ledgerTransactions
-      );
-
-    console.debug(`[Payroll] Generated ${reversalTransactions.length} reversal GL transactions for cycle ${cycle.id} (Settlement status: ${settlementStatus})`);
-
-    // 3b. If payroll was already disbursed (Case B), generate recovery proposals requiring human approval
-    const recoveryProposals: any[] = [];
-    if (settlementStatus === "SETTLEMENT_PRESERVED_PENDING_RECOVERY") {
-      records.forEach((origRec) => {
-        const netAmt = origRec.netPaid || (origRec.net_salary_cents ? origRec.net_salary_cents / 100 : 0);
-        if (netAmt > 0) {
-          const revRec = reversalRecords.find((r) => r.reversalOfPayrollRecordId === origRec.id || r.employeeId === origRec.employeeId);
-          const proposal = EmployeeReceivableService.createProposal({
-            businessId,
-            originalPayrollCycleId: cycle.id,
-            originalPayrollRecordId: origRec.id,
-            reversalCycleId,
-            reversalPayrollRecordId: revRec?.id,
-            employeeId: origRec.employeeId,
-            employeeName: origRec.employeeName,
-            recoverableAmount: netAmt,
-            currency: (cycle.currency as any) === "USD" ? "USD" : "HTG",
-            creator: { id: actorId, name: actorName, role: options.currentUser?.role },
-            notes: `Trop-perçu salarial suite à la contre-passation du cycle scellé ${cycle.id} (${cycle.cycleName || cycle.label}).`,
-          });
-          recoveryProposals.push(proposal);
+    if (options.firestoreAdmin) {
+      const adminModulePath = "../../domains/payroll/services/PayrollReversalAdminService";
+      const { PayrollReversalAdminService } = await import(/* @vite-ignore */ adminModulePath);
+      const adminRes = await PayrollReversalAdminService.reversePayrollCycle({
+        adminDb: options.firestoreAdmin,
+        actor: {
+          uid: actorId,
+          email: (options.currentUser as any)?.email || "",
+          name: actorName,
+          role: actorRole || "SYSTEM",
+          business_id: businessId,
+          branch_id: (options.currentUser as any)?.branch_id || (options.currentUser as any)?.branchId,
+          accountStatus: "ACTIVE",
+          isSuperAdmin: actorRole === "SUPER_ADMIN"
+        } as any,
+        cycleId: cycle.id,
+        idempotencyKey: `payroll_rev_${cycle.id}_${actorId}`,
+        body: {
+          businessId,
+          branchId: (cycle as any).branchId || (cycle as any).branch_id,
+          reason,
+          records,
+          ledgerTransactions: options.ledgerTransactions
         }
       });
-      console.debug(`[Payroll] Created ${recoveryProposals.length} pending employee recovery proposals for cycle ${cycle.id}`);
+      reversalCycle = adminRes.reversalCycle;
+      reversalRecords = adminRes.reversalRecords;
+      reversalTransactions = adminRes.reversalTransactions;
+      recoveryProposals = adminRes.recoveryProposals;
+    } else {
+      // P0-2.11: Exclusive backend-owned atomic reversal (no Client SDK writes, errors propagate cleanly)
+      const backendRes = await PayrollRepository.reverseCycleBackend({
+        cycleId: cycle.id,
+        businessId,
+        branchId: (cycle as any).branchId || (cycle as any).branch_id,
+        reason,
+        records,
+        ledgerTransactions: options.ledgerTransactions
+      });
+      reversalCycle = backendRes.reversalCycle;
+      reversalRecords = backendRes.reversalRecords;
+      reversalTransactions = backendRes.reversalTransactions;
+      recoveryProposals = backendRes.recoveryProposals;
     }
 
-    // 4. Create signed forensic audit log
+    const reversalCycleId = reversalCycle.id;
     const forensicLog = await ForensicLogRepository.createAndSignLog({
       business_id: businessId,
       actorId,
       userName: actorName,
       userRole: options.currentUser?.role || "SYSTEM",
       action: "PAYROLL_CYCLE_REVERSED",
-      details: `Contre-passation du cycle de paie scellé ${cycle.id} (${cycle.cycleName || cycle.label}). Nouveau cycle DRAFT: ${reversalCycleId}. Status règlement: ${settlementStatus}. Proposals: ${recoveryProposals.length}. Motif: ${reason}`,
+      details: `Contre-passation atomique du cycle scellé ${cycle.id} (${cycle.cycleName || cycle.label}). Nouveau cycle DRAFT: ${reversalCycleId}. Motif: ${reason}`,
       beforeState: { cycleId: cycle.id, status: "SEALED", isReversed: false },
       afterState: {
         originalCycleId: cycle.id,
@@ -1232,72 +1087,17 @@ export const PayrollService = {
         status: "SEALED",
         isReversed: true,
         reversalRecordsCount: reversalRecords.length,
-        recoveryProposalsCount: recoveryProposals.length,
-        reversalJournalEntryId: reversalJournalEntry.id,
+        recoveryProposalsCount: recoveryProposals.length
       },
       timestamp: now,
     });
 
-    // Set in-memory reversal state on original cycle
+    // Mutate local cycle object only AFTER confirmed backend persistence
     cycle.isReversed = true;
     (cycle as any).reversalCycleId = reversalCycleId;
     (cycle as any).reversedAt = now;
     (cycle as any).reversedBy = actorName;
     (cycle as any).reversalReason = reason;
-
-    // 5. Persist to Firestore
-    try {
-      // 5a. Save new DRAFT reversal cycle
-      const newCycleRef = doc(db, "payroll_cycles", reversalCycleId);
-      await setDoc(newCycleRef, {
-        ...reversalCycle,
-        updated_at: serverTimestamp(),
-      }, { merge: true });
-
-      // 5b. Update original cycle with reversal metadata in Firestore
-      const origCycleRef = doc(db, "payroll_cycles", cycle.id);
-      await setDoc(origCycleRef, {
-        isReversed: true,
-        reversalCycleId,
-        reversedAt: now,
-        reversedBy: actorName,
-        reversalReason: reason,
-        updated_at: serverTimestamp(),
-      }, { merge: true });
-
-      // 5c. Persist inverse records
-      for (const rec of reversalRecords) {
-        const recRef = doc(db, "payroll_records", rec.id);
-        await setDoc(recRef, {
-          ...rec,
-          updated_at: serverTimestamp(),
-        }, { merge: true });
-      }
-
-      // 5d. Persist reversal GL transactions
-      for (const tx of reversalTransactions) {
-        const txRef = doc(db, "ledger_transactions", tx.id);
-        await setDoc(txRef, {
-          ...tx,
-          business_id: businessId,
-          updatedAt: serverTimestamp(),
-        }, { merge: true });
-      }
-
-      // 5e. Persist recovery proposals
-      for (const prop of recoveryProposals) {
-        const propRef = doc(db, "employee_receivables", prop.id);
-        await setDoc(propRef, {
-          ...prop,
-          updatedAt: serverTimestamp(),
-        }, { merge: true });
-      }
-
-      // 5f. Forensic log
-      await ForensicLogRepository.writeForensicLog(forensicLog);
-    } catch (e) {
-      console.warn("[Payroll] Direct Firestore reversal writes had error or offline fallback:", e);
-    }
 
     // 6. Notify callbacks
     if (options.onAddCycle) {

@@ -423,8 +423,8 @@ export class ServerInternalTransferEngine {
         debit_account_name: params.debitAccountName || (destinationType === "SAFE" ? `Coffre ${currency}` : `Caisse ${currency}`),
         credit_account_code: defaultCredit,
         credit_account_name: params.creditAccountName || sourceName,
-        bank_reference: params.bankReference,
-        funding_category: params.fundingCategory
+        ...(params.bankReference !== undefined ? { bank_reference: params.bankReference } : {}),
+        ...(params.fundingCategory !== undefined ? { funding_category: params.fundingCategory } : {})
       };
 
       // Cryptographically signed Forensic Log (v2_server)

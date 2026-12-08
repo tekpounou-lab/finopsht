@@ -464,38 +464,39 @@ export class TellerTransactionEngine {
       created_at: now
     };
 
-    // 7. Atomic Writes
-    for (const lTx of ledgerTransactions) {
-      await LedgerRepository.save(lTx);
-    }
-    await setDoc(doc(db, "teller_transactions", txId), tellerTx);
+    // 7. Atomic Backend Execution (WP-B16 migrated to /api/cash/teller-transactions)
+    const { safeFetchJson } = await import("../../../utils/safeFetch");
+    const apiRes = await safeFetchJson<{
+      success: boolean;
+      transactionId: string;
+      ledgerTransactionId: string;
+      newBalanceCents: number;
+    }>("/api/cash/teller-transactions", {
+      method: "POST",
+      headers: {
+        "x-idempotency-key": params.idempotencyKey || `ttx_${till.id}_${Date.now()}`
+      },
+      body: JSON.stringify({
+        tillId: till.id,
+        branchId: till.branch_id,
+        currency,
+        amountCents,
+        flowBehavior,
+        debitAccountCode: primaryLeg.debit_account_code!,
+        creditAccountCode: primaryLeg.credit_account_code!,
+        businessReference: txId,
+        description: params.notes || params.transactionTypeName || "Opération guichet",
+        category: "CASH_OPERATION",
+        operatorProfile: params.operatorProfile
+      })
+    });
 
-    // 8. Update Till Balance
-    if (flowBehavior === 1) {
-      till.balance_cents += amountCents;
-    } else if (flowBehavior === -1) {
-      till.balance_cents -= amountCents;
+    if (typeof apiRes?.newBalanceCents === "number") {
+      till.balance_cents = apiRes.newBalanceCents;
     }
     till.updated_at = now;
-    await CashManagementRepository.saveTill(till);
-
-    // 9. Forensic Audit Log
-    try {
-      const glSummary = ledgerTransactions.map((l) => `${l.id} (${l.currency})`).join(", ");
-      const log = await ForensicLogRepository.createAndSignLog({
-        business_id: businessId,
-        actorId: operatorId,
-        userName: operatorName,
-        userRole: params.operatorRole || "TELLER",
-        action: "TELLER_TRANSACTION_POSTED",
-        details: `Opération guichet ${params.transactionTypeName} sur ${till.name} : ${(amountCents / 100).toLocaleString()} ${currency} (GL: ${glSummary}).`,
-        afterState: { txId, tillId: till.id, newBalanceCents: till.balance_cents },
-        timestamp: now
-      });
-      await ForensicLogRepository.writeForensicLog(log);
-    } catch (fErr) {
-      console.warn("[TellerTransactionEngine] Forensic log warning:", fErr);
-    }
+    tellerTx.id = apiRes?.transactionId || txId;
+    tellerTx.ledger_transaction_id = apiRes?.ledgerTransactionId || primaryLeg.id;
 
     return { transaction: tellerTx, ledgerTransactions };
   }

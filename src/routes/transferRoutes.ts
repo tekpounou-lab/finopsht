@@ -797,3 +797,72 @@ transferRouter.post("/internal/:transferId/reject", authenticateToken, async (re
     });
   }
 });
+
+// Endpoint 7: Internal Transfer Safe Funding (P0-2.4)
+transferRouter.post("/internal/fund-safe", authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+    }
+
+    const businessId = resolveAuthorizedTenantForRoute(req, res);
+    if (!businessId) return;
+
+    const normalizedRole = (req.user.role || "").trim().toUpperCase();
+    const verifiedActor = await verifyServerEmployeeOperationalProfile({
+      adminDb: getAdminFirestore(),
+      uid: req.user.uid,
+      email: req.user.email,
+      businessId,
+      actorBranchId: req.user.branch_id,
+      claimedBranchId: req.body?.branchId ?? req.body?.branch_id,
+      requireBranchScope: false,
+      actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+      isSuperAdmin: req.user.isSuperAdmin,
+      claimedRole: req.body?.initiatorRole ?? req.body?.operatorRole,
+      claimedProfile: req.body?.operational_profile ?? req.body?.operationalProfile,
+      capability: "transfer_initiate"
+    });
+
+    const actor: ServerActorContext = {
+      uid: req.user.uid,
+      business_id: businessId,
+      role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
+      name: req.user.email || req.user.uid,
+      email: req.user.email,
+      branch_id:
+        verifiedActor.branchId ||
+        req.user.branch_id ||
+        (typeof req.body?.branchId === "string" ? req.body.branchId.trim() : undefined)
+    };
+
+    const idempotencyKey = (req.headers["idempotency-key"] as string) || req.body?.idempotencyKey || undefined;
+    const result = await ServerInternalTransferEngine.fundSafe(
+      {
+        ...req.body,
+        businessId,
+        idempotencyKey
+      },
+      actor
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Demande d'alimentation de coffre enregistrée avec succès.",
+      transfer: result,
+      transferId: result.id,
+      status: result.status
+    });
+  } catch (error: any) {
+    if (error instanceof ServerProfileVerificationError) {
+      return res.status(error.statusCode).json({ error: error.code, message: error.message });
+    }
+    if (error instanceof FinopsException) {
+      return res.status(mapFinopsExceptionStatus(error.code)).json({ error: error.code, message: error.message });
+    }
+    return res.status(500).json({
+      error: "INTERNAL_SERVER_ERROR",
+      message: "Erreur interne lors de la création de l'alimentation de coffre."
+    });
+  }
+});

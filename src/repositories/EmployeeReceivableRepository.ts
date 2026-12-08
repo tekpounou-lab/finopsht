@@ -10,6 +10,7 @@ import {
   serverTimestamp,
 } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { LedgerRepository } from "./LedgerRepository";
 import {
   EmployeeReceivable,
   EmployeeReceivableRepayment,
@@ -140,12 +141,9 @@ export const EmployeeReceivableRepository = {
     // Persist approved receivable
     await this.saveReceivable(approvedReceivable);
 
-    // Persist resulting ledger transactions
-    for (const tx of ledgerTransactions) {
-      const txRef = doc(db, "ledger_transactions", tx.id);
-      await setDoc(txRef, tx, { merge: true }).catch((err) => {
-        console.warn(`[EmployeeReceivableRepository] Warning writing ledger tx ${tx.id}:`, err);
-      });
+    // Persist resulting ledger transactions via backend-owned LedgerRepository
+    if (ledgerTransactions.length > 0) {
+      await LedgerRepository.batchSave(ledgerTransactions);
     }
 
     return { approvedReceivable, ledgerTransactions };

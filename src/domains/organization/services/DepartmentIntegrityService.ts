@@ -2,6 +2,7 @@ import { collection, doc, setDoc, updateDoc, getDocs, query, where } from "fireb
 import { db } from "../../../lib/firebase";
 import { Department, Employee, LedgerTransaction } from "../../../types";
 import { resolveDepartmentName } from "../../../utils/nameResolvers";
+import { LedgerRepository } from "../../../repositories/LedgerRepository";
 
 export interface DepartmentIntegrityReport {
   businessId: string;
@@ -251,14 +252,21 @@ export class DepartmentIntegrityService {
         }
 
         if (tx.departmentId !== targetDeptId || (tx as any).department_id !== targetDeptId) {
-          await updateDoc(doc(db, "ledger_transactions", tx.id), {
-            departmentId: targetDeptId,
-            department_id: targetDeptId,
-            updated_at: new Date().toISOString(),
-          });
-          tx.departmentId = targetDeptId;
-          (tx as any).department_id = targetDeptId;
-          updatedTransactionsCount++;
+          try {
+            await LedgerRepository.repairAttribution(tx.id, {
+              businessId,
+              departmentId: targetDeptId,
+              ...(tx.branchId ? { branchId: tx.branchId } : {}),
+            });
+            tx.departmentId = targetDeptId;
+            (tx as any).department_id = targetDeptId;
+            updatedTransactionsCount++;
+          } catch (txErr: any) {
+            const msg = String(txErr?.message || "");
+            if (!(msg.includes("LEDGER_ENTRY_IMMUTABLE") || msg.includes("409") || msg.includes("contrepassation"))) {
+              throw txErr;
+            }
+          }
         }
       }
 
@@ -314,12 +322,20 @@ export class DepartmentIntegrityService {
     }
 
     for (const tx of transactions) {
-      if (tx.departmentId === departmentId || (tx as any).department_id === departmentId) {
-        await updateDoc(doc(db, "ledger_transactions", tx.id), {
-          departmentId,
-          department_id: departmentId,
-          updated_at: new Date().toISOString(),
-        });
+      if (tx.departmentId === departmentId && (tx as any).department_id !== departmentId) {
+        try {
+          await LedgerRepository.repairAttribution(tx.id, {
+            businessId,
+            departmentId,
+            ...(tx.branchId ? { branchId: tx.branchId } : {}),
+          });
+          (tx as any).department_id = departmentId;
+        } catch (txErr: any) {
+          const msg = String(txErr?.message || "");
+          if (!(msg.includes("LEDGER_ENTRY_IMMUTABLE") || msg.includes("409") || msg.includes("contrepassation"))) {
+            throw txErr;
+          }
+        }
       }
     }
   }

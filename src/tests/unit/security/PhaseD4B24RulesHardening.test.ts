@@ -80,13 +80,13 @@ describe("Phase D4-B-2.4: Firestore Security Rules Client Write Protection Suite
   });
 
   describe("3. Idempotency Collections Protection (/idempotency_keys, /payout_idempotency_locks)", () => {
-    it("3.1 defines /idempotency_keys/{id} with zero client mutation", () => {
+    it("3.1 defines /idempotency_keys/{id} with zero client read or mutation", () => {
       const matchRegex = /match\s+\/idempotency_keys\/\{id\}\s*\{([^}]+)\}/s;
       const match = rules.match(matchRegex);
       expect(match).not.toBeNull();
       const block = match![1];
-      expect(block).toContain("allow create, update, delete: if false;");
-      expect(block).toContain("allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));");
+      expect(block).toMatch(/allow\s+read,\s*write:\s*if\s+false;/);
+      expect(block).not.toMatch(/allow\s+read\s*:/);
     });
 
     it("3.2 defines /payout_idempotency_locks/{id} with zero client mutation", () => {
@@ -128,13 +128,13 @@ describe("Phase D4-B-2.4: Firestore Security Rules Client Write Protection Suite
   });
 
   describe("6. Safe Role Hardening (D4-BA-06 Resolution)", () => {
-    it("6.1 ensures standard tellers cannot directly update branch_safes", () => {
+    it("6.1 ensures no client (neither tellers nor managers/owners) can directly write branch_safes", () => {
       const matchRegex = /match\s+\/branch_safes\/\{id\}\s*\{([^}]+)\}/s;
       const match = rules.match(matchRegex);
       expect(match).not.toBeNull();
       const block = match![1];
-      // Tellers must not have write permissions on branch safes; only Admin or Manager
-      expect(block).toContain("isTenantAdminOrManager(getBusinessId(resource.data))");
+      // P0-2.5 backend-owned lockdown: zero direct client writes on branch_safes
+      expect(block).toMatch(/allow\s+create,\s*update,\s*delete:\s*if\s+false;/);
       expect(block).not.toContain("isTenantCashOperator(getBusinessId(resource.data))");
     });
   });

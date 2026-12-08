@@ -1,8 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { X, ShieldAlert, CheckCircle, AlertTriangle, Play, RefreshCw, Heart, Info, FileCheck } from 'lucide-react';
-import { getDbDoc } from '../../lib/firebase';
-import { setDoc } from 'firebase/firestore';
 import { LedgerTransaction, Branch, Department, Employee, ForensicLog } from '../../types';
+import { LedgerRepository } from '../../repositories/LedgerRepository';
 import { generateSignature, getLocalIP } from '../../data';
 import { LedgerAuditEngine } from '../../services/accounting/LedgerAuditEngine';
 import { AccountingEngine, isOrphanTransaction, sanitizeAndEnrichLedgerTransaction, TransactionSanitizationContext } from '../../services/AccountingEngine';
@@ -164,6 +163,7 @@ export default function DataIntegrityDialog({
     setErrorMsg("");
 
     let successCount = 0;
+    let skippedImmutableCount = 0;
     try {
       const context: TransactionSanitizationContext = {
         branches,
@@ -175,50 +175,55 @@ export default function DataIntegrityDialog({
       };
 
       for (const item of reparableItems) {
-        const updatedTx = { ...item.tx };
-        
-        // Apply branch correction
-        if (item.repairDetails.branchId) {
-          updatedTx.branchId = item.repairDetails.branchId;
-        }
-
-        // Apply department correction
-        if (item.repairDetails.departmentId === null) {
-          delete (updatedTx as any).departmentId;
-          delete (updatedTx as any).department_id;
-        } else if (item.repairDetails.departmentId) {
-          updatedTx.departmentId = item.repairDetails.departmentId;
-          (updatedTx as any).department_id = item.repairDetails.departmentId;
-        }
-
-        // Apply employee correction
-        if (item.repairDetails.employeeId === null) {
-          delete (updatedTx as any).employeeId;
-        } else if (item.repairDetails.employeeId) {
-          updatedTx.employeeId = item.repairDetails.employeeId;
-        }
-
-        // Apply orphan structural attribution if present
-        if (item.repairDetails.orphanAttribution) {
-          Object.assign(updatedTx, item.repairDetails.orphanAttribution);
-        }
-
-        // Canonical zero-orphan sanitization and double-entry balancing
-        const finalTx = sanitizeAndEnrichLedgerTransaction(updatedTx, current_business_id, context);
-
-        const txToSave = {
-          ...finalTx,
-          updated_at: new Date().toISOString(),
-          metadata: {
-            ...(updatedTx.metadata || {}),
-            remediatedAt: new Date().toISOString(),
-            remediationReason: "DATA_INTEGRITY_AUDIT_REPAIR"
-          }
+        const patch: {
+          businessId: string;
+          branchId?: string;
+          departmentId?: string | null;
+          employeeId?: string | null;
+          costCenter?: string;
+        } = {
+          businessId: current_business_id
         };
 
-        // Persist to canonical Firestore collection ledger_transactions
-        await setDoc(getDbDoc("ledger_transactions", txToSave.id), txToSave, { merge: true });
-        successCount++;
+        if (item.repairDetails.branchId) {
+          patch.branchId = item.repairDetails.branchId;
+        }
+        if (item.repairDetails.departmentId !== undefined) {
+          patch.departmentId = item.repairDetails.departmentId;
+        }
+        if (item.repairDetails.employeeId !== undefined) {
+          patch.employeeId = item.repairDetails.employeeId;
+        }
+        if (item.repairDetails.orphanAttribution) {
+          const orphan = item.repairDetails.orphanAttribution;
+          if (orphan.branchId) patch.branchId = orphan.branchId;
+          if (orphan.departmentId) patch.departmentId = orphan.departmentId;
+          if (orphan.costCenter) patch.costCenter = orphan.costCenter;
+        }
+
+        if (
+          patch.branchId === undefined &&
+          patch.departmentId === undefined &&
+          patch.employeeId === undefined &&
+          patch.costCenter === undefined
+        ) {
+          const fallback = sanitizeAndEnrichLedgerTransaction({ ...item.tx }, current_business_id, context);
+          if (fallback.branchId) patch.branchId = fallback.branchId;
+          if (fallback.departmentId) patch.departmentId = fallback.departmentId;
+          if (fallback.costCenterId) patch.costCenter = fallback.costCenterId;
+        }
+
+        try {
+          await LedgerRepository.repairAttribution(item.tx.id, patch);
+          successCount++;
+        } catch (itemErr: any) {
+          const msg = String(itemErr?.message || "");
+          if (msg.includes("LEDGER_ENTRY_IMMUTABLE") || msg.includes("409") || msg.includes("contrepassation")) {
+            skippedImmutableCount++;
+          } else {
+            throw itemErr;
+          }
+        }
       }
 
       // Sweep local cache to trigger instantaneous UI sync
@@ -234,17 +239,23 @@ export default function DataIntegrityDialog({
         business_id: current_business_id,
         action: "DATA_INTEGRITY_REPAIR_EXECUTED",
         beforeState: JSON.stringify({ reparableCount: reparableItems.length }),
-        afterState: JSON.stringify({ correctedCount: successCount }),
+        afterState: JSON.stringify({ correctedCount: successCount, skippedImmutableCount }),
         ipAddress: getLocalIP(),
         userAgent: window.navigator.userAgent,
         signature: "audit_repair_seal_" + Math.floor(Math.random() * 99999)
       };
       await onAddForensicLog(repairLog);
 
-      setSuccessMsg(`Succès : ${successCount} transactions de l'historique ont été corrigées avec succès dans la base de données.`);
+      if (skippedImmutableCount > 0 && successCount === 0) {
+        setErrorMsg(`Aucune écriture modifiée : ${skippedImmutableCount} écriture(s) officielle(s) (POSTED/LOCKED) sont immuables et nécessitent une contrepassation.`);
+      } else if (skippedImmutableCount > 0) {
+        setSuccessMsg(`Succès partiel : ${successCount} brouillon(s) corrigé(s), ${skippedImmutableCount} écriture(s) officielle(s) (POSTED/LOCKED) ignorée(s) car immuables.`);
+      } else {
+        setSuccessMsg(`Succès : ${successCount} transactions de l'historique ont été corrigées avec succès côté serveur.`);
+      }
     } catch (err: any) {
       console.error(err);
-      setErrorMsg("Une erreur est survenue lors de l'application des modifications.");
+      setErrorMsg(err?.message || "Une erreur est survenue lors de l'application des modifications côté serveur.");
     } finally {
       setRepairing(false);
     }

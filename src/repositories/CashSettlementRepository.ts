@@ -1,9 +1,7 @@
-import { db } from "../lib/firebase";
+import { db, auth } from "../lib/firebase";
 import { 
   collection, 
-  doc, 
   getDocs, 
-  setDoc, 
   query, 
   where 
 } from "firebase/firestore";
@@ -27,14 +25,32 @@ export class CashSettlementRepository {
     }
   }
 
+  /**
+   * P0-2.7: Persists official CashSettlement via authenticated backend API (no Client SDK write).
+   */
   static async save(settlement: CashSettlement): Promise<void> {
-    if (!db || !settlement.id) return;
-    try {
-      const ref = doc(db, "cash_settlements", settlement.id);
-      await setDoc(ref, settlement, { merge: true });
-    } catch (err) {
-      console.error("Error saving cash settlement:", err);
-      throw err;
+    if (!settlement?.id) {
+      throw new Error("settlement.id is required.");
+    }
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentication required to save cash settlement.");
+    }
+    const token = await currentUser.getIdToken();
+    const idempotencyKey = `settlement_${settlement.id}_${settlement.reference || "v1"}`;
+    const response = await fetch("/api/cash/settlements", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "X-Idempotency-Key": idempotencyKey
+      },
+      body: JSON.stringify(settlement)
+    });
+
+    if (!response.ok) {
+      const errBody = await response.json().catch(() => ({}));
+      throw new Error(errBody?.message || `Cash settlement save failed (${response.status})`);
     }
   }
 }

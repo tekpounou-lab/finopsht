@@ -19,6 +19,7 @@ import {
   TILL_PROVISIONING_AUTHORIZED_ROLES
 } from "./src/services/business/ServerTillProvisioningService";
 import { TillSessionAdminService } from "./src/domains/cash/services/TillSessionAdminService";
+import { CashContainerAdminService } from "./src/domains/cash/services/CashContainerAdminService";
 import { BusinessActivationService } from "./src/services/business/BusinessActivationService";
 import { InvitationService, ASSIGNABLE_INVITE_ROLES, INVITE_SENDER_ROLES } from "./src/services/business/InvitationService";
 import { validateInviteRoleAssignment } from "./src/domains/rbac/invitationRolePolicy";
@@ -31,6 +32,9 @@ import {
 import { approvalRouter } from "./src/modules/workflow/approval/serverApprovalRoutes";
 import { transferRouter } from "./src/routes/transferRoutes";
 import { attendanceRouter } from "./src/routes/attendanceRoutes";
+import { LedgerAdminService } from "./src/domains/accounting/services/LedgerAdminService";
+import { PayrollReversalAdminService } from "./src/domains/payroll/services/PayrollReversalAdminService";
+import { PayrollSealingAdminService } from "./src/domains/payroll/services/PayrollSealingAdminService";
 import {
   authenticateToken,
   authenticateIdentityOnly,
@@ -910,6 +914,174 @@ export async function createApp() {
         success: false,
         error: "INTERNAL_SERVER_ERROR",
         message: "Failed to auto-provision tills."
+      });
+    }
+  });
+
+  const mapCashContainerErrorToStatus = (code: string): number => {
+    if (code === "UNAUTHENTICATED") return 401;
+    if (
+      code === "USER_INACTIVE" ||
+      code === "FORBIDDEN_ROLE" ||
+      code === "FORBIDDEN_OPERATIONAL_PROFILE" ||
+      code === "FORBIDDEN_TENANT_ACCESS" ||
+      code === "FORBIDDEN_BRANCH_ACCESS" ||
+      code === "MISSING_BRANCH_SCOPE" ||
+      code === "PRIVILEGE_ESCALATION_DETECTED" ||
+      code === "TENANT_ISOLATION_VIOLATION" ||
+      code === "CLIENT_BALANCE_MUTATION_FORBIDDEN"
+    ) {
+      return 403;
+    }
+    if (code === "TILL_NOT_FOUND") return 404;
+    if (
+      code === "TILL_ALREADY_OPEN" ||
+      code === "TILL_LOCKED" ||
+      code === "TILL_NOT_OPEN" ||
+      code === "INSUFFICIENT_TILL_BALANCE" ||
+      code === "IDEMPOTENCY_ACTOR_MISMATCH" ||
+      code === "IDEMPOTENCY_OPERATION_MISMATCH" ||
+      code === "IDEMPOTENCY_PAYLOAD_MISMATCH" ||
+      code === "IDEMPOTENCY_CONCURRENT_IN_PROGRESS"
+    ) {
+      return 409;
+    }
+    if (code.startsWith("FORENSIC_")) return 503;
+    return 400;
+  };
+
+  const getCashIdempotencyKey = (req: AuthenticatedRequest): string => {
+    const hdr = req.headers["x-idempotency-key"];
+    if (typeof hdr === "string" && hdr.trim()) return hdr.trim();
+    if (typeof req.body?.idempotencyKey === "string" && req.body.idempotencyKey.trim()) {
+      return req.body.idempotencyKey.trim();
+    }
+    return "";
+  };
+
+  // P0-2.3: Backend-owned Cash Till Upsert
+  app.post("/api/cash/tills", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await CashContainerAdminService.upsertTill({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: getCashIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "CASH_TILL_UPSERT_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to save cash till."
+      });
+    }
+  });
+
+  // P0-2.3: Backend-owned Cash Till Assignment
+  app.post("/api/cash/tills/:tillId/assign", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await CashContainerAdminService.assignTillTeller({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        tillId: req.params.tillId,
+        idempotencyKey: getCashIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "CASH_TILL_ASSIGN_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to assign cash till."
+      });
+    }
+  });
+
+  // P0-2.3: Backend-owned Branch Safe Upsert
+  app.post("/api/cash/safes", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await CashContainerAdminService.upsertSafe({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: getCashIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "BRANCH_SAFE_UPSERT_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to save branch safe."
+      });
+    }
+  });
+
+  // P0-2.7: Backend-owned Cash Settlement Upsert
+  app.post("/api/cash/settlements", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await CashContainerAdminService.saveSettlement({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: getCashIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "CASH_SETTLEMENT_SAVE_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to save cash settlement."
+      });
+    }
+  });
+
+  // P0-2.3: Backend-owned Till Session Opening
+  app.post("/api/cash/sessions/open", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await CashContainerAdminService.openTillSession({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: getCashIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "TILL_SESSION_OPEN_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to open till session."
+      });
+    }
+  });
+
+  // P0-2.3: Backend-owned Teller Cash Operation (WP-B16)
+  app.post("/api/cash/teller-transactions", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await CashContainerAdminService.postTellerCashOperation({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: getCashIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "TELLER_CASH_OPERATION_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to post teller cash operation."
       });
     }
   });
@@ -2032,6 +2204,250 @@ export async function createApp() {
         return res.status(400).json({ error: code, message: "Invalid repayment parameters or state." });
       }
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to record repayment." });
+    }
+  });
+
+  const mapLedgerErrorToStatus = (code: string): number => {
+    if (code === "UNAUTHENTICATED") return 401;
+    if (
+      code === "USER_INACTIVE" ||
+      code === "FORBIDDEN_ROLE" ||
+      code === "FORBIDDEN_TENANT_ACCESS" ||
+      code === "FORBIDDEN_BRANCH_ACCESS" ||
+      code === "MISSING_BRANCH_SCOPE" ||
+      code === "PRIVILEGE_ESCALATION_DETECTED" ||
+      code === "TENANT_ISOLATION_VIOLATION" ||
+      code === "MAKER_CHECKER_VIOLATION" ||
+      code === "REVERSAL_TENANT_MISMATCH" ||
+      code === "OFFICIAL_LEDGER_DELETE_FORBIDDEN"
+    ) {
+      return 403;
+    }
+    if (code === "LEDGER_TX_NOT_FOUND") return 404;
+    if (
+      code === "DUPLICATE_BUSINESS_REFERENCE" ||
+      code === "IDEMPOTENCY_ACTOR_MISMATCH" ||
+      code === "IDEMPOTENCY_OPERATION_MISMATCH" ||
+      code === "LEDGER_ENTRY_IMMUTABLE" ||
+      code === "IDEMPOTENCY_PAYLOAD_MISMATCH" ||
+      code === "IDEMPOTENCY_CONCURRENT_IN_PROGRESS" ||
+      code === "INVALID_REVERSAL_STATUS" ||
+      code === "DOUBLE_REVERSAL_FORBIDDEN"
+    ) {
+      return 409;
+    }
+    if (
+      code === "FORENSIC_SECRET_MISSING" ||
+      code === "FORENSIC_SECRET_TOO_SHORT" ||
+      code === "FORENSIC_CRYPTO_UNAVAILABLE" ||
+      code === "FORENSIC_SIGNING_FAILED"
+    ) {
+      return 503;
+    }
+    return 400;
+  };
+
+  const resolveIdempotencyKey = (req: AuthenticatedRequest): string => {
+    const headerKey = req.headers["x-idempotency-key"];
+    if (typeof headerKey === "string" && headerKey.trim()) return headerKey.trim();
+    if (typeof req.body?.idempotencyKey === "string" && req.body.idempotencyKey.trim()) {
+      return req.body.idempotencyKey.trim();
+    }
+    return "";
+  };
+
+  // P0-2.1: Backend-owned General Ledger Entry Creation
+  app.post("/api/ledger/entries", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await LedgerAdminService.createLedgerEntry({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "LEDGER_ENTRY_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to record ledger entry."
+      });
+    }
+  });
+
+  // P0-2.1: Backend-owned General Ledger Bulk Import
+  app.post("/api/ledger/bulk-import", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await LedgerAdminService.bulkImportLedgerEntries({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.failedCount > 0 ? 207 : 200).json({
+        success: result.failedCount === 0,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "LEDGER_BULK_IMPORT_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to bulk import ledger entries."
+      });
+    }
+  });
+
+  // P0-2.2: Backend-owned Draft Ledger Batch Delete (official POSTED/LOCKED/REVERSED entries forbidden)
+  app.post("/api/ledger/entries/batch-delete", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await LedgerAdminService.deleteDraftTransactions({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "LEDGER_BATCH_DELETE_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to delete draft ledger entries."
+      });
+    }
+  });
+
+  // P0-2.1: Backend-owned Atomic Ledger Reversal
+  app.post("/api/ledger/entries/:txId/reverse", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await LedgerAdminService.reverseLedgerEntry({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        txId: req.params.txId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "LEDGER_REVERSAL_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to reverse ledger entry."
+      });
+    }
+  });
+
+  // P0-2.9: Backend-owned Structural Attribution Repair (non-posted entries only)
+  app.post("/api/ledger/entries/:txId/repair-attribution", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await LedgerAdminService.repairAttribution({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        txId: req.params.txId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "LEDGER_REPAIR_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to repair ledger entry attribution."
+      });
+    }
+  });
+
+  // P0-2.12: Backend-owned Atomic Payroll Cycle Sealing
+  app.post("/api/payroll/cycles/:cycleId/seal", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await PayrollSealingAdminService.sealPayrollCycle({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        cycleId: req.params.cycleId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "PAYROLL_SEAL_FAILED";
+      const status =
+        code === "PAYROLL_CYCLE_NOT_FOUND"
+          ? 404
+          : code === "CYCLE_ALREADY_SEALED" ||
+              code === "CYCLE_CANCELLED_OR_REVERSED" ||
+              code === "UNBALANCED_JOURNAL_ENTRY"
+            ? 409
+            : code === "MAKER_CHECKER_VIOLATION"
+              ? 403
+              : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to seal payroll cycle."
+      });
+    }
+  });
+
+  // P0-2.11: Backend-owned Atomic Payroll Cycle Reversal
+  app.post("/api/payroll/cycles/:cycleId/reverse", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await PayrollReversalAdminService.reversePayrollCycle({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        cycleId: req.params.cycleId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "PAYROLL_REVERSAL_FAILED";
+      const status =
+        code === "PAYROLL_CYCLE_NOT_FOUND"
+          ? 404
+          : code === "CYCLE_NOT_SEALED" || code === "CYCLE_ALREADY_REVERSED" || code === "UNBALANCED_JOURNAL_ENTRY"
+            ? 409
+            : code === "SEGREGATION_OF_DUTIES_VIOLATION"
+              ? 403
+              : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to reverse payroll cycle."
+      });
     }
   });
 

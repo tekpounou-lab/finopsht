@@ -21,6 +21,7 @@ import { EditProfileModal } from "./profile/EditProfileModal";
 import { EmployeeRepository } from "../repositories/EmployeeRepository";
 import { PayrollRepository } from "../repositories/PayrollRepository";
 import { ForensicLogRepository } from "../repositories/ForensicLogRepository";
+import { LedgerRepository } from "../repositories/LedgerRepository";
 import EmployeeProfileDialog from "./staff/EmployeeProfileDialog";
 import { db } from "../lib/firebase";
 import { doc, setDoc, serverTimestamp } from "firebase/firestore";
@@ -426,13 +427,12 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                       console.error("[Payroll] Add transaction aborted: unresolved tenant business ID.");
                       return;
                     }
-                    console.debug(`[Payroll] Ledger transaction posted: ${tx.id}`);
-                    const finalTx = sanitizeAndEnrichLedgerTransaction(tx, resolvedBusinessId);
-                    const ref = doc(db, "ledger_transactions", finalTx.id);
-                    await setDoc(ref, {
-                      ...finalTx,
-                      updatedAt: serverTimestamp()
-                    }, { merge: true });
+                    console.debug(`[Payroll] Ledger transaction posted via backend API: ${tx.id}`);
+                    await LedgerRepository.save({
+                      ...tx,
+                      business_id: resolvedBusinessId,
+                      businessId: resolvedBusinessId
+                    });
                   }}
                 />
               </>

@@ -140,24 +140,7 @@ export const TransferPayoutDialog: React.FC<TransferPayoutDialogProps> = ({
         }
         result = resData.transfer;
       } else {
-        // Fallback for isolated local test mode (enforces authenticated role & branch context)
-        result = await TransferPayoutEngine.executePayout({
-          businessId,
-          branchId: resolvedBranchId,
-          transferId: transfer.id,
-          tillId: till.id,
-          sessionId: till.active_session_id || "",
-          operatorId,
-          operatorName,
-          operatorBranchId: resolvedBranchId || undefined,
-          idDocument: idDocument.trim(),
-          businessDate: new Date().toISOString().split("T")[0]
-        }, {
-          id: operatorId,
-          name: operatorName,
-          role: normalizedRole,
-          branch_id: resolvedBranchId || undefined
-        });
+        throw new Error("Session d'authentification expirée ou manquante pour exécuter le paiement.");
       }
 
       setPayoutResult(result);

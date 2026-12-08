@@ -12,6 +12,40 @@ import { durableQueueService } from "../services/queue/DurableQueueService";
 import { validateLedgerForeignKeys } from "../validations/integritySchemas";
 import { filterLedgerTransactions } from "../services/cfo/LedgerFilterEngine";
 import { ForensicLogRepository } from "./ForensicLogRepository";
+import { safeFetchJson } from "../utils/safeFetch";
+
+function toServerLedgerIntentPayload(tx: LedgerTransaction): Record<string, any> {
+  const amountCents =
+    typeof tx.amount_cents === "number" && Number.isFinite(tx.amount_cents)
+      ? Math.round(tx.amount_cents)
+      : Math.round((tx.amount || 0) * 100);
+  const businessReference =
+    tx.metadata?.businessReference ||
+    (tx as any).business_reference ||
+    (tx as any).reference ||
+    tx.id;
+
+  return {
+    branchId: tx.branchId || (tx as any).branch_id || "main",
+    currency: tx.currency || "HTG",
+    amountCents,
+    debitAccountCode: (tx as any).debit_account_code || tx.debit_account || "1010",
+    creditAccountCode: (tx as any).credit_account_code || tx.credit_account || "4010",
+    businessReference,
+    type: tx.type || "INCOME",
+    description: tx.description || businessReference,
+    category: tx.category || "GENERAL",
+    source: tx.source || "SYSTEM",
+    ...(tx.departmentId ? { departmentId: tx.departmentId } : {}),
+    ...(tx.employeeId ? { employeeId: tx.employeeId } : {}),
+    ...(tx.costCenterId ? { costCenterId: tx.costCenterId } : {}),
+    ...(tx.employeeName ? { employeeName: tx.employeeName } : {}),
+    ...((tx as any).till_id || (tx as any).tillId ? { tillId: (tx as any).till_id || (tx as any).tillId } : {}),
+    ...((tx as any).till_session_id || (tx as any).tillSessionId
+      ? { tillSessionId: (tx as any).till_session_id || (tx as any).tillSessionId }
+      : {})
+  };
+}
 
 export interface LedgerQueryOptions {
   startDate?: string;
@@ -231,17 +265,13 @@ export const LedgerRepository = {
     };
 
     try {
-      await MessageQueue.persistAndPublishWithTransaction(
-        businessId,
-        async (transaction) => {
-          const txRef = doc(db, "ledger_transactions", finalTx.id);
-          transaction.set(txRef, {
-            ...finalTx,
-            updatedAt: serverTimestamp()
-          }, { merge: true });
-        },
-        event
-      );
+      const idempotencyKey = `gl_save_${finalTx.id}_${Date.now()}`;
+      await safeFetchJson("/api/ledger/entries", {
+        method: "POST",
+        headers: { "x-idempotency-key": idempotencyKey },
+        body: JSON.stringify(toServerLedgerIntentPayload(finalTx))
+      });
+      CacheInvalidationService.sweepLocal(businessId);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `ledger_transactions/${finalTx.id}`);
     }
@@ -260,74 +290,34 @@ export const LedgerRepository = {
     userRole: string,
     reason?: string
   ): Promise<LedgerTransaction> {
-    const businessId = originalTx.business_id || "biz_default";
-    const now = new Date().toISOString();
-    
-    // 1. Create balanced double-entry reversal transaction
-    const reversalTx = createReversalEntry(originalTx, reason, userId, userName, userRole);
+    const businessId = originalTx.business_id || (originalTx as any).businessId || "";
+    if (!businessId || businessId === "biz_default") {
+      throw new Error(`[MultiTenancyViolation] reverseTransaction requires a valid business_id.`);
+    }
 
-    const updatedOriginalTx: LedgerTransaction = {
-      ...originalTx,
-      status: "REVERSED",
-      metadata: {
-        ...(originalTx.metadata || {}),
-        reversedBy: reversalTx.id,
-        reversedAt: now,
-        reversedByUserId: userId,
-        reversalReason: reason
-      }
-    };
-
-    const forensicLog: ForensicLog = {
-      id: "f_" + Math.random().toString(36).substring(2, 9),
-      timestamp: now,
-      userId: userId,
-      userName: userName,
-      userRole: userRole as any,
-      business_id: businessId,
-      action: "REVERSAL_ENTRY_CREATED",
-      beforeState: JSON.stringify(originalTx),
-      afterState: JSON.stringify(reversalTx),
-      ipAddress: typeof window !== "undefined" ? window.location.hostname : "127.0.0.1",
-      signature: "PENDING"
-    };
-
-    const event: RuntimeEvent = {
-      eventId: `evt_tx_rev_${reversalTx.id}_${Date.now()}`,
-      correlationId: `corr_tx_rev_${originalTx.id}`,
-      businessId,
-      module: "FINANCIAL_LEDGER",
-      aggregate: "LedgerTransaction",
-      type: "LEDGER_TRANSACTION_REVERSED",
-      eventType: "LEDGER_TRANSACTION_REVERSED",
-      source: "LedgerRepository",
-      payload: { 
-        transactionId: originalTx.id, 
-        reversalId: reversalTx.id, 
-        amount: originalTx.amount, 
-        amount_cents: originalTx.amount_cents,
-        businessId 
-      },
-      version: "1.0.0",
-      status: "PENDING",
-      timestamp: now
-    };
+    const branchId = originalTx.branchId || (originalTx as any).branch_id || undefined;
+    const effectiveReason = (reason && reason.trim()) || "Contrepassation comptable";
+    const idempotencyKey = `gl_rev_${originalTx.id}_${Date.now()}`;
 
     try {
-      await MessageQueue.persistAndPublishWithBatch(
-        businessId,
-        (batch) => {
-          const revRef = doc(db, "ledger_transactions", reversalTx.id);
-          batch.set(revRef, { ...reversalTx, updatedAt: serverTimestamp() }, { merge: true });
-          
-          const origRef = doc(db, "ledger_transactions", originalTx.id);
-          batch.set(origRef, { ...updatedOriginalTx, updatedAt: serverTimestamp() }, { merge: true });
-        },
-        event
-      );
-      await ForensicLogRepository.writeForensicLog(forensicLog);
+      const apiResp = await safeFetchJson<{
+        success: boolean;
+        replayed: boolean;
+        result: { originalTxId: string; reversalTxId: string; status: "REVERSED" };
+      }>(`/api/ledger/entries/${encodeURIComponent(originalTx.id)}/reverse`, {
+        method: "POST",
+        headers: { "x-idempotency-key": idempotencyKey },
+        body: JSON.stringify({
+          ...(branchId ? { branchId } : {}),
+          reason: effectiveReason
+        })
+      });
 
-      // 2. Explicitly publish event on EventBus for local in-memory subscribers
+      const reversalTx: LedgerTransaction = {
+        ...createReversalEntry(originalTx, effectiveReason, userId, userName, userRole),
+        id: apiResp?.result?.reversalTxId || `tx_rev_${originalTx.id}`
+      };
+
       EventBus.publish(EventBus.createEvent({
         correlationId: `corr_tx_rev_${originalTx.id}`,
         businessId,
@@ -343,7 +333,6 @@ export const LedgerRepository = {
         }
       }));
 
-      // 3. Trigger unified Cache Invalidation & Snapshot Rebuild for instant real-time UI synchronization
       try {
         CacheInvalidationService.sweepLocal(businessId);
         await SnapshotRebuildService.rebuildActivityTable(businessId);
@@ -385,19 +374,17 @@ export const LedgerRepository = {
     };
 
     try {
-      await MessageQueue.persistAndPublishWithBatch(
-        businessId,
-        (batch) => {
-          sanitizedTxs.forEach((tx) => {
-            const txRef = doc(db, "ledger_transactions", tx.id);
-            batch.set(txRef, {
-              ...tx,
-              updatedAt: serverTimestamp()
-            }, { merge: true });
-          });
-        },
-        event
-      );
+      const entries = sanitizedTxs.map(toServerLedgerIntentPayload);
+      const idempotencyKey = `gl_batch_${businessId}_${Date.now()}`;
+      await safeFetchJson("/api/ledger/bulk-import", {
+        method: "POST",
+        headers: { "x-idempotency-key": idempotencyKey },
+        body: JSON.stringify({
+          branchId: entries[0]?.branchId || "main",
+          entries
+        })
+      });
+      CacheInvalidationService.sweepLocal(businessId);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `ledger_transactions`);
     }
@@ -413,9 +400,9 @@ export const LedgerRepository = {
     onProgress?: (completed: number, total: number) => void,
     context?: TransactionSanitizationContext
   ): Promise<{ success: number; failed: number; errors: any[] }> {
-    const MAX_BATCH_SIZE = 400; // Leave space for audit log + outbox event within 500 limit
+    const MAX_BATCH_SIZE = 200; // Matches server atomic Firestore transaction limit
     const chunks: LedgerTransaction[][] = [];
-    
+
     for (let i = 0; i < txs.length; i += MAX_BATCH_SIZE) {
       chunks.push(txs.slice(i, i + MAX_BATCH_SIZE));
     }
@@ -427,61 +414,25 @@ export const LedgerRepository = {
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       const businessId = chunk[0]?.business_id || (chunk[0] as any)?.businessId || forensicLog.business_id || "biz_default";
-      const now = new Date().toISOString();
-      const deterministicEventId = durableQueueService.generateDeterministicEventId(
-        businessId,
-        "LEDGER",
-        forensicLog.id,
-        `bulk_chunk_${i}`,
-        { totalChunks: chunks.length, count: chunk.length }
-      );
+      const sanitizedChunk = chunk.map(t => sanitizeAndEnrichLedgerTransaction(t, businessId, context));
+      const entries = sanitizedChunk.map(toServerLedgerIntentPayload);
+      const idempotencyKey = `gl_bulk_${forensicLog.id}_chunk_${i}`;
 
       try {
-        await durableQueueService.executeWithRetry(
-          async () => {
-            const sanitizedChunk = chunk.map(t => sanitizeAndEnrichLedgerTransaction(t, businessId, context));
-            const chunkEvent: RuntimeEvent = {
-              eventId: deterministicEventId,
-              correlationId: `corr_bulk_import_${forensicLog.id}_${i}`,
-              businessId,
-              module: "FINANCIAL_LEDGER",
-              aggregate: "LedgerTransaction",
-              type: "LEDGER_BULK_IMPORT_CHUNK_RECORDED",
-              eventType: "LEDGER_BULK_IMPORT_CHUNK_RECORDED",
-              source: "LedgerRepository",
-              payload: { chunkIndex: i, totalChunks: chunks.length, count: sanitizedChunk.length, businessId },
-              version: "1.0.0",
-              status: "PENDING",
-              timestamp: now
-            };
-
-            await MessageQueue.persistAndPublishWithBatch(
-              businessId,
-              (batch) => {
-                sanitizedChunk.forEach(tx => {
-                  const txRef = doc(db, "ledger_transactions", tx.id);
-                  batch.set(txRef, {
-                    ...tx,
-                    updatedAt: serverTimestamp()
-                  }, { merge: true });
-                });
-              },
-              chunkEvent
-            );
-            if (i === chunks.length - 1) {
-              await ForensicLogRepository.writeForensicLog(forensicLog);
-            }
-            console.debug("[Firestore] Batch committed successfully. Docs written:", chunk.length);
-          },
-          { maxRetries: 3, baseDelayMs: 300, jitterStrategy: "FULL" },
-          `LedgerRepository:importBatch:chunk_${i}`
-        );
-
-        successCount += chunk.length;
+        const res = await safeFetchJson<{ succeededCount: number; failedCount: number }>("/api/ledger/bulk-import", {
+          method: "POST",
+          headers: { "x-idempotency-key": idempotencyKey },
+          body: JSON.stringify({
+            branchId: entries[0]?.branchId || "main",
+            entries
+          })
+        });
+        successCount += res?.succeededCount ?? chunk.length;
+        failedCount += res?.failedCount ?? 0;
       } catch (error) {
         failedCount += chunk.length;
         errors.push({ chunkIndex: i, error });
-        console.error(`Batch import failed for chunk ${i} after retries:`, error);
+        console.error(`Batch import failed for chunk ${i}:`, error);
       }
 
       if (onProgress) {
@@ -494,20 +445,18 @@ export const LedgerRepository = {
 
   async batchDeleteTransactions(transactionIds: string[], actor: any): Promise<void> {
     if (!transactionIds.length) return;
-    
-    // Chunking to handle potential large deletions (Firestore limit is 500 per batch)
-    const chunkSize = 400;
-    for (let i = 0; i < transactionIds.length; i += chunkSize) {
-      const chunk = transactionIds.slice(i, i + chunkSize);
-      const batch = writeBatch(db);
-      
-      chunk.forEach(id => {
-        const ref = doc(db, "ledger_transactions", id);
-        batch.delete(ref);
-      });
-      
-      await batch.commit();
-    }
+
+    const idempotencyKey = `gl_del_${Date.now()}_${transactionIds.length}`;
+    await safeFetchJson("/api/ledger/entries/batch-delete", {
+      method: "POST",
+      headers: { "x-idempotency-key": idempotencyKey },
+      body: JSON.stringify({
+        transactionIds,
+        ...(actor?.branch_id || actor?.branchId
+          ? { branchId: actor.branch_id || actor.branchId }
+          : {})
+      })
+    });
 
     EventBus.publish(EventBus.createEvent({
       correlationId: `bulk_del_gl_${Math.random().toString(36).substr(2, 9)}`,
@@ -521,92 +470,48 @@ export const LedgerRepository = {
   },
 
   /**
-   * Identifies and remediates orphan transactions for a business tenant
-   * by resolving relations with Branches, Departments, Employees, and balancing double-entry accounts.
+   * P0-2.9: Routes structural attribution repair through authenticated backend endpoint.
+   * Rejects POSTED/LOCKED entries server-side (zero Client SDK fallback).
+   */
+  async repairAttribution(
+    txId: string,
+    patch: {
+      businessId?: string;
+      branchId?: string;
+      departmentId?: string | null;
+      employeeId?: string | null;
+      costCenter?: string;
+    },
+    idempotencyKey?: string
+  ): Promise<{ replayed: boolean; transactionId: string; updatedFields: Record<string, any> }> {
+    const res = await safeFetchJson<{
+      replayed: boolean;
+      transactionId: string;
+      updatedFields: Record<string, any>;
+    }>(`/api/ledger/entries/${encodeURIComponent(txId)}/repair-attribution`, {
+      method: "POST",
+      headers: {
+        "x-idempotency-key": idempotencyKey || `gl_repair_${txId}_${Date.now()}`
+      },
+      body: JSON.stringify(patch)
+    });
+    if (patch.businessId) {
+      CacheInvalidationService.sweepLocal(patch.businessId);
+    }
+    return res;
+  },
+
+  /**
+   * P0-2.2: Direct Client SDK orphan mutation is disabled fail-closed to protect General Ledger integrity.
    */
   async cleanOrphanTransactions(
-    businessId: string,
-    defaultCostCenterId: string = COST_CENTER_DEFAULT,
-    actor?: any,
-    context?: TransactionSanitizationContext
+    _businessId: string,
+    _defaultCostCenterId: string = COST_CENTER_DEFAULT,
+    _actor?: any,
+    _context?: TransactionSanitizationContext
   ): Promise<{ fixedCount: number; fixedIds: string[]; details: any[] }> {
-    if (!businessId) return { fixedCount: 0, fixedIds: [], details: [] };
-
-    // Fetch all transactions without artificial 500 cap
-    const transactions = await this.listByBusiness(businessId);
-    const orphans = detectOrphanTransactions(transactions, businessId);
-
-    if (orphans.length === 0) {
-      return { fixedCount: 0, fixedIds: [], details: [] };
-    }
-
-    const fixedIds: string[] = [];
-    const details: any[] = [];
-    const chunkSize = 400;
-
-    for (let i = 0; i < orphans.length; i += chunkSize) {
-      const chunk = orphans.slice(i, i + chunkSize);
-      const batch = writeBatch(db);
-
-      chunk.forEach((orphan) => {
-        const docRef = doc(db, "ledger_transactions", orphan.id);
-        const resolvedCc = defaultCostCenterId !== COST_CENTER_DEFAULT ? defaultCostCenterId : context?.defaultCostCenter;
-        const sanitized = sanitizeAndEnrichLedgerTransaction(orphan, businessId, {
-          ...context,
-          defaultCostCenter: resolvedCc,
-          defaultBranchId: defaultCostCenterId !== COST_CENTER_DEFAULT ? defaultCostCenterId : context?.defaultBranchId
-        });
-
-        const updatedFields: any = {
-          ...sanitized,
-          updated_at: new Date().toISOString(),
-          metadata: {
-            ...(orphan.metadata || {}),
-            orphanRemediatedAt: new Date().toISOString(),
-            remediationReason: "ORPHAN_ATTRIBUTION_CORRECTION",
-            remediatedBy: actor?.uid || actor?.id || "SYSTEM"
-          }
-        };
-
-        batch.set(docRef, updatedFields, { merge: true });
-        fixedIds.push(orphan.id);
-        details.push({
-          id: orphan.id,
-          before: {
-            branchId: orphan.branchId || (orphan as any).branch_id,
-            departmentId: orphan.departmentId || (orphan as any).department_id,
-            costCenterId: (orphan as any).cost_center_id || (orphan as any).costCenterId,
-            employeeId: orphan.employeeId || (orphan as any).employee_id,
-            debit_account: orphan.debit_account,
-            credit_account: orphan.credit_account
-          },
-          after: {
-            branchId: sanitized.branchId,
-            departmentId: sanitized.departmentId,
-            costCenterId: sanitized.costCenterId,
-            employeeId: sanitized.employeeId,
-            employeeName: sanitized.employeeName,
-            debit_account: sanitized.debit_account,
-            credit_account: sanitized.credit_account
-          }
-        });
-      });
-
-      await batch.commit();
-    }
-
-    EventBus.publish(EventBus.createEvent({
-      correlationId: `remediate_orphan_gl_${Date.now()}`,
-      actorId: actor?.uid || actor?.id || "SYSTEM",
-      businessId,
-      module: "FINANCE",
-      aggregate: "LEDGER",
-      type: "LEDGER_ORPHAN_TRANSACTIONS_REMEDIATED",
-      payload: { remediatedCount: fixedIds.length, defaultCostCenterId, fixedIds }
-    }));
-
-    CacheInvalidationService.sweepLocal(businessId);
-
-    return { fixedCount: fixedIds.length, fixedIds, details };
+    throw new Error(
+      "[ORPHAN_CLEANUP_DISABLED] Le nettoyage direct des écritures comptables côté client est désactivé pour préserver l'intégrité du Grand Livre. Utilisez la contrepassation officielle."
+    );
   }
 };

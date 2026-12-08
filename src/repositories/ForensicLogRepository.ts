@@ -1,4 +1,4 @@
-import { collection, query, where, getDocs, limit, orderBy, doc, setDoc, serverTimestamp, QueryConstraint } from "firebase/firestore";
+import { collection, query, where, getDocs, limit, orderBy, QueryConstraint } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { ForensicLog } from "../types";
 import { PaginatedRepository, PaginatedResult } from "./PaginatedRepository";
@@ -105,8 +105,8 @@ export const ForensicLogRepository = {
   /**
    * Writes an immutable ForensicLog document.
    * Server contexts with firestoreAdmin write directly to /forensic_logs.
-   * Browser client contexts delegate to POST /api/audit/forensic-logs (server Admin SDK)
-   * and gracefully fall back to /audit_logs if server Admin IAM is unavailable in preview.
+   * Browser client contexts delegate exclusively to POST /api/audit/forensic-logs (server Admin SDK).
+   * P0-2.7: Dangerous Client SDK fallback to /audit_logs has been removed (fail closed).
    */
   async writeForensicLog(log: ForensicLog, firestoreAdmin?: any): Promise<void> {
     if (firestoreAdmin) {
@@ -119,86 +119,33 @@ export const ForensicLogRepository = {
 
     const { auth } = await import("../lib/firebase");
     const currentUser = auth?.currentUser || null;
-
-    if (typeof window !== "undefined") {
-      if (!currentUser) {
-        console.warn("[ForensicLogRepository] Skipping forensic log write: no authenticated user.");
-        return;
-      }
-
-      try {
-        const token = await currentUser.getIdToken();
-        const response = await fetch("/api/audit/forensic-logs", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`
-          },
-          body: JSON.stringify({ log })
-        });
-
-        if (response.ok) {
-          return;
-        }
-        if (response.status === 401 || response.status === 403) {
-          console.warn(`[ForensicLogRepository] Server rejected forensic log (${response.status}) for action=${log.action}`);
-          return;
-        }
-      } catch (_apiErr) {
-        // Fall through to client audit_logs fallback when API is unreachable
-      }
-    }
-
     if (!currentUser) {
+      console.warn("[ForensicLogRepository] Skipping forensic log write: no authenticated user.");
       return;
     }
 
-    const rawBiz =
-      typeof log.business_id === "string" && log.business_id.trim()
-        ? log.business_id.trim()
-        : typeof (log as any).businessId === "string" && (log as any).businessId.trim()
-          ? (log as any).businessId.trim()
-          : "global";
-    const normalizedBiz =
-      rawBiz.toLowerCase() === "global" || rawBiz === "none" ? "global" : rawBiz;
-
-    const originalActorId =
-      typeof log.actorId === "string" && log.actorId.trim()
-        ? log.actorId.trim()
-        : typeof (log as any).userId === "string" && (log as any).userId.trim()
-          ? (log as any).userId.trim()
-          : "";
-
-    const auditPayload: Record<string, any> = {};
-    for (const [k, v] of Object.entries(log as Record<string, any>)) {
-      if (v !== undefined) {
-        auditPayload[k] = v;
-      }
-    }
-    delete auditPayload.businessId;
-    delete auditPayload.tenantId;
-    delete auditPayload.tenant_id;
-    delete auditPayload.actor_id;
-    delete auditPayload.user_id;
-    delete auditPayload.actor_uid;
-    delete auditPayload.recordedBy;
-
-    auditPayload.business_id = normalizedBiz;
-    auditPayload.actorId = currentUser.uid;
-    auditPayload.userId = currentUser.uid;
-    if (originalActorId && originalActorId !== currentUser.uid) {
-      auditPayload.sourceActorId = originalActorId;
-    }
-    if (normalizedBiz === "global" && !auditPayload.audit_type) {
-      auditPayload.audit_type = "AUTH_AUDIT_LOGS";
-    }
-    auditPayload._server_timestamp = serverTimestamp();
-
     try {
-      const ref = doc(db, "audit_logs", log.id);
-      await setDoc(ref, auditPayload);
-    } catch (error) {
-      console.warn("[ForensicLogRepository] Audit log fallback skipped:", error instanceof Error ? error.message : String(error));
+      const token = await currentUser.getIdToken();
+      const response = await fetch("/api/audit/forensic-logs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({ log })
+      });
+
+      if (response.ok) {
+        return;
+      }
+      console.warn(
+        `[ForensicLogRepository] Server rejected forensic log (${response.status}) for action=${log.action}; fail-closed (no Client SDK fallback).`
+      );
+    } catch (apiErr) {
+      console.warn(
+        "[ForensicLogRepository] Server forensic log endpoint unreachable; fail-closed (no Client SDK fallback):",
+        apiErr instanceof Error ? apiErr.message : String(apiErr)
+      );
     }
   },
 

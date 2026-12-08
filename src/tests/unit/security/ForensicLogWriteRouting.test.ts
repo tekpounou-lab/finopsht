@@ -212,7 +212,7 @@ describe("ForensicLogWriteRouting — Server Authority & Client Fallback", () =>
     }
   });
 
-  it("client writeForensicLog delegates to /api/audit/forensic-logs and falls back safely to audit_logs (never forensic_logs) on 503", async () => {
+  it("client writeForensicLog delegates exclusively to /api/audit/forensic-logs and fails closed (zero Client SDK fallback) on 503", async () => {
     vi.stubGlobal("window", {});
     vi.stubGlobal(
       "fetch",
@@ -233,12 +233,6 @@ describe("ForensicLogWriteRouting — Server Authority & Client Fallback", () =>
 
     await ForensicLogRepository.writeForensicLog(log);
 
-    expect(mockClientWrites).toHaveLength(1);
-    expect(mockClientWrites[0].coll).toBe("audit_logs");
-    expect(mockClientWrites[0].id).toBe(log.id);
-    expect(mockClientWrites[0].data.actorId).toBe("usr_alpha_1");
-    expect(mockClientWrites[0].data.sourceActorId).toBe("system_init");
-    expect(mockClientWrites[0].data.audit_type).toBe("AUTH_AUDIT_LOGS");
-    expect(mockClientWrites[0].data.business_id).toBe("global");
+    expect(mockClientWrites).toHaveLength(0);
   });
 });

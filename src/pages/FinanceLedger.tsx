@@ -394,17 +394,21 @@ export default function FinanceLedger({
   const netCashflow = ledgerSummary.netCashflowCents;
   const healthScore = ledgerSummary.healthScore;
 
-  const handleReverseTransaction = (tx: LedgerTransaction) => {
+  const handleReverseTransaction = async (tx: LedgerTransaction) => {
     if (!canReverseLedger) {
       toast.error(tText("Accès refusé. Vous ne pouvez pas annuler de transaction."));
       return;
     }
 
-    if (onReverseTransaction) {
-      onReverseTransaction(tx);
+    try {
+      if (onReverseTransaction) {
+        await onReverseTransaction(tx);
+      } else {
+        await LedgerRepository.reverseTransaction(tx, "user", "User", currentRole);
+      }
       toast.success(tText("Transaction contrepassée avec succès. L'écriture d'inversion a été générée."));
-    } else {
-      console.error("onReverseTransaction prop is not provided!");
+    } catch (err: any) {
+      toast.error(tText(`Erreur lors de la contrepassation: ${err?.message || 'Erreur inconnue'}`));
     }
   };
 
@@ -417,18 +421,17 @@ export default function FinanceLedger({
     const userId = currentRole === "OWNER" ? "e1" : "system";
     const userName = currentRole === "OWNER" ? "Propriétaire" : "Système";
 
-    if (onReverseTransaction) {
+    try {
       for (const tx of txs) {
-        onReverseTransaction(tx);
+        if (onReverseTransaction) {
+          await onReverseTransaction(tx);
+        } else {
+          await LedgerRepository.reverseTransaction(tx, userId, userName, currentRole, reason);
+        }
       }
-    } else {
-      const reversalTxs: LedgerTransaction[] = txs.map(tx => {
-        return LedgerRepository.createReversalEntry(tx, reason, userId, userName, currentRole);
-      });
-
-      reversalTxs.forEach(reversalTx => {
-        onAddTransaction(reversalTx);
-      });
+    } catch (err: any) {
+      toast.error(tText(`Erreur lors de la contrepassation en lot: ${err?.message || 'Erreur inconnue'}`));
+      return;
     }
 
     onAddForensicLog({

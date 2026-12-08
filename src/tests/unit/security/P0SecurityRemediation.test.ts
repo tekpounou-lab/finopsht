@@ -101,7 +101,13 @@ describe("P0 Security Remediation Validation Suite", () => {
         expect(match).not.toBeNull();
         if (match) {
           const block = match[1];
-          expect(block).toContain("getBusinessId(request.resource.data) == getBusinessId(resource.data)");
+          const isBackendLocked =
+            /allow\s+create,\s*update,\s*delete:\s*if\s+false;/.test(block) ||
+            /allow\s+update:\s*if\s+false;/.test(block);
+          const hasImmutableTenantCheck = block.includes(
+            "getBusinessId(request.resource.data) == getBusinessId(resource.data)"
+          );
+          expect(isBackendLocked || hasImmutableTenantCheck).toBe(true);
         }
       });
     });

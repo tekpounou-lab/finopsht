@@ -11,7 +11,7 @@ import {
   serverTimestamp, 
   writeBatch 
 } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
 import { PayrollCycle, Payslip, LedgerTransaction, ForensicLog, Employee, PayrollRecord } from "../types";
 import { MessageQueue } from "../modules/runtime/EnterpriseMessageQueue";
 import { RuntimeEvent } from "../modules/runtime/types";
@@ -19,6 +19,7 @@ import { EventBus } from "../modules/runtime/EventBus";
 import { PaginatedRepository, PaginatedResult } from "./PaginatedRepository";
 import { PayrollService } from "../services/payroll/PayrollService";
 import { ForensicLogRepository } from "./ForensicLogRepository";
+import { LedgerRepository } from "./LedgerRepository";
 import { FinopsException } from "../modules/runtime/FinopsException";
 import { hasPermission } from "../permissions/role.permissions";
 
@@ -689,56 +690,13 @@ export const PayrollRepository = {
       }
     }
 
-    try {
-      await MessageQueue.persistAndPublishWithBatch(
-        businessId,
-        (batch) => {
-          // 1. Update cycle status to SEALED
-          const cycleRef = doc(db, "payroll_cycles", cycle.id);
-          batch.set(cycleRef, {
-            ...cycle,
-            status: "SEALED",
-            sealedAt: new Date().toISOString(),
-            updated_at: serverTimestamp()
-          }, { merge: true });
-
-          // 2. Persist Payslips
-          payslips.forEach((payslip) => {
-            const payslipRef = doc(db, "payslips", payslip.id || `ps_${cycle.id}_${payslip.employeeId}`);
-            batch.set(payslipRef, {
-              ...payslip,
-              business_id: businessId,
-              payroll_cycle_id: cycle.id,
-              status: "SEALED",
-              updated_at: serverTimestamp()
-            }, { merge: true });
-          });
-
-          // 3. Persist General Ledger Transactions (Balanced Double-Entry)
-          ledgerTransactions.forEach((tx) => {
-            const txRef = doc(db, "ledger_transactions", tx.id);
-            batch.set(txRef, {
-              ...tx,
-              business_id: businessId,
-              businessId,
-              payroll_cycle_id: cycle.id,
-              payrollCycleId: cycle.id,
-              date: cycle.effectiveAccountingDate || cycle.endDate || tx.date,
-              status: "POSTED",
-              updatedAt: serverTimestamp()
-            }, { merge: true });
-          });
-        },
-        event
-      );
-      await ForensicLogRepository.writeForensicLog({
-        ...forensicLog,
-        business_id: businessId
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `payroll_cycles/${cycle.id}/seal`);
-      throw error;
-    }
+    // P0-2.12: Browser client contexts delegate exclusively to backend atomic sealing endpoint
+    await this.sealCycleBackend({
+      cycleId: cycle.id,
+      businessId,
+      branchId: (cycle as any).branchId || (cycle as any).branch_id,
+      records: payslips as any[]
+    });
   },
 
   /**
@@ -795,21 +753,19 @@ export const PayrollRepository = {
             archiveReason: "ROLLBACK",
             business_id: businessId
           });
-
-          // 2. Persist Reversal Ledger Transactions
-          reversalTransactions.forEach((tx) => {
-            const txRef = doc(db, "ledger_transactions", tx.id);
-            batch.set(txRef, {
-              ...tx,
-              business_id: businessId,
-              date: cycle.effectiveAccountingDate || cycle.endDate || tx.date,
-              status: "POSTED",
-              updatedAt: serverTimestamp()
-            }, { merge: true });
-          });
         },
         event
       );
+      if (reversalTransactions.length > 0) {
+        await LedgerRepository.batchSave(
+          reversalTransactions.map((tx) => ({
+            ...tx,
+            business_id: businessId,
+            businessId,
+            date: cycle.effectiveAccountingDate || cycle.endDate || tx.date
+          }))
+        );
+      }
       await ForensicLogRepository.writeForensicLog({
         ...forensicLog,
         business_id: businessId
@@ -818,6 +774,114 @@ export const PayrollRepository = {
       handleFirestoreError(error, OperationType.WRITE, `payroll_cycles/${cycle.id}/rollback`);
       throw error;
     }
+  },
+
+  /**
+   * P0-2.12: Backend-owned atomic sealing of a payroll cycle (no Client SDK writes).
+   */
+  async sealCycleBackend(params: {
+    cycleId: string;
+    businessId: string;
+    branchId?: string;
+    records?: PayrollRecord[];
+    skipMakerChecker?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{
+    replayed: boolean;
+    cycle: PayrollCycle;
+    payslipsCount: number;
+    ledgerTransactions: LedgerTransaction[];
+    sealSignature: string;
+  }> {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour sceller un cycle de paie.");
+    }
+    const token = await currentUser.getIdToken();
+    const idempotencyKey =
+      params.idempotencyKey || `payroll_seal_${params.cycleId}_${currentUser.uid}`;
+
+    const response = await fetch(`/api/payroll/cycles/${encodeURIComponent(params.cycleId)}/seal`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "x-idempotency-key": idempotencyKey
+      },
+      body: JSON.stringify({
+        businessId: params.businessId,
+        ...(params.branchId ? { branchId: params.branchId } : {}),
+        ...(params.skipMakerChecker ? { skipMakerChecker: true } : {}),
+        records: params.records
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data?.message || `Échec scellement paie (${response.status})`);
+    }
+    return {
+      replayed: Boolean(data.replayed),
+      cycle: data.cycle,
+      payslipsCount: Number(data.payslipsCount ?? 0),
+      ledgerTransactions: data.ledgerTransactions || [],
+      sealSignature: String(data.sealSignature || "")
+    };
+  },
+
+  /**
+   * P0-2.11: Backend-owned atomic reversal of a SEALED payroll cycle (no Client SDK fallback).
+   */
+  async reverseCycleBackend(params: {
+    cycleId: string;
+    businessId: string;
+    branchId?: string;
+    reason?: string;
+    records?: PayrollRecord[];
+    ledgerTransactions?: LedgerTransaction[];
+    idempotencyKey?: string;
+  }): Promise<{
+    replayed: boolean;
+    reversalCycle: PayrollCycle;
+    reversalRecords: PayrollRecord[];
+    reversalTransactions: LedgerTransaction[];
+    recoveryProposals: any[];
+  }> {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour effectuer une contre-passation de paie.");
+    }
+    const token = await currentUser.getIdToken();
+    const idempotencyKey =
+      params.idempotencyKey || `payroll_rev_${params.cycleId}_${currentUser.uid}`;
+
+    const response = await fetch(`/api/payroll/cycles/${encodeURIComponent(params.cycleId)}/reverse`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+        "x-idempotency-key": idempotencyKey
+      },
+      body: JSON.stringify({
+        businessId: params.businessId,
+        ...(params.branchId ? { branchId: params.branchId } : {}),
+        reason: params.reason,
+        records: params.records,
+        ledgerTransactions: params.ledgerTransactions
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data?.message || `Échec contre-passation paie (${response.status})`);
+    }
+    return {
+      replayed: Boolean(data.replayed),
+      reversalCycle: data.reversalCycle,
+      reversalRecords: data.reversalRecords || [],
+      reversalTransactions: data.reversalTransactions || [],
+      recoveryProposals: data.recoveryProposals || []
+    };
   },
 
   /**

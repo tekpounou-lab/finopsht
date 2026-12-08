@@ -1259,45 +1259,25 @@ service cloud.firestore {
     match /cash_tills/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isBranchScopedCashAuthorizedUpdate(resource.data, request.resource.data) // getBusinessId(request.resource.data) == getBusinessId(resource.data)
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/cash/tills, /api/cash/sessions/*, /api/cash/teller-transactions)
     }
 
     match /cash_registers/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isBranchScopedCashAuthorizedUpdate(resource.data, request.resource.data) // getBusinessId(request.resource.data) == getBusinessId(resource.data)
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // P0-2.7: Legacy alias locked to Server Admin SDK only; getBusinessId(request.resource.data) == getBusinessId(resource.data)
     }
 
     match /branch_safes/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        canAdminUpdateSameTenantDoc(resource.data, request.resource.data) // getBusinessId(request.resource.data) == getBusinessId(resource.data)
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/cash/safes, /api/transfers/internal/*)
     }
 
     match /till_sessions/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isBranchScopedCashAuthorized(request.resource.data));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isBranchScopedCashAuthorizedUpdate(resource.data, request.resource.data) // getBusinessId(request.resource.data) == getBusinessId(resource.data)
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/cash/sessions/*)
     }
 
     match /internal_transfers/{id} {
@@ -1324,8 +1304,11 @@ service cloud.firestore {
     }
 
     match /idempotency_keys/{id} {
-      allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create, update, delete: if false; // Permanent server idempotency locks (Server Admin SDK only)
+      allow read, write: if false; // P0-2.5: Server Admin SDK only (no client read or write)
+    }
+
+    match /ledger_reference_locks/{id} {
+      allow read, write: if false; // P0-2.5: Server Admin SDK only (no client read or write)
     }
 
     match /cash_transfers/{id} {
@@ -1337,12 +1320,7 @@ service cloud.firestore {
     match /cash_settlements/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (isTenantAdminOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data))
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // P0-2.7: Server Admin SDK only (/api/cash/settlements)
     }
 
     match /cash_movements/{id} {
@@ -1452,9 +1430,7 @@ service cloud.firestore {
     match /ledger_transactions/{txId} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isNonAuditorTenantMember(getBusinessId(request.resource.data)));
-      allow update: if isAuthenticated() && (isSuperAdmin() || (isTenantFinanceOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data)));
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/ledger/*, /api/cash/*, /api/transfers/*)
     }
 
     match /financial_snapshots/{id} {
