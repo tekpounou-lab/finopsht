@@ -4,6 +4,7 @@ import { Building2, Globe, Mail, Phone, MapPin, Hash, Briefcase, Zap } from "luc
 import { useBusinessContext } from "../../../../contexts/BusinessContext";
 import { useBusinessAdmin } from "../../../../hooks/useBusinessAdmin";
 import { Business } from "../../../../types";
+import KycCompliancePanel from "./KycCompliancePanel";
 
 export default function BusinessProfileSection() {
   const { currentBusiness } = useBusinessContext();
@@ -141,7 +142,8 @@ export default function BusinessProfileSection() {
         </div>
       </div>
       
-      {/* Additional sections for localized branding can go here */}
+      {/* KYC Administrative & Compliance Panel */}
+      <KycCompliancePanel />
     </div>
   );
 }

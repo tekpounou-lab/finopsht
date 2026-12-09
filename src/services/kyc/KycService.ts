@@ -31,10 +31,22 @@ export interface KycDocumentRecord {
   uploadedBy: string;
 }
 
+export interface KycAdministrativeInfo {
+  legalName: string;
+  nif: string;
+  registrationNumber?: string;
+  address?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  notes?: string;
+}
+
 export interface KycSubmissionRecord {
   id: string;
   business_id: string;
   status: KycStatus;
+  mode?: "ADMINISTRATIVE_ONLY" | "DOCUMENTARY";
+  administrativeInfo?: KycAdministrativeInfo;
   documents: KycDocumentRecord[];
   submittedAt?: string;
   submittedBy?: string;
@@ -274,6 +286,127 @@ export class KycService {
     });
   }
 
+  /**
+   * Submits or resubmits administrative KYC information without requiring binary Firebase Storage.
+   * Preserves RBAC, tenant isolation, approval lock, and atomic KYC_SUBMITTED forensic audit logging.
+   */
+  public static async submitAdministrativeKyc(params: {
+    adminDb: any;
+    businessId: string;
+    actorUid: string;
+    actorEmail?: string;
+    actorRole?: string;
+    isSuperAdmin?: boolean;
+    administrativeInfo: Partial<KycAdministrativeInfo>;
+    nowMs?: number;
+  }): Promise<KycSubmissionRecord> {
+    const effectiveRole = params.isSuperAdmin
+      ? "SUPER_ADMIN"
+      : String(params.actorRole || "").trim().toUpperCase();
+    if (!KYC_READ_SUBMIT_ROLES.has(effectiveRole)) {
+      throw new FinopsException(
+        "FORBIDDEN_ROLE",
+        "Seul OWNER ou SUPER_ADMIN peut soumettre un dossier KYC."
+      );
+    }
+
+    const cleanBiz = String(params.businessId || "").trim();
+    if (!cleanBiz) {
+      throw new FinopsException("MISSING_TENANT_CONTEXT", "businessId requis.");
+    }
+
+    const legalName = String(params.administrativeInfo?.legalName || "").trim();
+    const nif = String(params.administrativeInfo?.nif || "").trim();
+    if (legalName.length < 2 || nif.length < 2) {
+      throw new FinopsException(
+        "INVALID_KYC_ADMIN_INFO",
+        "Les informations administratives KYC (raison sociale et NIF) sont requises."
+      );
+    }
+
+    const sanitizedInfo: KycAdministrativeInfo = {
+      legalName: legalName.slice(0, 180),
+      nif: nif.slice(0, 64),
+      ...(params.administrativeInfo?.registrationNumber
+        ? { registrationNumber: String(params.administrativeInfo.registrationNumber).trim().slice(0, 80) }
+        : {}),
+      ...(params.administrativeInfo?.address
+        ? { address: String(params.administrativeInfo.address).trim().slice(0, 240) }
+        : {}),
+      ...(params.administrativeInfo?.contactEmail
+        ? { contactEmail: String(params.administrativeInfo.contactEmail).trim().slice(0, 140) }
+        : {}),
+      ...(params.administrativeInfo?.contactPhone
+        ? { contactPhone: String(params.administrativeInfo.contactPhone).trim().slice(0, 40) }
+        : {}),
+      ...(params.administrativeInfo?.notes
+        ? { notes: String(params.administrativeInfo.notes).trim().slice(0, 500) }
+        : {}),
+    };
+
+    const serverIso = new Date(params.nowMs || Date.now()).toISOString();
+    const docRef = params.adminDb.collection(KYC_SUBMISSIONS_COLLECTION).doc(KycService.buildDocId(cleanBiz));
+
+    return params.adminDb.runTransaction(async (tx: any) => {
+      const existingSnap = await tx.get(docRef);
+      const currentStatus: KycStatus = existingSnap?.exists ? existingSnap.data()?.status : "NOT_SUBMITTED";
+      if (currentStatus === "APPROVED") {
+        throw new FinopsException(
+          "KYC_ALREADY_APPROVED",
+          "Le dossier KYC est déjà approuvé et ne peut être écrasé."
+        );
+      }
+
+      const existingDocs: KycDocumentRecord[] =
+        existingSnap?.exists && Array.isArray(existingSnap.data()?.documents)
+          ? existingSnap.data().documents
+          : [];
+
+      const record: KycSubmissionRecord = {
+        id: docRef.id,
+        business_id: cleanBiz,
+        status: "PENDING_REVIEW",
+        mode: existingDocs.length > 0 ? "DOCUMENTARY" : "ADMINISTRATIVE_ONLY",
+        administrativeInfo: sanitizedInfo,
+        documents: existingDocs,
+        submittedAt: serverIso,
+        submittedBy: params.actorUid,
+        rejectionReason: "",
+        updatedAt: serverIso,
+      };
+
+      tx.set(docRef, record, { merge: true });
+      tx.set(
+        params.adminDb.collection("businesses").doc(cleanBiz),
+        { kycStatus: "PENDING_REVIEW", kycUpdatedAt: serverIso },
+        { merge: true }
+      );
+
+      const auditRef = params.adminDb.collection("forensic_logs").doc();
+      tx.set(auditRef, {
+        timestamp: serverIso,
+        actorId: params.actorUid,
+        userId: params.actorUid,
+        userName: params.actorEmail || params.actorUid,
+        userRole: effectiveRole,
+        userEmail: params.actorEmail || null,
+        business_id: cleanBiz,
+        action: "KYC_SUBMITTED",
+        beforeState: JSON.stringify({ status: currentStatus }),
+        afterState: JSON.stringify({
+          status: "PENDING_REVIEW",
+          mode: record.mode,
+          documentCount: existingDocs.length,
+        }),
+        details: `Soumission administrative KYC (${record.mode}) pour ${cleanBiz}.`,
+        severity: "AUDIT_GRADE",
+        source: "SERVER_ADMIN_SDK",
+      });
+
+      return record;
+    });
+  }
+
   public static async reviewKycSubmission(params: {
     adminDb: any;
     businessId: string;
@@ -430,6 +563,8 @@ export class KycService {
   public static async uploadKycBinaryDocument(params: {
     adminDb: any;
     storageBucket: any;
+    storageAvailable?: boolean;
+    onStorageError?: () => void;
     businessId: string;
     actorUid: string;
     actorEmail?: string;
@@ -488,8 +623,11 @@ export class KycService {
       }
     }
 
-    if (!params.storageBucket) {
-      throw new FinopsException("KYC_STORAGE_UNAVAILABLE", "Firebase Storage bucket indisponible.");
+    if (!params.storageBucket || params.storageAvailable === false) {
+      throw new FinopsException(
+        "KYC_STORAGE_UNAVAILABLE",
+        "Le dépôt de documents KYC est temporairement indisponible. Les opérations administratives restent accessibles."
+      );
     }
 
     const serverIso = new Date(params.nowMs || Date.now()).toISOString();
@@ -504,19 +642,27 @@ export class KycService {
     }
 
     // Store binary in private Firebase Storage
-    await params.storageBucket.file(storagePath).save(buffer, {
-      contentType: actualMimeType,
-      resumable: false,
-      metadata: {
+    try {
+      await params.storageBucket.file(storagePath).save(buffer, {
+        contentType: actualMimeType,
+        resumable: false,
         metadata: {
-          business_id: cleanBiz,
-          docId,
-          docType,
-          uploadedBy: params.actorUid,
-          sha256Checksum,
+          metadata: {
+            business_id: cleanBiz,
+            docId,
+            docType,
+            uploadedBy: params.actorUid,
+            sha256Checksum,
+          },
         },
-      },
-    });
+      });
+    } catch {
+      params.onStorageError?.();
+      throw new FinopsException(
+        "KYC_STORAGE_UNAVAILABLE",
+        "Le dépôt de documents KYC est temporairement indisponible. Les opérations administratives restent accessibles."
+      );
+    }
 
     const newDoc: KycDocumentRecord = {
       id: docId,
@@ -588,6 +734,8 @@ export class KycService {
   public static async downloadKycBinaryDocument(params: {
     adminDb: any;
     storageBucket: any;
+    storageAvailable?: boolean;
+    onStorageError?: () => void;
     businessId: string;
     docId: string;
     actorUid: string;
@@ -609,13 +757,28 @@ export class KycService {
     }
 
     assertSafeStoragePath(found.storagePath, params.businessId);
-    if (!params.storageBucket) {
-      throw new FinopsException("KYC_STORAGE_UNAVAILABLE", "Firebase Storage bucket indisponible.");
+    if (!params.storageBucket || params.storageAvailable === false) {
+      throw new FinopsException(
+        "KYC_STORAGE_UNAVAILABLE",
+        "Le téléchargement de documents KYC est temporairement indisponible. Les opérations administratives restent accessibles."
+      );
     }
 
     const effectiveRole = params.isSuperAdmin
       ? "SUPER_ADMIN"
       : String(params.actorRole || "").trim().toUpperCase();
+
+    let buffer: Buffer;
+    try {
+      const [downloaded] = await params.storageBucket.file(found.storagePath).download();
+      buffer = downloaded;
+    } catch {
+      params.onStorageError?.();
+      throw new FinopsException(
+        "KYC_STORAGE_UNAVAILABLE",
+        "Le téléchargement de documents KYC est temporairement indisponible. Les opérations administratives restent accessibles."
+      );
+    }
 
     try {
       const auditRef = await params.adminDb.collection("forensic_logs").add({
@@ -643,7 +806,6 @@ export class KycService {
       );
     }
 
-    const [buffer] = await params.storageBucket.file(found.storagePath).download();
     return { document: found, buffer };
   }
 }

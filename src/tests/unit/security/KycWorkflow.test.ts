@@ -374,4 +374,184 @@ describe("LOT C — Documentary KYC Workflow, Tenant Isolation & Security", () =
       })
     ).rejects.toMatchObject({ code: "AUDIT_LOG_FAILED" });
   });
+
+  it("supports full administrative KYC lifecycle without Firebase Storage (NOT_SUBMITTED -> PENDING_REVIEW -> REJECTED -> PENDING_REVIEW -> APPROVED)", async () => {
+    const { adminDb, businesses, auditLogs } = createKycMockAdminDb();
+
+    // 1. Initial status is NOT_SUBMITTED
+    const initial = await KycService.getKycStatus({
+      adminDb,
+      businessId: "biz-admin-only",
+      actorRole: "OWNER",
+    });
+    expect(initial.status).toBe("NOT_SUBMITTED");
+    expect(initial.documents).toHaveLength(0);
+
+    // 2. OWNER submits administrative KYC without Storage
+    const submitted = await KycService.submitAdministrativeKyc({
+      adminDb,
+      businessId: "biz-admin-only",
+      actorUid: "owner-1",
+      actorRole: "OWNER",
+      administrativeInfo: {
+        legalName: "FinOps Haiti SA",
+        nif: "001-234-567-8",
+        registrationNumber: "PAT-2026-01",
+      },
+    });
+    expect(submitted.status).toBe("PENDING_REVIEW");
+    expect(submitted.mode).toBe("ADMINISTRATIVE_ONLY");
+    expect(submitted.documents).toHaveLength(0);
+    expect(businesses.get("biz-admin-only")?.kycStatus).toBe("PENDING_REVIEW");
+    expect(auditLogs.some((l) => l.action === "KYC_SUBMITTED")).toBe(true);
+
+    // 3. OWNER & MANAGER cannot review
+    await expect(
+      KycService.reviewKycSubmission({
+        adminDb,
+        businessId: "biz-admin-only",
+        decision: "APPROVE",
+        actorUid: "owner-1",
+        isSuperAdmin: false,
+      })
+    ).rejects.toMatchObject({ code: "FORBIDDEN_SUPER_ADMIN_ONLY" });
+
+    await expect(
+      KycService.reviewKycSubmission({
+        adminDb,
+        businessId: "biz-admin-only",
+        decision: "REJECT",
+        rejectionReason: "Manager attempt",
+        actorUid: "mgr-1",
+        isSuperAdmin: false,
+      })
+    ).rejects.toMatchObject({ code: "FORBIDDEN_SUPER_ADMIN_ONLY" });
+
+    // 4. SUPER_ADMIN rejects with mandatory reason, then OWNER resubmits
+    const rejected = await KycService.reviewKycSubmission({
+      adminDb,
+      businessId: "biz-admin-only",
+      decision: "REJECT",
+      rejectionReason: "Numéro NIF incomplet.",
+      actorUid: "sa-1",
+      isSuperAdmin: true,
+    });
+    expect(rejected.status).toBe("REJECTED");
+
+    const resubmitted = await KycService.submitAdministrativeKyc({
+      adminDb,
+      businessId: "biz-admin-only",
+      actorUid: "owner-1",
+      actorRole: "OWNER",
+      administrativeInfo: {
+        legalName: "FinOps Haiti SA",
+        nif: "001-234-567-9",
+      },
+    });
+    expect(resubmitted.status).toBe("PENDING_REVIEW");
+
+    // 5. SUPER_ADMIN approves -> locked against further administrative submission
+    const approved = await KycService.reviewKycSubmission({
+      adminDb,
+      businessId: "biz-admin-only",
+      decision: "APPROVE",
+      actorUid: "sa-1",
+      isSuperAdmin: true,
+    });
+    expect(approved.status).toBe("APPROVED");
+    expect(auditLogs.some((l) => l.action === "KYC_APPROVED")).toBe(true);
+
+    await expect(
+      KycService.submitAdministrativeKyc({
+        adminDb,
+        businessId: "biz-admin-only",
+        actorUid: "owner-1",
+        actorRole: "OWNER",
+        administrativeInfo: { legalName: "Bypass SA", nif: "999-999" },
+      })
+    ).rejects.toMatchObject({ code: "KYC_ALREADY_APPROVED" });
+  });
+
+  it("fails closed with KYC_STORAGE_UNAVAILABLE (503) on upload and download when Storage is unavailable and writes no fake document records", async () => {
+    const { adminDb, kycStore, auditLogs, storageBucket } = createKycMockAdminDb();
+    const pdfBuf = Buffer.from("%PDF-1.4\n%Valid\n", "utf8");
+
+    // Upload with storageAvailable = false -> rejects with KYC_STORAGE_UNAVAILABLE and leaves kycStore empty
+    await expect(
+      KycService.uploadKycBinaryDocument({
+        adminDb,
+        storageBucket: null,
+        storageAvailable: false,
+        businessId: "biz-no-storage",
+        actorUid: "owner-1",
+        actorRole: "OWNER",
+        docType: "BUSINESS_REGISTRATION",
+        fileName: "patente.pdf",
+        declaredMimeType: "application/pdf",
+        contentBase64: pdfBuf.toString("base64"),
+      })
+    ).rejects.toMatchObject({ code: "KYC_STORAGE_UNAVAILABLE" });
+    expect(kycStore.get(KycService.buildDocId("biz-no-storage"))).toBeUndefined();
+    expect(auditLogs.some((l) => l.action === "KYC_DOCUMENT_UPLOADED")).toBe(false);
+
+    // Runtime Storage save failure also fails closed without recording fake Firestore document
+    let errorCallbackCalled = false;
+    const brokenBucket = {
+      file: () => ({
+        save: async () => {
+          throw new Error("Firebase Storage not provisioned");
+        },
+        download: async () => {
+          throw new Error("Firebase Storage not provisioned");
+        },
+      }),
+    };
+    await expect(
+      KycService.uploadKycBinaryDocument({
+        adminDb,
+        storageBucket: brokenBucket,
+        storageAvailable: true,
+        onStorageError: () => {
+          errorCallbackCalled = true;
+        },
+        businessId: "biz-no-storage",
+        actorUid: "owner-1",
+        actorRole: "OWNER",
+        docType: "BUSINESS_REGISTRATION",
+        fileName: "patente.pdf",
+        declaredMimeType: "application/pdf",
+        contentBase64: pdfBuf.toString("base64"),
+      })
+    ).rejects.toMatchObject({ code: "KYC_STORAGE_UNAVAILABLE" });
+    expect(errorCallbackCalled).toBe(true);
+    expect(kycStore.get(KycService.buildDocId("biz-no-storage"))).toBeUndefined();
+
+    // Seed an existing document metadata, then test download when storageAvailable = false -> 503 & no download forensic log
+    const up = await KycService.uploadKycBinaryDocument({
+      adminDb,
+      storageBucket,
+      storageAvailable: true,
+      businessId: "biz-no-storage",
+      actorUid: "owner-1",
+      actorRole: "OWNER",
+      docType: "OWNER_ID",
+      fileName: "id.pdf",
+      declaredMimeType: "application/pdf",
+      contentBase64: pdfBuf.toString("base64"),
+    });
+    const logsBeforeDownload = auditLogs.length;
+
+    await expect(
+      KycService.downloadKycBinaryDocument({
+        adminDb,
+        storageBucket: null,
+        storageAvailable: false,
+        businessId: "biz-no-storage",
+        docId: up.document.id,
+        actorUid: "owner-1",
+        actorRole: "OWNER",
+      })
+    ).rejects.toMatchObject({ code: "KYC_STORAGE_UNAVAILABLE" });
+    expect(auditLogs.length).toBe(logsBeforeDownload);
+  });
 });

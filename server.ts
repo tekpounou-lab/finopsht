@@ -12,7 +12,13 @@ import { AICFOResponseFilter } from "./src/services/cfo/AICFOResponseFilter";
 import { AICFOServerAuditService as AICFOAuditService } from "./src/services/cfo/AICFOServerAuditService";
 import { IdentityUserContext } from "./src/services/cfo/AICFOGovernanceTypes";
 import { FinancialRatioEngine } from "./src/services/cfo/FinancialRatioEngine";
-import { getAdminApp, getAdminFirestore, getAdminStorageBucket } from "./src/lib/firebaseAdmin";
+import {
+  checkAdminStorageAvailability,
+  getAdminApp,
+  getAdminFirestore,
+  getAdminStorageBucket,
+  invalidateStorageAvailabilityCache,
+} from "./src/lib/firebaseAdmin";
 import { executeGovernanceExport, GovernanceExportError } from "./src/services/governance/GovernanceExportService";
 import { AccountingPeriodService } from "./src/domains/accounting/services/AccountingPeriodService";
 import { KycService } from "./src/services/kyc/KycService";
@@ -2465,18 +2471,31 @@ export async function createApp() {
     }
   });
 
-  // LOT C: Documentary KYC Workflow (Owner submit/view, Super Admin review)
+  // LOT C: Documentary & Administrative KYC Workflow (Owner submit/view, Super Admin review)
   app.get("/api/kyc/status", authenticateToken, async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.query.businessId as string);
       if (!businessId) return;
-      const kyc = await KycService.getKycStatus({
-        adminDb: getAdminFirestore(),
-        businessId,
-        actorRole: req.user!.role,
-        isSuperAdmin: req.user!.isSuperAdmin,
+      const [kyc, storageCheck] = await Promise.all([
+        KycService.getKycStatus({
+          adminDb: getAdminFirestore(),
+          businessId,
+          actorRole: req.user!.role,
+          isSuperAdmin: req.user!.isSuperAdmin,
+        }),
+        checkAdminStorageAvailability(),
+      ]);
+      return res.status(200).json({
+        success: true,
+        kyc,
+        storageAvailable: storageCheck.available,
+        ...(storageCheck.available
+          ? {}
+          : {
+              storageMessage:
+                "Le dépôt de documents KYC est temporairement indisponible. Les opérations administratives restent accessibles.",
+            }),
       });
-      return res.status(200).json({ success: true, kyc });
     } catch (err: any) {
       const code = err?.code || "KYC_STATUS_FAILED";
       const status = code === "FORBIDDEN_ROLE" ? 403 : code === "MISSING_TENANT_CONTEXT" ? 400 : 500;
@@ -2488,15 +2507,28 @@ export async function createApp() {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
-      const kyc = await KycService.submitKycDocuments({
-        adminDb: getAdminFirestore(),
-        businessId,
-        actorUid: req.user!.uid,
-        actorEmail: req.user!.email,
-        actorRole: req.user!.role,
-        isSuperAdmin: req.user!.isSuperAdmin,
-        documents: req.body?.documents || [],
-      });
+      const hasAdminInfo = req.body?.administrativeInfo && typeof req.body.administrativeInfo === "object";
+      const hasDocs = Array.isArray(req.body?.documents) && req.body.documents.length > 0;
+      const kyc =
+        hasAdminInfo && !hasDocs
+          ? await KycService.submitAdministrativeKyc({
+              adminDb: getAdminFirestore(),
+              businessId,
+              actorUid: req.user!.uid,
+              actorEmail: req.user!.email,
+              actorRole: req.user!.role,
+              isSuperAdmin: req.user!.isSuperAdmin,
+              administrativeInfo: req.body.administrativeInfo,
+            })
+          : await KycService.submitKycDocuments({
+              adminDb: getAdminFirestore(),
+              businessId,
+              actorUid: req.user!.uid,
+              actorEmail: req.user!.email,
+              actorRole: req.user!.role,
+              isSuperAdmin: req.user!.isSuperAdmin,
+              documents: req.body?.documents || [],
+            });
       return res.status(200).json({ success: true, kyc });
     } catch (err: any) {
       const code = err?.code || "KYC_SUBMIT_FAILED";
@@ -2537,9 +2569,12 @@ export async function createApp() {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
+      const storageCheck = await checkAdminStorageAvailability();
       const result = await KycService.uploadKycBinaryDocument({
         adminDb: getAdminFirestore(),
-        storageBucket: getAdminStorageBucket(),
+        storageBucket: storageCheck.available ? getAdminStorageBucket() : null,
+        storageAvailable: storageCheck.available,
+        onStorageError: invalidateStorageAvailabilityCache,
         businessId,
         actorUid: req.user!.uid,
         actorEmail: req.user!.email,
@@ -2567,9 +2602,12 @@ export async function createApp() {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.params.businessId);
       if (!businessId) return;
+      const storageCheck = await checkAdminStorageAvailability();
       const { document, buffer } = await KycService.downloadKycBinaryDocument({
         adminDb: getAdminFirestore(),
-        storageBucket: getAdminStorageBucket(),
+        storageBucket: storageCheck.available ? getAdminStorageBucket() : null,
+        storageAvailable: storageCheck.available,
+        onStorageError: invalidateStorageAvailabilityCache,
         businessId,
         docId: req.params.docId,
         actorUid: req.user!.uid,

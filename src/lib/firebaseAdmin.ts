@@ -818,3 +818,96 @@ export function getAdminStorageBucket() {
   return getStorage(app).bucket(bucketName);
 }
 
+export interface StorageAvailabilityResult {
+  available: boolean;
+  reason?: string;
+  checkedAt: string;
+  source: "emulator" | "bucket_exists_probe" | "fail_closed_error";
+}
+
+const STORAGE_AVAILABILITY_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedStorageAvailability: { result: StorageAvailabilityResult; expiresAtMs: number } | null = null;
+
+/**
+ * Clears the cached Storage availability probe (e.g. after an unexpected runtime Storage failure).
+ */
+export function invalidateStorageAvailabilityCache(): void {
+  cachedStorageAvailability = null;
+}
+
+/**
+ * Performs a fail-closed, cached check of whether Firebase Storage is actually provisioned and reachable.
+ * Never treats env vars, SDK config strings, or bucket names alone as proof of availability.
+ */
+export async function checkAdminStorageAvailability(forceRefresh = false): Promise<StorageAvailabilityResult> {
+  const nowMs = Date.now();
+  if (!forceRefresh && cachedStorageAvailability && nowMs < cachedStorageAvailability.expiresAtMs) {
+    return cachedStorageAvailability.result;
+  }
+
+  const checkedAt = new Date(nowMs).toISOString();
+  try {
+    const app = getAdminApp();
+    const firebaseConfig = readFirebaseAppletConfig();
+    const projectId = cachedResolvedConfig?.projectId || firebaseConfig.projectId || DEFAULT_PROJECT_ID;
+    const bucketName =
+      process.env.FIREBASE_STORAGE_BUCKET?.trim() ||
+      (firebaseConfig as any).storageBucket ||
+      `${projectId}.appspot.com`;
+
+    const isEmulatorOnly =
+      process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true" ||
+      cachedResolvedConfig?.credentialSource === "emulator_only";
+    const storageEmulatorHost = process.env.FIREBASE_STORAGE_EMULATOR_HOST?.trim();
+
+    if (isEmulatorOnly && storageEmulatorHost) {
+      const baseUrl = storageEmulatorHost.startsWith("http")
+        ? storageEmulatorHost
+        : `http://${storageEmulatorHost}`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2000);
+      try {
+        const res = await fetch(
+          `${baseUrl}/storage/v1/b/${encodeURIComponent(bucketName)}/o?maxResults=1`,
+          { method: "GET", signal: controller.signal }
+        );
+        const result: StorageAvailabilityResult = res.ok
+          ? { available: true, checkedAt, source: "emulator" }
+          : {
+              available: false,
+              reason: `STORAGE_EMULATOR_HTTP_${res.status}`,
+              checkedAt,
+              source: "fail_closed_error",
+            };
+        cachedStorageAvailability = { result, expiresAtMs: nowMs + STORAGE_AVAILABILITY_CACHE_TTL_MS };
+        return result;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    const bucket = getStorage(app).bucket(bucketName);
+    const [exists] = await bucket.exists();
+    const result: StorageAvailabilityResult = exists
+      ? { available: true, checkedAt, source: "bucket_exists_probe" }
+      : {
+          available: false,
+          reason: "FIREBASE_STORAGE_NOT_PROVISIONED",
+          checkedAt,
+          source: "fail_closed_error",
+        };
+    cachedStorageAvailability = { result, expiresAtMs: nowMs + STORAGE_AVAILABILITY_CACHE_TTL_MS };
+    return result;
+  } catch (err: any) {
+    const result: StorageAvailabilityResult = {
+      available: false,
+      reason: err?.code ? `STORAGE_${String(err.code)}` : "FIREBASE_STORAGE_UNAVAILABLE",
+      checkedAt,
+      source: "fail_closed_error",
+    };
+    cachedStorageAvailability = { result, expiresAtMs: nowMs + STORAGE_AVAILABILITY_CACHE_TTL_MS };
+    return result;
+  }
+}
+
+
