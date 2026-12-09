@@ -1,15 +1,7 @@
-import { db } from "../lib/firebase";
-import { 
-  doc, 
-  collection, 
-  query, 
-  where, 
-  getDocs, 
-} from "firebase/firestore";
+import { auth, db } from "../lib/firebase";
+import { collection, query, where, getDocs } from "firebase/firestore";
 import { EmployeeBadge } from "../types";
-import { EmployeeAuditService } from "../services/audit/EmployeeAuditService";
 import { EventBus } from "../modules/runtime/EventBus";
-import { TransactionEngine } from "../modules/runtime/TransactionEngine";
 
 export interface ExtendedEmployeeBadge extends EmployeeBadge {
   type: "QR" | "NFC";
@@ -26,32 +18,63 @@ export interface ExtendedEmployeeBadge extends EmployeeBadge {
 
 export const BadgeRepository = {
   /**
-   * Fetches an active badge for a specific employee
+   * Fetches the active (non-revoked, non-expired) badge for a specific employee.
    */
-  async getBadgeByEmployee(employeeId: string): Promise<ExtendedEmployeeBadge | null> {
-    try {
-      const q = query(
-        collection(db, "employee_badges"),
-        where("employeeId", "==", employeeId)
-      );
-      const snap = await getDocs(q);
-      if (snap.empty) return null;
-      
-      // Return the most recently updated or active badge
-      const activeBadge = snap.docs
-        .map(d => ({ id: d.id, ...d.data() } as ExtendedEmployeeBadge))
-        .find(b => b.status === "ACTIVE");
-        
-      return activeBadge || (snap.docs[0].data() as ExtendedEmployeeBadge);
-    } catch (e) {
-      console.error("[BadgeRepository] Error fetching badge:", e);
-      return null;
+  async getBadgeByEmployee(
+    employeeId: string,
+    businessId?: string
+  ): Promise<ExtendedEmployeeBadge | null> {
+    if (!employeeId) return null;
+
+    if (db) {
+      try {
+        const constraints = [
+          where("employeeId", "==", employeeId),
+          where("status", "==", "ACTIVE"),
+          ...(businessId ? [where("business_id", "==", businessId)] : [])
+        ];
+        const q = query(collection(db, "employee_badges"), ...constraints);
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const activeBadge = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as ExtendedEmployeeBadge))
+            .find((b) => String(b.status || "").toUpperCase() === "ACTIVE");
+          if (activeBadge) return activeBadge;
+        }
+      } catch (e) {
+        console.error("[BadgeRepository] Firestore lookup error:", e);
+      }
     }
+
+    const currentUser = auth?.currentUser;
+    if (currentUser && typeof fetch === "function") {
+      try {
+        const token = await currentUser.getIdToken();
+        const qs = businessId ? `?businessId=${encodeURIComponent(businessId)}` : "";
+        const res = await fetch(
+          `/api/staff/badges/employee/${encodeURIComponent(employeeId)}${qs}`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`
+            }
+          }
+        );
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          return (data.badge as ExtendedEmployeeBadge) || null;
+        }
+      } catch (e) {
+        console.error("[BadgeRepository] Backend lookup error:", e);
+      }
+    }
+
+    return null;
   },
 
   /**
-   * Generates or regenerates an Employee Badge (QR/NFC)
-   * Ensures old tokens are immediately invalidated/revoked (Edge Case support)
+   * Generates or regenerates an Employee Badge (QR/NFC) via the atomic backend API.
+   * Zero direct Client SDK writes; backend enforces RBAC, branch scope, and unique ACTIVE badge.
    */
   async generateBadge(params: {
     employeeId: string;
@@ -61,194 +84,111 @@ export const BadgeRepository = {
     role: string;
     type: "QR" | "NFC";
     actor: { id: string; name: string; role: string };
+    forceRegenerate?: boolean;
     hardwareId?: string;
     serialNumber?: string;
   }): Promise<ExtendedEmployeeBadge> {
-    const { employeeId, businessId, branchId, departmentId, role, type, actor, hardwareId, serialNumber } = params;
-    
-    const randomToken = (prefix: string) => {
-      if (typeof globalThis.crypto?.getRandomValues === "function") {
-        const bytes = new Uint8Array(16);
-        globalThis.crypto.getRandomValues(bytes);
-        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-        return `${prefix}_${hex}`;
-      }
-      if (typeof globalThis.crypto?.randomUUID === "function") {
-        return `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, "")}`;
-      }
-      return `${prefix}_${Math.random().toString(36).substring(2, 12)}_${Date.now()}`;
-    };
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour générer un badge employé.");
+    }
 
-    const badgeId = randomToken("bdg");
-    const signature = randomToken("sig");
-    const issuedAt = new Date().toISOString();
-    
-    const qrPayloadObj = {
-      employee_id: employeeId,
-      business_id: businessId,
-      branch_id: branchId,
-      role,
-      signature
-    };
-    const qrPayload = JSON.stringify(qrPayloadObj);
+    const token = await currentUser.getIdToken();
+    const idempotencyKey = `bdg_gen_${params.businessId}_${params.employeeId}_${params.forceRegenerate ? "rot" : "get"}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-    // Create 1-year expiry
-    const expiresDate = new Date();
-    expiresDate.setFullYear(expiresDate.getFullYear() + 1);
+    const response = await fetch("/api/staff/badges/generate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-Idempotency-Key": idempotencyKey
+      },
+      body: JSON.stringify({
+        employeeId: params.employeeId,
+        businessId: params.businessId,
+        branchId: params.branchId,
+        departmentId: params.departmentId,
+        role: params.role,
+        type: params.type,
+        forceRegenerate: Boolean(params.forceRegenerate),
+        ...(params.hardwareId ? { hardwareId: params.hardwareId } : {}),
+        ...(params.serialNumber ? { serialNumber: params.serialNumber } : {})
+      })
+    });
 
-    const newBadge: ExtendedEmployeeBadge = {
-      id: badgeId,
-      employeeId,
-      business_id: businessId,
-      branchId,
-      departmentId,
-      role,
-      issuedAt,
-      signature,
-      qrPayload,
-      type,
-      tokenHash: signature,
-      status: "ACTIVE",
-      createdAt: issuedAt,
-      expiresAt: expiresDate.toISOString(),
-      generatedBy: actor.id,
-      lastUsedAt: null,
-      securityVersion: 1,
-      hardwareId,
-      serialNumber
-    };
-
-    await TransactionEngine.execute("generateBadge", businessId, async (transaction) => {
-      // Find and revoke any existing active badges for this employee within the same tenant
-      const q = query(
-        collection(db, "employee_badges"),
-        where("business_id", "==", businessId),
-        where("employeeId", "==", employeeId),
-        where("status", "==", "ACTIVE")
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.badge) {
+      const err: any = new Error(
+        data?.message || `Échec de la génération du badge (${response.status})`
       );
-      const existingSnap = await getDocs(q);
-      existingSnap.forEach((docSnap) => {
-        transaction.update(doc(db, "employee_badges", docSnap.id), {
-          status: "REVOKED",
-          revokedAt: issuedAt,
-          revokedBy: actor.id
-        });
-      });
+      err.code = data?.code || "BADGE_GENERATION_FAILED";
+      throw err;
+    }
 
-      // Write the new badge
-      transaction.set(doc(db, "employee_badges", badgeId), newBadge);
+    const badge = data.badge as ExtendedEmployeeBadge;
+    EventBus.publish(
+      EventBus.createEvent({
+        correlationId: `badge_gen_${badge.id}`,
+        actorId: params.actor.id,
+        businessId: params.businessId,
+        module: "WORKFORCE",
+        aggregate: "BADGE",
+        type: "BadgeAssigned",
+        payload: badge
+      })
+    );
 
-      await EmployeeAuditService.logTransition({
-        employeeId,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        business_id: businessId,
-        action: "INVITATION_UPDATED", // badge update action
-        beforeState: { type: "BADGE_ROTATION", status: "PENDING" },
-        afterState: { badgeId, type, status: "ACTIVE" },
-        severity: "info"
-      });
-    }, { employeeId, type });
-
-    EventBus.publish(EventBus.createEvent({
-      correlationId: `badge_gen_${badgeId}`,
-      actorId: actor.id,
-      businessId,
-      module: "WORKFORCE",
-      aggregate: "BADGE",
-      type: "BadgeAssigned",
-      payload: newBadge
-    }));
-
-    return newBadge;
+    return badge;
   },
 
   /**
-   * Revoke a badge immediately (e.g. lost badge or terminated employee)
+   * Revokes a badge immediately via the backend API.
    */
-  async revokeBadge(badgeId: string, actor: { id: string; name: string; role: string }): Promise<void> {
-    const badgeRef = doc(db, "employee_badges", badgeId);
-    let businessId = "";
-    let employeeId = "";
+  async revokeBadge(
+    badgeId: string,
+    actor: { id: string; name: string; role: string },
+    businessId?: string,
+    reason?: string
+  ): Promise<void> {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour révoquer un badge.");
+    }
 
-    await TransactionEngine.execute("revokeBadge", "PENDING", async (transaction) => {
-      const snap = await transaction.get(badgeRef);
-      if (!snap.exists()) throw new Error("Badge introuvable.");
-      const beforeState = snap.data() as ExtendedEmployeeBadge;
-      businessId = beforeState.business_id;
-      employeeId = beforeState.employeeId;
+    const token = await currentUser.getIdToken();
+    const response = await fetch(`/api/staff/badges/${encodeURIComponent(badgeId)}/revoke`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-Idempotency-Key": `bdg_rev_${badgeId}_${Date.now()}`
+      },
+      body: JSON.stringify({
+        ...(businessId ? { businessId } : {}),
+        ...(reason ? { reason } : {})
+      })
+    });
 
-      transaction.update(badgeRef, {
-        status: "REVOKED",
-        updatedAt: new Date().toISOString()
-      });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err: any = new Error(
+        data?.message || `Échec de la révocation du badge (${response.status})`
+      );
+      err.code = data?.code || "BADGE_REVOKE_FAILED";
+      throw err;
+    }
 
-      await EmployeeAuditService.logTransition({
-        employeeId: beforeState.employeeId,
+    const revoked = data.badge as ExtendedEmployeeBadge | undefined;
+    EventBus.publish(
+      EventBus.createEvent({
+        correlationId: `badge_revoke_${badgeId}`,
         actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        business_id: beforeState.business_id,
-        action: "INVITATION_UPDATED",
-        beforeState: { badgeId, status: "ACTIVE" },
-        afterState: { badgeId, status: "REVOKED" },
-        severity: "warning"
-      });
-    }, { badgeId });
-
-    EventBus.publish(EventBus.createEvent({
-      correlationId: `badge_revoke_${badgeId}`,
-      actorId: actor.id,
-      businessId,
-      module: "WORKFORCE",
-      aggregate: "BADGE",
-      type: "BadgeRevoked",
-      payload: { badgeId, employeeId }
-    }));
-  },
-
-  /**
-   * Suspend a badge temporary
-   */
-  async suspendBadge(badgeId: string, actor: { id: string; name: string; role: string }): Promise<void> {
-    const badgeRef = doc(db, "employee_badges", badgeId);
-    let businessId = "";
-    let employeeId = "";
-
-    await TransactionEngine.execute("suspendBadge", "PENDING", async (transaction) => {
-      const snap = await transaction.get(badgeRef);
-      if (!snap.exists()) throw new Error("Badge introuvable.");
-      const beforeState = snap.data() as ExtendedEmployeeBadge;
-      businessId = beforeState.business_id;
-      employeeId = beforeState.employeeId;
-
-      transaction.update(badgeRef, {
-        status: "SUSPENDED",
-        updatedAt: new Date().toISOString()
-      });
-
-      await EmployeeAuditService.logTransition({
-        employeeId: beforeState.employeeId,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        business_id: beforeState.business_id,
-        action: "INVITATION_UPDATED",
-        beforeState: { badgeId, status: "ACTIVE" },
-        afterState: { badgeId, status: "SUSPENDED" },
-        severity: "warning"
-      });
-    }, { badgeId });
-
-    EventBus.publish(EventBus.createEvent({
-      correlationId: `badge_suspend_${badgeId}`,
-      actorId: actor.id,
-      businessId,
-      module: "WORKFORCE",
-      aggregate: "BADGE",
-      type: "BadgeSuspended",
-      payload: { badgeId, employeeId }
-    }));
+        businessId: businessId || revoked?.business_id || "",
+        module: "WORKFORCE",
+        aggregate: "BADGE",
+        type: "BadgeRevoked",
+        payload: { badgeId, employeeId: revoked?.employeeId || "" }
+      })
+    );
   }
 };

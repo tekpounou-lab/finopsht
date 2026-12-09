@@ -123,6 +123,15 @@ describe("FINOPS P0-2.3 — Backend-Owned Cash & Safe Writes", () => {
     ).rejects.toThrow(/inter-tenant/i);
 
     // 4. Cross-branch access refused for branch-scoped HEAD_TELLER
+    db._store.set("employees/emp_1", {
+      id: "emp_1",
+      name: "Jean",
+      business_id: "biz_p023_1",
+      branchId: "br_1",
+      role: "SENIOR_TELLER",
+      operational_profile: "teller",
+      status: "ACTIVE"
+    });
     await expect(
       CashContainerAdminService.assignTillTeller({
         adminDb: db,

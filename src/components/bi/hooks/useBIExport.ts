@@ -1,11 +1,51 @@
 import { finopsEventOrchestrator } from "../../../services/finopsEventOrchestrator";
 import { generateExecutivePdfReport, exportToExcel, generatePayrollPdfReport } from "../../../services/EnterpriseReportingEngine";
-import { Employee, LedgerTransaction, AttendanceRecord, ForensicLog, Business, PayrollRecord } from "../../../types";
+import { Employee, LedgerTransaction, AttendanceRecord, ForensicLog, Business, PayrollRecord, Role } from "../../../types";
 import { EnrichedBranchMetric, EmployeeScorecard } from "../types";
 import { ReportType } from "./useBIUIState";
 
+export function canExportExecutiveReports(role?: Role): boolean {
+  if (!role) return false;
+  const r = String(role).toUpperCase();
+  return [
+    "SYSTEM",
+    "SUPER_ADMIN",
+    "ADMIN",
+    "OWNER",
+    "OWNER_ADMIN",
+    "DIRECTOR",
+    "MANAGER",
+    "ACCOUNTANT",
+    "AUDITOR",
+    "PAYROLL_MANAGER",
+    "HR_MANAGER",
+    "CFO",
+    "CONTROLLER",
+  ].includes(r);
+}
+
+export function canExportDetailedPayroll(role?: Role): boolean {
+  if (!role) return false;
+  const r = String(role).toUpperCase();
+  return [
+    "SYSTEM",
+    "SUPER_ADMIN",
+    "ADMIN",
+    "OWNER",
+    "OWNER_ADMIN",
+    "DIRECTOR",
+    "MANAGER",
+    "ACCOUNTANT",
+    "PAYROLL_MANAGER",
+    "CFO",
+    "CONTROLLER",
+  ].includes(r);
+}
+
 interface UseBIExportParams {
   currentBusiness?: Business;
+  currentRole?: Role;
+  selectedCurrency?: "HTG" | "USD";
   reportType: ReportType;
   employees: Employee[];
   ledgerTransactions: LedgerTransaction[];
@@ -18,6 +58,7 @@ interface UseBIExportParams {
   totalExpenses: number;
   netProfit: number;
   profitMarginPercentage: number;
+  financialStressScore?: number;
   attendanceConsistencyPct: number | null;
   payrollTaxesTotal: number;
   totalPayrollMass: number;
@@ -52,11 +93,19 @@ export function useBIExport(params: UseBIExportParams) {
 
   const handleExportData = (format: "csv" | "excel" | "pdf") => {
     if (!params.currentBusiness) return;
+    if (!canExportExecutiveReports(params.currentRole)) {
+      console.warn("[useBIExport] Blocked report export for unauthorized role:", params.currentRole);
+      return;
+    }
+    if ((params.reportType === "payroll" || params.reportType === "employee") && !canExportDetailedPayroll(params.currentRole)) {
+      console.warn("[useBIExport] Blocked individual payroll/employee export for unauthorized role:", params.currentRole);
+      return;
+    }
     const filename = `FINOPS_BI_${params.reportType.toUpperCase()}_${new Date().toISOString().split("T")[0]}.${format === "excel" ? "xlsx" : format}`;
 
     if (format === "pdf") {
       if (params.reportType === "payroll") {
-        generatePayrollPdfReport((params.filteredPayrolls && params.filteredPayrolls.length > 0) ? params.filteredPayrolls : params.employeeScorecards, params.currentBusiness.name);
+        generatePayrollPdfReport((params.filteredPayrolls && params.filteredPayrolls.length > 0) ? params.filteredPayrolls : params.employeeScorecards, params.currentBusiness.name, undefined, params.currentRole);
       } else {
         const metrics = {
           totalRevenue: params.totalRevenue,
@@ -64,7 +113,7 @@ export function useBIExport(params: UseBIExportParams) {
           netProfit: params.netProfit,
           burnRate: params.totalExpenses / 30,
           payrollCostRatio: params.totalRevenue > 0 ? (params.totalPayrollMass / params.totalRevenue) * 100 : 0,
-          financialStressScore: 100,
+          financialStressScore: typeof params.financialStressScore === "number" ? params.financialStressScore : 0,
           cashflow: params.netProfit,
         };
         const branchProfitData = params.branchMetrics.map((b) => ({
@@ -98,7 +147,7 @@ export function useBIExport(params: UseBIExportParams) {
         exportData = params.forensicLogs.slice(0, 100);
       }
 
-      exportToExcel(excelType, exportData, params.currentBusiness.id);
+      exportToExcel(excelType, exportData, params.currentBusiness.id, params.currentRole);
       finopsEventOrchestrator.emit("REPORTS", params.currentBusiness.id, { action: "EXCEL_EXPORTED", reportType: params.reportType });
       return;
     }

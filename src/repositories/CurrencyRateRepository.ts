@@ -1,4 +1,4 @@
-import { db } from "../lib/firebase";
+import { auth, db } from "../lib/firebase";
 import { 
   doc, 
   getDoc, 
@@ -61,12 +61,15 @@ export interface DailyRateInput {
 export interface ExchangeRate {
   id: string;                    // e.g., "USD_HTG_2026-08-10_ACHAT_CLIENT"
   businessId: string;            // Tenant ID ("SYSTEM" for global default rate)
+  branchId?: string;
   fromCurrency: "HTG" | "USD" | "CAD" | "EUR" | "DOP";   // Source currency
   toCurrency: "HTG" | "USD" | "CAD" | "EUR" | "DOP";     // Target currency
   typology?: RateTypology;       // Operational rate typology
   rate: number;                  // Ex: 135 (USD to HTG)
   effectiveDate: string;         // YYYY-MM-DD
-  source: "manual" | "auto_inherited" | "brh";
+  validFrom?: string;            // YYYY-MM-DD (inclusive start of validity)
+  validTo?: string;              // YYYY-MM-DD (optional inclusive end of validity)
+  source: "manual" | "auto_inherited" | "brh" | "official_brh" | "external";
   actorId: string;
   is_inherited?: boolean;
   justification?: string;
@@ -494,7 +497,28 @@ export class CurrencyRateRepository {
       updatedAt: now
     };
 
-    if (db) {
+    // Prefer authenticated backend persistence in live browser runtime
+    if (auth?.currentUser && typeof fetch === "function") {
+      const token = await auth.currentUser.getIdToken();
+      const response = await fetch("/api/currency/daily-grid", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          "X-Idempotency-Key": `fx_grid_${businessId}_${effectiveDate}_${Date.now()}`
+        },
+        body: JSON.stringify({
+          businessId,
+          effectiveDate,
+          allowHistoricalOverride,
+          rates: validatedRates
+        })
+      });
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody?.message || `Échec sauvegarde grille FX (${response.status})`);
+      }
+    } else if (db) {
       const batch = writeBatch(db);
       
       // Write Grid Document
@@ -850,5 +874,73 @@ export class CurrencyRateRepository {
     }
 
     return result;
+  }
+
+  /**
+   * Lists directional exchange rate pair records for a business, newest first.
+   */
+  public static async listPairRates(
+    businessId: string,
+    limitCount: number = 100
+  ): Promise<ExchangeRate[]> {
+    if (!db || !businessId) return [];
+    try {
+      const q = query(
+        collection(db, this.COLLECTION_NAME),
+        where("businessId", "==", businessId),
+        limit(limitCount)
+      );
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as ExchangeRate));
+      return list.sort((a, b) => {
+        const dA = a.validFrom || a.effectiveDate || "";
+        const dB = b.validFrom || b.effectiveDate || "";
+        return dB.localeCompare(dA);
+      });
+    } catch (err) {
+      console.warn("[CurrencyRateRepository] Failed to list pair rates:", err);
+      return [];
+    }
+  }
+
+  /**
+   * Persists a directional exchange rate pair via authenticated backend API.
+   */
+  public static async savePairRate(payload: {
+    id?: string;
+    businessId: string;
+    branchId?: string;
+    fromCurrency: ExchangeRate["fromCurrency"];
+    toCurrency: ExchangeRate["toCurrency"];
+    typology?: RateTypology;
+    rate: number;
+    effectiveDate: string;
+    validFrom?: string;
+    validTo?: string;
+    source?: ExchangeRate["source"];
+    justification?: string;
+  }): Promise<ExchangeRate> {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour enregistrer un taux de change.");
+    }
+    const token = await currentUser.getIdToken();
+    const response = await fetch("/api/currency/rates", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-Idempotency-Key": `fx_pair_${payload.businessId}_${payload.fromCurrency}_${payload.toCurrency}_${payload.validFrom || payload.effectiveDate}_${Date.now()}`
+      },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err: any = new Error(data?.message || `Échec sauvegarde taux (${response.status})`);
+      err.code = data?.code || "EXCHANGE_RATE_SAVE_FAILED";
+      throw err;
+    }
+    this.clearCache(payload.businessId);
+    return data.rateRecord as ExchangeRate;
   }
 }

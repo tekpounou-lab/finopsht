@@ -20,7 +20,7 @@ interface ConnectedBusinessIntelligenceProps {
 }
 
 export const ConnectedBusinessIntelligence: React.FC<ConnectedBusinessIntelligenceProps> = (props) => {
-  const { role } = useAuth();
+  const { role, dbUser, dbEmployee } = useAuth();
   const { 
     business, 
     branches: liveBranches = [], 
@@ -42,7 +42,16 @@ export const ConnectedBusinessIntelligence: React.FC<ConnectedBusinessIntelligen
 
   const branches = props.branches || liveBranches || [];
   const departments = props.departments || liveDepartments || [];
-  const currentBranch = props.currentBranch !== undefined ? props.currentBranch : (branches[0] || null);
+  const assignedBranchId =
+    dbEmployee?.branchId ||
+    (dbEmployee as any)?.branch_id ||
+    dbUser?.branchId ||
+    (dbUser as any)?.branch_id ||
+    "";
+  const resolvedUserBranch = assignedBranchId
+    ? branches.find((b) => b.id === assignedBranchId) || ({ id: assignedBranchId, name: assignedBranchId } as Branch)
+    : null;
+  const currentBranch = props.currentBranch !== undefined ? props.currentBranch : (resolvedUserBranch || branches[0] || null);
   const onAddForensicLog = props.onAddForensicLog || (() => {});
   const onAddEvent = props.onAddEvent || (() => {});
 

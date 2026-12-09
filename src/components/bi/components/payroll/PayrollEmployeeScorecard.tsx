@@ -45,7 +45,8 @@ export const PayrollEmployeeScorecard: React.FC<PayrollEmployeeScorecardProps> =
     return filteredPayrolls.map((p) => {
       const empId = p.employee_id || p.employeeId;
       const emp = empId ? empMap.get(empId) : undefined;
-      const name = p.employeeName || (p as any).employee_name || emp?.name || emp?.displayName || (emp as any)?.firstName ? `${(emp as any).firstName || ""} ${(emp as any).lastName || ""}`.trim() : empId || "Salarié inconnu";
+      const fullName = `${(emp as any)?.firstName || ""} ${(emp as any)?.lastName || ""}`.trim();
+      const name = p.employeeName || (p as any).employee_name || emp?.name || emp?.displayName || fullName || empId || "Salarié inconnu";
       const model = (p as any).paymentModel || p.pay_profile || emp?.paymentModel || "FIXED";
       const branchId = p.branch_id || (p as any).branchId || emp?.branchId || (emp as any)?.branch_id || "UNRESOLVED";
       const branchName = branchId === "UNRESOLVED" ? "Non assigné" : (branchMap.get(branchId) || branchId);

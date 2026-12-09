@@ -1,7 +1,11 @@
-import React from "react";
+import React, { useState } from "react";
 import { createPortal } from "react-dom";
-import { Employee } from "../../types";
-import { X, UserSquare2, ShieldCheck, Banknote, Briefcase, MapPin, Hash, CheckCircle2, QrCode } from "lucide-react";
+import { QRCodeSVG } from "qrcode.react";
+import { Employee, EmployeeBadge } from "../../types";
+import { CashTill } from "../../types/cashManagement";
+import { ExtendedEmployeeBadge } from "../../repositories/BadgeRepository";
+import { EmployeeBadgePreviewDialog } from "./EmployeeBadgePreviewDialog";
+import { X, UserSquare2, ShieldCheck, Banknote, Briefcase, MapPin, Hash, CheckCircle2, QrCode, Printer, RefreshCw, Plus } from "lucide-react";
 import EmployeeLedgerViewer from "./EmployeeLedgerViewer";
 import { CommissionEngine } from "../../services/CommissionEngine";
 
@@ -10,11 +14,34 @@ export interface EmployeeProfileDialogProps {
   isOpen: boolean;
   onClose: () => void;
   businessName: string;
+  branchName?: string;
+  departmentName?: string;
+  activeBadge?: ExtendedEmployeeBadge | EmployeeBadge | null;
+  assignedTills?: CashTill[];
+  canManageBadges?: boolean;
+  isMutatingBadge?: boolean;
+  onGenerateBadge?: (employee: Employee, forceRegenerate?: boolean) => Promise<ExtendedEmployeeBadge | null>;
   payrollRecords?: any[];
   ledgerTransactions?: any[];
 }
 
-export default function EmployeeProfileDialog({ employee, isOpen, onClose, businessName, payrollRecords, ledgerTransactions }: EmployeeProfileDialogProps) {
+export default function EmployeeProfileDialog({
+  employee,
+  isOpen,
+  onClose,
+  businessName,
+  branchName,
+  departmentName,
+  activeBadge,
+  assignedTills = [],
+  canManageBadges = false,
+  isMutatingBadge = false,
+  onGenerateBadge,
+  payrollRecords,
+  ledgerTransactions
+}: EmployeeProfileDialogProps) {
+  const [showBadgePreview, setShowBadgePreview] = useState(false);
+
   if (!isOpen || !employee) return null;
 
   const getRoleColor = (role: string) => {
@@ -69,10 +96,23 @@ export default function EmployeeProfileDialog({ employee, isOpen, onClose, busin
           </div>
           
           <div className="z-10 flex flex-col items-center gap-2 p-3 bg-white rounded-2xl shadow-xl border-4 border-slate-900 group transition-transform hover:scale-105">
-             <div className="w-16 h-16 bg-slate-50 flex items-center justify-center rounded-xl overflow-hidden p-1">
-               <QrCode className="w-full h-full text-slate-900" />
+             <div className="w-16 h-16 bg-white flex items-center justify-center rounded-xl overflow-hidden p-1">
+               {activeBadge?.qrPayload ? (
+                 <QRCodeSVG
+                   value={activeBadge.qrPayload}
+                   size={56}
+                   level="M"
+                   includeMargin={false}
+                   fgColor="#000000"
+                   bgColor="#ffffff"
+                 />
+               ) : (
+                 <QrCode className="w-10 h-10 text-slate-300" />
+               )}
              </div>
-             <span className="text-[7px] font-mono font-black tracking-[0.2em] text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full uppercase">Digital ID</span>
+             <span className="text-[7px] font-mono font-black tracking-[0.2em] text-slate-600 bg-slate-100 px-2 py-0.5 rounded-full uppercase">
+               {activeBadge ? "BADGE ACTIF" : "AUCUN BADGE"}
+             </span>
           </div>
         </div>
 
@@ -133,6 +173,143 @@ export default function EmployeeProfileDialog({ employee, isOpen, onClose, busin
               </div>
             </div>
             
+          </div>
+
+          {/* Badge d'Identité & Pointage */}
+          <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 text-xs">
+              <div className="text-[10px] uppercase tracking-widest font-black text-slate-400">
+                Badge d'Accès & Pointage QR
+              </div>
+              {activeBadge ? (
+                <>
+                  <div className="font-mono text-cyan-300 font-bold">
+                    ID : {activeBadge.id} · Statut : {(activeBadge as any).status || "ACTIVE"}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400">
+                    Émis le : {String(activeBadge.issuedAt || "").slice(0, 10) || "N/A"}
+                    {(activeBadge as any).expiresAt
+                      ? ` · Expire le : ${String((activeBadge as any).expiresAt).slice(0, 10)}`
+                      : ""}
+                  </div>
+                </>
+              ) : (
+                <div className="text-amber-300 font-semibold">
+                  Aucun badge actif enregistré pour cet employé.
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {activeBadge ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowBadgePreview(true)}
+                    className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-cyan-400" />
+                    Imprimer / PDF
+                  </button>
+                  {canManageBadges && onGenerateBadge && (
+                    <button
+                      type="button"
+                      disabled={isMutatingBadge}
+                      onClick={() => onGenerateBadge(employee, true)}
+                      className="px-3 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isMutatingBadge ? "animate-spin" : ""}`} />
+                      Régénérer
+                    </button>
+                  )}
+                </>
+              ) : (
+                canManageBadges &&
+                onGenerateBadge && (
+                  <button
+                    type="button"
+                    disabled={isMutatingBadge}
+                    onClick={() => onGenerateBadge(employee, false)}
+                    className="px-3 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {isMutatingBadge ? "Génération..." : "Générer le Badge"}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+
+          {activeBadge && (
+            <EmployeeBadgePreviewDialog
+              isOpen={showBadgePreview}
+              onClose={() => setShowBadgePreview(false)}
+              employee={employee}
+              businessName={businessName}
+              branchName={branchName || "Siège Principal"}
+              departmentName={departmentName || "Non assigné"}
+              badgeToken={activeBadge.id}
+              signature={activeBadge.signature}
+              qrPayload={activeBadge.qrPayload}
+              status={(activeBadge as any).status || "ACTIVE"}
+              expiresAt={(activeBadge as any).expiresAt}
+              canRegenerate={canManageBadges}
+              isRegenerating={isMutatingBadge}
+              onRegenerate={
+                onGenerateBadge
+                  ? async () => {
+                      await onGenerateBadge(employee, true);
+                    }
+                  : undefined
+              }
+            />
+          )}
+
+          {/* Caisses Affectées (Responsabilité Opérationnelle — Lecture seule) */}
+          <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="text-[10px] uppercase tracking-widest font-black text-slate-400">
+                Caisses Affectées (Propriété : Entreprise / Succursale)
+              </div>
+              <span className="text-[10px] font-mono text-slate-400">
+                {assignedTills.length} caisse(s)
+              </span>
+            </div>
+            {assignedTills.length === 0 ? (
+              <div className="text-xs text-slate-500 italic">
+                Aucune caisse opérationnelle affectée à cet employé.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {assignedTills.map((till) => (
+                  <div
+                    key={till.id}
+                    className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-slate-100">{till.name}</div>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {till.branch_name || till.branch_id} · {till.currency}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono">
+                      <div className="font-bold text-cyan-300">
+                        {((till.balance_cents || 0) / 100).toLocaleString()} {till.currency}
+                      </div>
+                      <span
+                        className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
+                          till.status === "OPEN"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {till.status}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Quick Metrics */}

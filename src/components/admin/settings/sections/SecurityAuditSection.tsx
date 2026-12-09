@@ -3,6 +3,7 @@ import { Lock, ShieldCheck, Activity, Search, Filter, ShieldAlert, Eye, Terminal
 import { useBusinessContext } from "../../../../contexts/BusinessContext";
 import { ForensicLogRepository } from "../../../../repositories/ForensicLogRepository";
 import { ForensicLog } from "../../../../types";
+import { SECURITY_POLICIES_REGISTRY } from "../utils/settingsP2Utils";
 
 export default function SecurityAuditSection() {
   const { currentBusiness, forensicLogs: ctxForensicLogs } = useBusinessContext();
@@ -71,52 +72,31 @@ export default function SecurityAuditSection() {
       </div>
 
       {activeTab === "POLICIES" ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="glass rounded-2xl p-6 space-y-6">
-            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
-              <Lock className="w-4 h-4 text-cyan-400" />
-              Authentification & Accès
-            </h4>
-
-            <div className="space-y-4">
-              <div className="flex items-center justify-between p-4 bg-slate-950/50 border border-slate-900 rounded-xl">
-                <div>
-                  <p className="text-xs font-bold text-slate-200">MFA Obligatoire (Admin)</p>
-                  <p className="text-[10px] text-slate-500 mt-0.5">Exiger la double authentification pour les rôles Owner/Admin.</p>
-                </div>
-                <div className="w-8 h-4 rounded-full bg-cyan-600 relative">
-                  <div className="absolute top-0.5 right-1 w-3 h-3 rounded-full bg-white"></div>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between p-4 bg-slate-950/50 border border-slate-900 rounded-xl">
-                <div>
-                  <p className="text-xs font-bold text-slate-200">Rotation des Mots de Passe</p>
-                  <p className="text-[10px] text-slate-500 mt-0.5">Forcer le changement de mot de passe tous les 90 jours.</p>
-                </div>
-                <div className="w-8 h-4 rounded-full bg-slate-800 relative">
-                  <div className="absolute top-0.5 left-1 w-3 h-3 rounded-full bg-white"></div>
-                </div>
-              </div>
-            </div>
+        <div className="space-y-4">
+          <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-200 flex items-center gap-3">
+            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              Transparence sécurité : aucun bouton factice n'est activé. Les contrôles ci-dessous ne sont pas encore appliqués par Firebase Authentication ou <span className="font-mono">server.ts</span> et sont explicitement marqués <strong className="font-mono">NOT_IMPLEMENTED</strong>.
+            </span>
           </div>
 
-          <div className="glass rounded-2xl p-6 space-y-6">
-            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-cyan-400" />
-              Protection Réseau
-            </h4>
-
-            <div className="space-y-4">
-              <div>
-                <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2">Restrictions IP (Whitelist)</label>
-                <textarea 
-                  placeholder="190.115.34.12, 201.23.45.1"
-                  className="w-full h-24 bg-slate-900 border border-slate-800 rounded-xl p-3 text-xs text-slate-200 font-mono outline-none focus:border-cyan-500/50 resize-none"
-                />
-                <p className="text-[9px] text-slate-600 mt-2 italic">Laissez vide pour autoriser toutes les adresses IP.</p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {SECURITY_POLICIES_REGISTRY.map((policy) => (
+              <div key={policy.id} className="glass rounded-2xl p-6 space-y-3 border border-slate-900">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-200">{policy.title}</h4>
+                    <p className="text-[11px] text-slate-400 mt-1">{policy.description}</p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-amber-500/30 text-[9px] font-mono font-bold text-amber-300 shrink-0">
+                    {policy.status}
+                  </span>
+                </div>
+                <p className="text-[10px] text-slate-500 font-mono border-t border-slate-900 pt-3">
+                  {policy.technicalReason}
+                </p>
               </div>
-            </div>
+            ))}
           </div>
         </div>
       ) : (

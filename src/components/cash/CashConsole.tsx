@@ -7,6 +7,7 @@ import { ApprovalQueueWidget } from "./ApprovalQueueWidget";
 import { TransactionTypesManagement } from "./TransactionTypesManagement";
 import { ChartOfAccountsManagement } from "./ChartOfAccountsManagement";
 import { TodayRatesEditor } from "./TodayRatesEditor";
+import { CashSettlementsPanel } from "./CashSettlementsPanel";
 import { FundSafeModal } from "./FundSafeModal";
 import { TellerTransactionModal } from "./TellerTransactionModal";
 import { TransferPayoutDialog } from "./TransferPayoutDialog";
@@ -70,7 +71,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   currentUser,
   employees = []
 }) => {
-  const [activeTab, setActiveTab] = useState<"OPERATIONS" | "CHART_OF_ACCOUNTS" | "TRANSACTION_TYPES" | "EXCHANGE_RATES">("OPERATIONS");
+  const [activeTab, setActiveTab] = useState<"OPERATIONS" | "SETTLEMENTS" | "CHART_OF_ACCOUNTS" | "TRANSACTION_TYPES" | "EXCHANGE_RATES">("OPERATIONS");
   const [tills, setTills] = useState<CashTill[]>([]);
   const [safes, setSafes] = useState<BranchSafe[]>([]);
   const [sessions, setSessions] = useState<TillSession[]>([]);
@@ -116,13 +117,25 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
         return false;
       }
       if (["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(normalizedUserRole)) {
-        if (till.assigned_teller_id && till.assigned_teller_id !== currentUser?.id) {
+        const linkedEmpIds = new Set<string>();
+        if (currentUser?.id) linkedEmpIds.add(currentUser.id);
+        employees.forEach((e) => {
+          if (
+            currentUser?.id &&
+            (e.id === currentUser.id || e.firebase_uid === currentUser.id || e.uid === currentUser.id)
+          ) {
+            linkedEmpIds.add(e.id);
+            if (e.firebase_uid) linkedEmpIds.add(e.firebase_uid);
+            if (e.uid) linkedEmpIds.add(e.uid);
+          }
+        });
+        if (till.assigned_teller_id && !linkedEmpIds.has(till.assigned_teller_id)) {
           return false;
         }
       }
       return true;
     },
-    [canOperateCash, isBranchTeller, actorBranchId, normalizedUserRole, currentUser?.id]
+    [canOperateCash, isBranchTeller, actorBranchId, normalizedUserRole, currentUser?.id, employees]
   );
 
   // Company employees, branches and departments for till & safe assignment/filtering
@@ -822,7 +835,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       setSelectedReassignTellerId("");
       await loadData();
     } catch (err: any) {
-      toast.error("Erreur lors de la réassignation de la caisse.");
+      toast.error(err?.message || "Erreur lors de la réassignation de la caisse.");
     }
   };
 
@@ -1122,9 +1135,27 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
           <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
           <span>Taux de Change Centraux</span>
         </button>
+
+        <button
+          onClick={() => setActiveTab("SETTLEMENTS")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+            activeTab === "SETTLEMENTS"
+              ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm"
+              : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+          }`}
+        >
+          <Banknote className="w-3.5 h-3.5 text-emerald-400" />
+          <span>Règlements de Trésorerie</span>
+        </button>
       </div>
 
-      {activeTab === "CHART_OF_ACCOUNTS" ? (
+      {activeTab === "SETTLEMENTS" ? (
+        <CashSettlementsPanel
+          businessId={businessId}
+          branchId={actorBranchId}
+          currentUser={currentUser}
+        />
+      ) : activeTab === "CHART_OF_ACCOUNTS" ? (
         canViewAccountingConfigTabs ? (
           <ChartOfAccountsManagement businessId={businessId} currentRole={currentUser.role} />
         ) : (

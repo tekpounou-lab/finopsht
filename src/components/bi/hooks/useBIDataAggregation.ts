@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
-import { Employee, LedgerTransaction, PayrollRecord, AttendanceRecord, Branch, Department, Business, ForensicLog } from "../../../types";
+import { Employee, LedgerTransaction, PayrollRecord, AttendanceRecord, Branch, Department, Business, ForensicLog, Role } from "../../../types";
 import {
   toDateOnly,
   matchesDateFilter,
@@ -11,7 +11,7 @@ import { useBusinessContext } from "../../../contexts/BusinessContext";
 import { CurrencyRateRepository } from "../../../repositories/CurrencyRateRepository";
 import { useAnalytics } from "../../../domains/analytics/context/AnalyticsContext";
 import { AnalyticsEngine, isTreasuryAccount, resolveEmployeeContractualHours } from "../../../domains/analytics/services/AnalyticsEngine";
-import { RankMetricType } from "./useBIUIState";
+import { RankMetricType, resolveScopedBranchId } from "./useBIUIState";
 import { EnrichedDepartmentMetric, EnrichedBranchMetric, EmployeeScorecard, PayrollAggregates } from "../types";
 import { MetricSemanticState } from "../../../domains/analytics/types";
 import { filterOperationalEmployees } from "../../../services/workforce/EmployeeEligibilityService";
@@ -29,6 +29,8 @@ import { AnalyticsPeriod } from "../../../domains/analytics/types";
 
 interface UseBIDataAggregationParams {
   currentBusiness?: Business;
+  currentRole?: Role;
+  currentBranch?: Branch | null;
   employees: Employee[];
   ledgerTransactions: LedgerTransaction[];
   payrollRecords: PayrollRecord[];
@@ -54,6 +56,8 @@ interface UseBIDataAggregationParams {
 
 export function useBIDataAggregation({
   currentBusiness,
+  currentRole,
+  currentBranch,
   employees,
   ledgerTransactions,
   payrollRecords,
@@ -61,7 +65,7 @@ export function useBIDataAggregation({
   shifts = [],
   branches = [],
   departments = [],
-  selectedBranchId,
+  selectedBranchId: rawSelectedBranchId,
   selectedDeptId,
   selectedEmployeeId = "ALL",
   selectedTxType = "ALL",
@@ -75,6 +79,7 @@ export function useBIDataAggregation({
   isSimplifiedMode = false,
   accountingBasis,
 }: UseBIDataAggregationParams) {
+  const selectedBranchId = resolveScopedBranchId(rawSelectedBranchId, currentRole, currentBranch);
   const effectiveAccountingBasis: "CASH" | "ACCRUAL" = accountingBasis || (isSimplifiedMode ? "CASH" : "ACCRUAL");
   const isCashBasis = effectiveAccountingBasis === "CASH";
   const { snapshot, loading, status, contracts: ctxContracts } = useAnalytics();

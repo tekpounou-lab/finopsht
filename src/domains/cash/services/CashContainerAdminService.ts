@@ -11,6 +11,8 @@ import {
   normalizeRole
 } from "../../rbac/operationalProfilePolicy";
 import { CashTill, BranchSafe, TillSession } from "../../../types/cashManagement";
+import { Employee } from "../../../types";
+import { EmployeeCashEligibilityService } from "./EmployeeCashEligibilityService";
 import { ALLOWED_CLOSURE_ROLES, MAX_CLOSING_AMOUNT_CENTS } from "./TillSessionDomain";
 
 const CONTAINER_ADMIN_ROLES = new Set([
@@ -58,6 +60,68 @@ function assertContainerAdminRole(actor: AuthenticatedUser | null | undefined, t
   return auth;
 }
 
+async function validateTellerAssignmentInTx(params: {
+  adminDb: any;
+  transaction: any;
+  businessId: string;
+  branchId: string;
+  currency: "HTG" | "USD";
+  tellerId: string;
+  tillId: string;
+}): Promise<Employee> {
+  const { adminDb, transaction, businessId, branchId, currency, tellerId, tillId } = params;
+  const empRef = adminDb.collection("employees").doc(tellerId);
+  const empSnap = await transaction.get(empRef);
+  if (!empSnap || !empSnap.exists) {
+    throw new FinopsException(
+      "TARGET_EMPLOYEE_NOT_FOUND",
+      `L'employé [${tellerId}] est introuvable pour l'affectation de caisse.`
+    );
+  }
+  const employee = { id: tellerId, ...empSnap.data() } as Employee;
+  const empBiz = (employee.business_id || (employee as any).businessId || "").trim();
+  if (!empBiz || empBiz !== businessId) {
+    throw new FinopsException(
+      "FORBIDDEN_TENANT_ACCESS",
+      "Affectation refusée : cet employé appartient à une autre entreprise."
+    );
+  }
+
+  const empBranch = (employee.branchId || (employee as any).branch_id || "").trim();
+  if (branchId && empBranch && empBranch !== branchId) {
+    throw new FinopsException(
+      "FORBIDDEN_BRANCH_ACCESS",
+      `Affectation refusée : l'employé appartient à la succursale [${empBranch}] et non [${branchId}].`
+    );
+  }
+
+  let existingTills: CashTill[] = [];
+  const tillsCol = adminDb.collection("cash_tills");
+  if (typeof tillsCol?.where === "function") {
+    const q = tillsCol.where("business_id", "==", businessId);
+    const snap = await transaction.get(q);
+    if (snap && !snap.empty) {
+      existingTills = snap.docs
+        .map((d: any) => ({ id: d.id, ...d.data() } as CashTill))
+        .filter((t: CashTill) => t.id !== tillId);
+    }
+  }
+
+  const eligibility = EmployeeCashEligibilityService.isEligibleForTillAssignment({
+    employee,
+    businessId,
+    currency,
+    existingTills
+  });
+  if (!eligibility.isEligible) {
+    throw new FinopsException(
+      eligibility.code || "UNAUTHORIZED_TILL_ASSIGNMENT",
+      eligibility.reason || "Employé non éligible pour l'affectation d'une caisse."
+    );
+  }
+  return employee;
+}
+
 function resolveTargetBusinessId(actor: AuthenticatedUser | null | undefined, body: Record<string, any>): string {
   const claimed =
     typeof body.businessId === "string"
@@ -97,7 +161,7 @@ export class CashContainerAdminService {
     CashAccountMapping.validateCashLocationMapping("TILL", currency, linkedCode);
 
     const execRes = await FinancialTransactionContext.execute<
-      { existing: CashTill | null; tillRef: any },
+      { existing: CashTill | null; tillRef: any; validatedEmployee?: Employee | null },
       { till: CashTill }
     >({
       adminDb: params.adminDb,
@@ -127,8 +191,31 @@ export class CashContainerAdminService {
             throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Accès inter-tenant interdit sur cette caisse.");
           }
           assertContainerAdminRole(params.actor, auth.businessId, existing.branch_id);
+        } else if (!branchId) {
+          throw new FinopsException(
+            "MISSING_BRANCH_SCOPE",
+            "Toute nouvelle caisse doit être rattachée à une succursale (branch_id)."
+          );
         }
-        return { existing, tillRef };
+
+        const effectiveBranchId = existing?.branch_id || branchId;
+        const requestedTellerId =
+          typeof body.assigned_teller_id === "string" && body.assigned_teller_id.trim()
+            ? body.assigned_teller_id.trim()
+            : "";
+        let validatedEmployee: Employee | null = null;
+        if (requestedTellerId && requestedTellerId !== existing?.assigned_teller_id) {
+          validatedEmployee = await validateTellerAssignmentInTx({
+            adminDb: params.adminDb,
+            transaction,
+            businessId: auth.businessId,
+            branchId: effectiveBranchId,
+            currency: existing?.currency || currency,
+            tellerId: requestedTellerId,
+            tillId
+          });
+        }
+        return { existing, tillRef, validatedEmployee };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
         const existing = reads.existing;
@@ -224,7 +311,7 @@ export class CashContainerAdminService {
     const preAuth = assertContainerAdminRole(params.actor, targetBusinessId, branchHint);
 
     const execRes = await FinancialTransactionContext.execute<
-      { existing: CashTill; tillRef: any },
+      { existing: CashTill; tillRef: any; validatedEmployee: Employee },
       { tillId: string; tellerId: string }
     >({
       adminDb: params.adminDb,
@@ -248,14 +335,44 @@ export class CashContainerAdminService {
           throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Accès inter-tenant interdit sur cette caisse.");
         }
         assertContainerAdminRole(params.actor, auth.businessId, existing.branch_id);
-        return { existing, tillRef };
+        if (existing.status === "OPEN" || existing.active_session_id) {
+          throw new FinopsException(
+            "TILL_OPEN_REASSIGN_FORBIDDEN",
+            "Impossible de réaffecter une caisse ouverte : clôturez d'abord la session active."
+          );
+        }
+        const validatedEmployee = await validateTellerAssignmentInTx({
+          adminDb: params.adminDb,
+          transaction,
+          businessId: auth.businessId,
+          branchId: existing.branch_id,
+          currency: existing.currency,
+          tellerId,
+          tillId
+        });
+        return { existing, tillRef, validatedEmployee };
       },
-      validateAndWrite: ({ transaction, reads, serverIsoDate }) => {
+      validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
+        const resolvedName =
+          tellerName || reads.validatedEmployee.name || (reads.validatedEmployee as any).displayName || tellerId;
+        const prevHistory = Array.isArray((reads.existing as any).assignment_history)
+          ? (reads.existing as any).assignment_history
+          : [];
+        const newHistoryEntry = {
+          teller_id: tellerId,
+          teller_name: resolvedName,
+          previous_teller_id: reads.existing.assigned_teller_id || null,
+          assigned_at: serverIsoDate,
+          assigned_by: auth.uid
+        };
         transaction.set(
           reads.tillRef,
           {
             assigned_teller_id: tellerId,
-            assigned_teller_name: tellerName || tellerId,
+            assigned_teller_name: resolvedName,
+            assigned_at: serverIsoDate,
+            assigned_by: auth.uid,
+            assignment_history: [...prevHistory, newHistoryEntry],
             updated_at: serverIsoDate
           },
           { merge: true }
@@ -266,9 +383,9 @@ export class CashContainerAdminService {
             action: "CASH_TILL_TELLER_ASSIGNED",
             referenceId: tillId,
             status: "SUCCESS",
-            details: `Affectation de la caisse ${tillId} à ${tellerName || tellerId}`,
+            details: `Affectation de la caisse ${tillId} à ${resolvedName}`,
             beforeState: { assigned_teller_id: reads.existing.assigned_teller_id || null },
-            afterState: { assigned_teller_id: tellerId }
+            afterState: { assigned_teller_id: tellerId, assigned_by: auth.uid }
           }
         };
       }
@@ -499,6 +616,24 @@ export class CashContainerAdminService {
         if (till.status === "LOCKED") {
           throw new FinopsException("TILL_LOCKED", `La caisse "${till.name}" est verrouillée.`);
         }
+        if (
+          !auth.isSuperAdmin &&
+          ["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(auth.role) &&
+          till.assigned_teller_id &&
+          till.assigned_teller_id !== auth.uid
+        ) {
+          const empSnap = await transaction.get(
+            params.adminDb.collection("employees").doc(till.assigned_teller_id)
+          );
+          const empData = empSnap?.exists ? empSnap.data() : null;
+          const linkedUid = empData?.firebase_uid || empData?.uid || empData?.userId || "";
+          if (linkedUid !== auth.uid) {
+            throw new FinopsException(
+              "TILL_ASSIGNED_TO_ANOTHER_TELLER",
+              `Cette caisse est affectée à un autre caissier (${till.assigned_teller_name || till.assigned_teller_id}).`
+            );
+          }
+        }
         return { till, tillRef };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
@@ -640,6 +775,24 @@ export class CashContainerAdminService {
         }
         if (till.status !== "OPEN" || !till.active_session_id) {
           throw new FinopsException("TILL_NOT_OPEN", "La caisse doit être ouverte pour cette opération.");
+        }
+        if (
+          !auth.isSuperAdmin &&
+          ["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(auth.role) &&
+          till.assigned_teller_id &&
+          till.assigned_teller_id !== auth.uid
+        ) {
+          const empSnap = await transaction.get(
+            params.adminDb.collection("employees").doc(till.assigned_teller_id)
+          );
+          const empData = empSnap?.exists ? empSnap.data() : null;
+          const linkedUid = empData?.firebase_uid || empData?.uid || empData?.userId || "";
+          if (linkedUid !== auth.uid) {
+            throw new FinopsException(
+              "TILL_ASSIGNED_TO_ANOTHER_TELLER",
+              `Opération refusée : cette caisse est affectée à un autre caissier.`
+            );
+          }
         }
         return { till, tillRef };
       },

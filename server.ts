@@ -12,7 +12,10 @@ import { AICFOResponseFilter } from "./src/services/cfo/AICFOResponseFilter";
 import { AICFOServerAuditService as AICFOAuditService } from "./src/services/cfo/AICFOServerAuditService";
 import { IdentityUserContext } from "./src/services/cfo/AICFOGovernanceTypes";
 import { FinancialRatioEngine } from "./src/services/cfo/FinancialRatioEngine";
-import { getAdminApp, getAdminFirestore } from "./src/lib/firebaseAdmin";
+import { getAdminApp, getAdminFirestore, getAdminStorageBucket } from "./src/lib/firebaseAdmin";
+import { executeGovernanceExport, GovernanceExportError } from "./src/services/governance/GovernanceExportService";
+import { AccountingPeriodService } from "./src/domains/accounting/services/AccountingPeriodService";
+import { KycService } from "./src/services/kyc/KycService";
 import { ServerProvisioningService } from "./src/services/business/ServerProvisioningService";
 import {
   ServerTillProvisioningService,
@@ -33,6 +36,10 @@ import { approvalRouter } from "./src/modules/workflow/approval/serverApprovalRo
 import { transferRouter } from "./src/routes/transferRoutes";
 import { attendanceRouter } from "./src/routes/attendanceRoutes";
 import { LedgerAdminService } from "./src/domains/accounting/services/LedgerAdminService";
+import { BankReconciliationAdminService } from "./src/domains/accounting/services/BankReconciliationAdminService";
+import { ExchangeRateAdminService } from "./src/domains/currency/services/ExchangeRateAdminService";
+import { FinancialAlertAdminService } from "./src/domains/analytics/services/FinancialAlertAdminService";
+import { BadgeAdminService } from "./src/domains/staff/services/BadgeAdminService";
 import { PayrollReversalAdminService } from "./src/domains/payroll/services/PayrollReversalAdminService";
 import { PayrollSealingAdminService } from "./src/domains/payroll/services/PayrollSealingAdminService";
 import {
@@ -2223,7 +2230,14 @@ export async function createApp() {
     ) {
       return 403;
     }
-    if (code === "LEDGER_TX_NOT_FOUND") return 404;
+    if (
+      code === "LEDGER_TX_NOT_FOUND" ||
+      code === "RECONCILIATION_NOT_FOUND" ||
+      code === "REFERENCED_LEDGER_TX_NOT_FOUND" ||
+      code === "REFERENCED_SETTLEMENT_NOT_FOUND"
+    ) {
+      return 404;
+    }
     if (
       code === "DUPLICATE_BUSINESS_REFERENCE" ||
       code === "IDEMPOTENCY_ACTOR_MISMATCH" ||
@@ -2232,7 +2246,11 @@ export async function createApp() {
       code === "IDEMPOTENCY_PAYLOAD_MISMATCH" ||
       code === "IDEMPOTENCY_CONCURRENT_IN_PROGRESS" ||
       code === "INVALID_REVERSAL_STATUS" ||
-      code === "DOUBLE_REVERSAL_FORBIDDEN"
+      code === "DOUBLE_REVERSAL_FORBIDDEN" ||
+      code === "RECONCILIATION_LOCKED" ||
+      code === "DUPLICATE_RECONCILIATION" ||
+      code === "DUPLICATE_MATCH_REFERENCE" ||
+      code === "ACCOUNTING_PERIOD_CLOSED"
     ) {
       return 409;
     }
@@ -2379,6 +2397,418 @@ export async function createApp() {
         error: code,
         code,
         message: error?.message || "Failed to repair ledger entry attribution."
+      });
+    }
+  });
+
+  // LOT B: General Ledger Periodic Close & Reopen (Server-authoritative)
+  app.get("/api/accounting/periods", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.query.businessId as string);
+      if (!businessId) return;
+      const periods = await AccountingPeriodService.listPeriods(getAdminFirestore(), businessId);
+      return res.status(200).json({ success: true, periods });
+    } catch (err: any) {
+      const status = err?.code === "MISSING_TENANT_CONTEXT" ? 400 : 500;
+      return res.status(status).json({ success: false, error: err?.code || "PERIODS_LIST_FAILED", message: err?.message });
+    }
+  });
+
+  app.post("/api/accounting/periods/:periodKey/close", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
+      if (!businessId) return;
+      const record = await AccountingPeriodService.closePeriod({
+        adminDb: getAdminFirestore(),
+        businessId,
+        periodKey: req.params.periodKey,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+      });
+      return res.status(200).json({ success: true, period: record });
+    } catch (err: any) {
+      const code = err?.code || "PERIOD_CLOSE_FAILED";
+      const status =
+        code === "FORBIDDEN_ROLE" ? 403 :
+        code === "INVALID_PERIOD_KEY" || code === "MISSING_TENANT_CONTEXT" ? 400 :
+        code === "PERIOD_ALREADY_CLOSED" || code === "PERIOD_CLOSE_BLOCKED_PENDING_ENTRIES" || code === "PERIOD_CLOSE_UNBALANCED" ? 409 :
+        500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message || "Failed to close accounting period." });
+    }
+  });
+
+  app.post("/api/accounting/periods/:periodKey/reopen", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
+      if (!businessId) return;
+      const record = await AccountingPeriodService.reopenPeriod({
+        adminDb: getAdminFirestore(),
+        businessId,
+        periodKey: req.params.periodKey,
+        reason: req.body?.reason,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+      });
+      return res.status(200).json({ success: true, period: record });
+    } catch (err: any) {
+      const code = err?.code || "PERIOD_REOPEN_FAILED";
+      const status =
+        code === "FORBIDDEN_ROLE" ? 403 :
+        code === "INVALID_PERIOD_KEY" || code === "MISSING_TENANT_CONTEXT" || code === "REOPEN_REASON_REQUIRED" ? 400 :
+        code === "PERIOD_NOT_CLOSED" ? 409 :
+        500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message || "Failed to reopen accounting period." });
+    }
+  });
+
+  // LOT C: Documentary KYC Workflow (Owner submit/view, Super Admin review)
+  app.get("/api/kyc/status", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.query.businessId as string);
+      if (!businessId) return;
+      const kyc = await KycService.getKycStatus({
+        adminDb: getAdminFirestore(),
+        businessId,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+      });
+      return res.status(200).json({ success: true, kyc });
+    } catch (err: any) {
+      const code = err?.code || "KYC_STATUS_FAILED";
+      const status = code === "FORBIDDEN_ROLE" ? 403 : code === "MISSING_TENANT_CONTEXT" ? 400 : 500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message });
+    }
+  });
+
+  app.post("/api/kyc/submit", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
+      if (!businessId) return;
+      const kyc = await KycService.submitKycDocuments({
+        adminDb: getAdminFirestore(),
+        businessId,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+        documents: req.body?.documents || [],
+      });
+      return res.status(200).json({ success: true, kyc });
+    } catch (err: any) {
+      const code = err?.code || "KYC_SUBMIT_FAILED";
+      const status =
+        code === "FORBIDDEN_ROLE" ? 403 :
+        code.startsWith("INVALID_KYC_") || code === "KYC_DOCUMENTS_REQUIRED" || code === "MISSING_TENANT_CONTEXT" ? 400 :
+        code === "KYC_ALREADY_APPROVED" ? 409 :
+        500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message });
+    }
+  });
+
+  app.post("/api/kyc/:businessId/review", authenticateToken, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const kyc = await KycService.reviewKycSubmission({
+        adminDb: getAdminFirestore(),
+        businessId: req.params.businessId,
+        decision: req.body?.decision,
+        rejectionReason: req.body?.rejectionReason,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        isSuperAdmin: req.user!.isSuperAdmin,
+      });
+      return res.status(200).json({ success: true, kyc });
+    } catch (err: any) {
+      const code = err?.code || "KYC_REVIEW_FAILED";
+      const status =
+        code === "FORBIDDEN_SUPER_ADMIN_ONLY" ? 403 :
+        code === "INVALID_KYC_DECISION" || code === "KYC_REJECTION_REASON_REQUIRED" || code === "MISSING_TENANT_CONTEXT" ? 400 :
+        code === "KYC_NOT_FOUND" ? 404 :
+        code === "INVALID_KYC_TRANSITION" ? 409 :
+        500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message });
+    }
+  });
+
+  app.post("/api/kyc/upload", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
+      if (!businessId) return;
+      const result = await KycService.uploadKycBinaryDocument({
+        adminDb: getAdminFirestore(),
+        storageBucket: getAdminStorageBucket(),
+        businessId,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+        docType: req.body?.docType,
+        fileName: req.body?.fileName,
+        declaredMimeType: req.body?.mimeType,
+        contentBase64: req.body?.contentBase64,
+      });
+      return res.status(201).json({ success: true, ...result });
+    } catch (err: any) {
+      const code = err?.code || "KYC_UPLOAD_FAILED";
+      const status =
+        code === "FORBIDDEN_ROLE" ? 403 :
+        code.startsWith("INVALID_KYC_") || code === "KYC_MIME_SPOOF_DETECTED" || code === "MISSING_TENANT_CONTEXT" ? 400 :
+        code === "KYC_ALREADY_APPROVED" ? 409 :
+        code === "KYC_STORAGE_UNAVAILABLE" ? 503 :
+        500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message });
+    }
+  });
+
+  app.get("/api/kyc/:businessId/documents/:docId/download", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.params.businessId);
+      if (!businessId) return;
+      const { document, buffer } = await KycService.downloadKycBinaryDocument({
+        adminDb: getAdminFirestore(),
+        storageBucket: getAdminStorageBucket(),
+        businessId,
+        docId: req.params.docId,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+      });
+      res.setHeader("Content-Type", document.mimeType);
+      res.setHeader("Content-Disposition", `attachment; filename="${document.fileName}"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      return res.status(200).send(buffer);
+    } catch (err: any) {
+      const code = err?.code || "KYC_DOWNLOAD_FAILED";
+      const status =
+        code === "FORBIDDEN_ROLE" ? 403 :
+        code === "KYC_DOCUMENT_NOT_FOUND" ? 404 :
+        code === "KYC_STORAGE_UNAVAILABLE" ? 503 :
+        500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message });
+    }
+  });
+
+  app.get("/api/kyc/:businessId/documents/:docId", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId = resolveServerRouteTenant(req, res, req.params.businessId);
+      if (!businessId) return;
+      const document = await KycService.getAuthorizedKycDocument({
+        adminDb: getAdminFirestore(),
+        businessId,
+        docId: req.params.docId,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+      });
+      return res.status(200).json({ success: true, document });
+    } catch (err: any) {
+      const code = err?.code || "KYC_DOCUMENT_ACCESS_FAILED";
+      const status = code === "FORBIDDEN_ROLE" ? 403 : code === "KYC_DOCUMENT_NOT_FOUND" ? 404 : 500;
+      return res.status(status).json({ success: false, error: code, code, message: err?.message });
+    }
+  });
+
+  // Backend-owned Persistent Bank Reconciliation (Draft Save + Reference Verification)
+  app.post("/api/accounting/bank-reconciliations", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await BankReconciliationAdminService.saveReconciliation({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "BANK_RECONCILIATION_SAVE_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to save bank reconciliation."
+      });
+    }
+  });
+
+  // Backend-owned Bank Reconciliation Finalization & Lock
+  app.post("/api/accounting/bank-reconciliations/:reconciliationId/finalize", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await BankReconciliationAdminService.finalizeReconciliation({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        reconciliationId: req.params.reconciliationId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "BANK_RECONCILIATION_FINALIZE_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to finalize bank reconciliation."
+      });
+    }
+  });
+
+  // Sprint 10: Backend-owned Central Exchange Rate Pair Persistence
+  app.post("/api/currency/rates", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await ExchangeRateAdminService.savePairRate({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "EXCHANGE_RATE_SAVE_FAILED";
+      const status = code === "HISTORICAL_RATE_IMMUTABLE" ? 409 : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to save exchange rate."
+      });
+    }
+  });
+
+  // Sprint 10: Backend-owned Daily Exchange Rate Grid Persistence
+  app.post("/api/currency/daily-grid", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await ExchangeRateAdminService.saveDailyRateGrid({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "EXCHANGE_RATE_GRID_SAVE_FAILED";
+      const status = code === "HISTORICAL_RATE_IMMUTABLE" ? 409 : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to save daily exchange rate grid."
+      });
+    }
+  });
+
+  // Sprint 11: Backend-owned Financial Anomaly Alert Status Persistence & Audit
+  app.post("/api/analytics/alerts/status", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await FinancialAlertAdminService.updateAlertStatus({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "ALERT_STATUS_UPDATE_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to update financial alert status."
+      });
+    }
+  });
+
+  // BADGE-05: Backend-owned Atomic Employee Badge Generation / Rotation / Lookup / Revocation
+  app.post("/api/staff/badges/generate", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await BadgeAdminService.generateOrGetBadge({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.reused || result.replayed ? 200 : 201).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "BADGE_GENERATION_FAILED";
+      const status = code === "TARGET_EMPLOYEE_NOT_FOUND" ? 404 : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to generate employee badge."
+      });
+    }
+  });
+
+  app.get("/api/staff/badges/employee/:employeeId", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const badge = await BadgeAdminService.getActiveBadgeByEmployee({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        employeeId: req.params.employeeId,
+        businessId: typeof req.query?.businessId === "string" ? req.query.businessId : undefined
+      });
+      return res.status(200).json({
+        success: true,
+        badge
+      });
+    } catch (error: any) {
+      const code = error?.code || "BADGE_LOOKUP_FAILED";
+      const status = code === "TARGET_EMPLOYEE_NOT_FOUND" ? 404 : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to fetch active employee badge."
+      });
+    }
+  });
+
+  app.post("/api/staff/badges/:badgeId/revoke", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await BadgeAdminService.revokeBadge({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        badgeId: req.params.badgeId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "BADGE_REVOKE_FAILED";
+      const status = code === "BADGE_NOT_FOUND" ? 404 : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to revoke employee badge."
       });
     }
   });
@@ -2869,6 +3299,39 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
           message: "Failed to generate AI CFO analysis."
         });
       }
+    }
+  });
+
+  // Server-authoritative Governance Data Export (RBAC + Tenant Isolation + Mandatory Admin SDK Audit)
+  app.post("/api/governance/export", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const requestedBizId = req.body?.businessId ?? req.body?.business_id;
+      const businessId = resolveServerRouteTenant(req, res, requestedBizId);
+      if (!businessId) return;
+
+      const result = await executeGovernanceExport({
+        adminDb: getAdminFirestore(),
+        businessId,
+        actorUid: req.user!.uid,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        isSuperAdmin: req.user!.isSuperAdmin,
+        category: req.body?.category,
+        format: req.body?.format,
+        ipAddress: req.ip || "SERVER",
+        userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "UNKNOWN",
+      });
+
+      return res.status(200).json(result);
+    } catch (err: any) {
+      if (err instanceof GovernanceExportError) {
+        return res.status(err.statusCode).json({ error: err.code, message: err.message });
+      }
+      console.error("[/api/governance/export] Unexpected error:", err);
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: err?.message || "Governance export failed.",
+      });
     }
   });
 

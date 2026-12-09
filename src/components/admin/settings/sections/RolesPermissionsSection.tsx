@@ -23,7 +23,21 @@ import { RoleAccessSimulator } from "./roles/RoleAccessSimulator";
 import { CreateRoleModal } from "./roles/CreateRoleModal";
 import { motion, AnimatePresence } from "motion/react";
 
-const DEFAULT_CORE_ROLES = ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER", "SUPERVISOR", "EMPLOYEE"];
+const DEFAULT_CORE_ROLES = [
+  "SUPER_ADMIN",
+  "OWNER",
+  "ADMIN",
+  "MANAGER",
+  "MASTER_HEAD_TELLER",
+  "HEAD_TELLER",
+  "ACCOUNTANT",
+  "SENIOR_TELLER",
+  "JUNIOR_TELLER",
+  "AUDITOR",
+  "SUPERVISOR",
+  "EMPLOYEE",
+];
+const PROTECTED_ROLES = new Set(DEFAULT_CORE_ROLES);
 
 export default function RolesPermissionsSection() {
   const { roles: contextRoles, permissionMatrix: ctxPermMatrix, roleModuleMatrix: ctxRoleModMatrix, businessSettings } = useBusinessContext();
@@ -232,9 +246,18 @@ export default function RolesPermissionsSection() {
     initialModules: string[],
     templateRole?: string
   ) => {
+    const normalizedId = String(roleId || "").trim().toUpperCase();
+    if (!normalizedId || PROTECTED_ROLES.has(normalizedId)) {
+      showToast(`Impossible de créer ou écraser le rôle protégé "${normalizedId || roleId}".`, "error");
+      return;
+    }
+
+    const delegatableModules = initialModules.filter(
+      (id) => !ERP_MODULES.find((m) => m.id === id)?.isPlatformSystemOnly
+    );
     const initialModMap: Record<string, boolean> = {};
     ERP_MODULES.forEach(m => {
-      initialModMap[m.id] = initialModules.includes(m.id);
+      initialModMap[m.id] = !m.isPlatformSystemOnly && delegatableModules.includes(m.id);
     });
 
     const initialPerms = templateRole && localPermissionMatrix[templateRole]
@@ -281,6 +304,11 @@ export default function RolesPermissionsSection() {
     if (!confirmDelete) return;
 
     const target = confirmDelete;
+    if (PROTECTED_ROLES.has(target.toUpperCase())) {
+      showToast(`Le rôle système/métier "${target}" ne peut pas être supprimé.`, "error");
+      setConfirmDelete(null);
+      return;
+    }
     const updatedModMatrix = { ...localRoleModuleMatrix };
     delete updatedModMatrix[target];
 

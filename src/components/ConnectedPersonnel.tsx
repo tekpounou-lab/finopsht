@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from "react";
+import type { Employee } from "../types";
 import jsPDF from "jspdf";
 import { 
   Users, 
@@ -32,6 +33,11 @@ import {
 } from "lucide-react";
 import EmployeeDirectory from "./staff/EmployeeDirectory";
 import EmployeeProfileDialog from "./staff/EmployeeProfileDialog";
+import { QRCodeSVG } from "qrcode.react";
+import { BadgeRepository, ExtendedEmployeeBadge } from "../repositories/BadgeRepository";
+import { CashManagementRepository } from "../repositories/CashManagementRepository";
+import { CashTill } from "../types/cashManagement";
+import { EmployeeBadgePreviewDialog } from "./staff/EmployeeBadgePreviewDialog";
 import { CommissionEngine } from "../services/CommissionEngine";
 import { useCommandBus } from "../hooks/useCommandBus";
 import { ReferenceResolver } from "../services/ReferenceResolver";
@@ -422,11 +428,83 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
     }
   };
 
+  const [isMutatingBadge, setIsMutatingBadge] = useState(false);
+  const [localBadgesByEmployee, setLocalBadgesByEmployee] = useState<Record<string, ExtendedEmployeeBadge>>({});
+  const [isSideBadgePreviewOpen, setIsSideBadgePreviewOpen] = useState(false);
+  const [companyTills, setCompanyTills] = useState<CashTill[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const bizId = currentBusiness?.id;
+    if (!bizId) return;
+    CashManagementRepository.getTillsByBusiness(bizId)
+      .then((list) => {
+        if (active) setCompanyTills(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentBusiness?.id]);
+
+  const resolveAssignedTillsForEmployee = (emp: Employee | null | undefined): CashTill[] => {
+    if (!emp) return [];
+    const ids = new Set<string>([emp.id]);
+    if (emp.firebase_uid) ids.add(emp.firebase_uid);
+    if (emp.uid) ids.add(emp.uid);
+    return companyTills.filter((t) => t.assigned_teller_id && ids.has(t.assigned_teller_id));
+  };
+
+  const canManageBadges = ["OWNER", "ADMIN", "MANAGER", "SUPER_ADMIN"].includes(
+    String(currentRole || "").toUpperCase()
+  );
+
+  const resolveActiveBadgeForEmployee = (empId: string | undefined): ExtendedEmployeeBadge | null => {
+    if (!empId) return null;
+    const local = localBadgesByEmployee[empId];
+    if (local && local.status === "ACTIVE") return local;
+    const found = employeeBadges?.find(
+      (b) => b.employeeId === empId && String((b as any).status || "ACTIVE").toUpperCase() === "ACTIVE"
+    );
+    return (found as ExtendedEmployeeBadge) || null;
+  };
+
+  const handleGenerateOrRotateBadge = async (
+    emp: Employee,
+    forceRegenerate: boolean = false
+  ): Promise<ExtendedEmployeeBadge | null> => {
+    if (isMutatingBadge || !canManageBadges) return null;
+    setIsMutatingBadge(true);
+    try {
+      const badge = await BadgeRepository.generateBadge({
+        employeeId: emp.id,
+        businessId: currentBusiness?.id || emp.business_id,
+        branchId: emp.branchId || emp.branch_id || "BRANCH_DEFAULT",
+        departmentId: emp.departmentId || emp.department_id || "DEP_DEFAULT",
+        role: emp.role || "EMPLOYEE",
+        type: "QR",
+        actor: {
+          id: currentUser?.id || "actor",
+          name: currentUser?.name || currentUser?.email || "Manager",
+          role: String(currentRole || "OWNER")
+        },
+        forceRegenerate
+      });
+      setLocalBadgesByEmployee((prev) => ({ ...prev, [emp.id]: badge }));
+      return badge;
+    } catch {
+      return null;
+    } finally {
+      setIsMutatingBadge(false);
+    }
+  };
+
   // Resolve department & branch for selected employee
   const selectedDept = selectedEmployee ? ReferenceResolver.resolveDepartment(departments, selectedEmployee.departmentId || selectedEmployee.department_id) : null;
   const selectedBranch = selectedEmployee ? ReferenceResolver.resolveBranch(branches, selectedEmployee.branchId || selectedEmployee.branch_id) : null;
   const selectedContract = selectedEmployee ? employeeContracts?.find(c => c.employeeId === selectedEmployee.id && c.status === "active") : null;
-  const selectedBadge = selectedEmployee ? employeeBadges?.find(b => b.employeeId === selectedEmployee.id) : null;
+  const selectedBadge = resolveActiveBadgeForEmployee(selectedEmployee?.id);
+  const selectedEmployeeTills = resolveAssignedTillsForEmployee(selectedEmployee);
   const selectedAttendance = selectedEmployee ? attendanceRecords?.filter(a => a.employeeId === selectedEmployee.id) : [];
 
   return (
@@ -790,6 +868,34 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
                         {selectedContract ? "CONTRAT ACTIF" : "STAGIAIRE / SANS CONTRAT"}
                       </span>
                     </div>
+
+                    <div className="border-t border-slate-800/60 pt-2.5 mt-1 space-y-1.5">
+                      <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 block">
+                        Caisses Affectées (Responsabilité Opérationnelle)
+                      </span>
+                      {selectedEmployeeTills.length === 0 ? (
+                        <span className="text-[11px] text-slate-500 italic block">
+                          Aucune caisse affectée à cet employé.
+                        </span>
+                      ) : (
+                        selectedEmployeeTills.map((till) => (
+                          <div
+                            key={till.id}
+                            className="flex items-center justify-between bg-slate-900/70 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[11px]"
+                          >
+                            <div>
+                              <span className="font-semibold text-slate-200">{till.name}</span>
+                              <span className="text-[10px] text-slate-400 font-mono block">
+                                {till.branch_name || till.branch_id} · {till.status}
+                              </span>
+                            </div>
+                            <span className="font-mono font-bold text-cyan-300">
+                              {((till.balance_cents || 0) / 100).toLocaleString()} {till.currency}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -832,22 +938,78 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
               {/* TAB 3: BADGES & SÉCURITÉ */}
               {activeProfileTab === "badge" && (
                 <div className="flex flex-col gap-3 text-xs">
-                  <div className="p-3.5 rounded-xl bg-slate-950/40 border border-slate-800 flex flex-col gap-2">
+                  <div className="p-3.5 rounded-xl bg-slate-950/40 border border-slate-800 flex flex-col gap-3">
                     <div className="flex items-center justify-between">
                       <span className="text-slate-400 font-medium flex items-center gap-1.5">
                         <QrCode className="w-3.5 h-3.5 text-cyan-400" /> Statut Badge d'Accès:
                       </span>
                       <span className={`font-bold text-[10px] px-2 py-0.5 rounded border ${
-                        selectedBadge ? "bg-cyan-500/10 text-cyan-400 border-cyan-500/30" : "bg-amber-500/10 text-amber-400 border-amber-500/30"
+                        selectedBadge ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30" : "bg-amber-500/10 text-amber-400 border-amber-500/30"
                       }`}>
-                        {selectedBadge ? "BADGE ÉMIS & ACTIF" : "EN ATTENTE D'ÉMISSION"}
+                        {selectedBadge ? "BADGE ACTIF" : "AUCUN BADGE ACTIF"}
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between text-slate-400 font-mono text-[11px] border-t border-slate-800/60 pt-2 mt-1">
-                      <span>Code Sécurisé Badge:</span>
-                      <span className="text-cyan-300 font-bold">{selectedBadge?.badgeNumber || `BDG-${selectedEmployee.id.substring(0, 6).toUpperCase()}`}</span>
-                    </div>
+                    {selectedBadge ? (
+                      <>
+                        <div className="flex items-center justify-center p-3 bg-white rounded-xl border border-slate-700">
+                          <QRCodeSVG
+                            value={selectedBadge.qrPayload}
+                            size={112}
+                            level="M"
+                            includeMargin={true}
+                            fgColor="#000000"
+                            bgColor="#ffffff"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-slate-400 font-mono text-[11px] border-t border-slate-800/60 pt-2">
+                          <span>Identifiant Badge:</span>
+                          <span className="text-cyan-300 font-bold">{selectedBadge.id}</span>
+                        </div>
+                        <div className="flex items-center justify-between text-slate-400 font-mono text-[10px]">
+                          <span>Émis / Expire:</span>
+                          <span>
+                            {String(selectedBadge.issuedAt || "").slice(0, 10)} →{" "}
+                            {String((selectedBadge as any).expiresAt || "").slice(0, 10) || "N/A"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setIsSideBadgePreviewOpen(true)}
+                            className="flex-1 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-bold text-[11px] border border-slate-700 cursor-pointer"
+                          >
+                            Imprimer / PDF
+                          </button>
+                          {canManageBadges && (
+                            <button
+                              type="button"
+                              disabled={isMutatingBadge}
+                              onClick={() => handleGenerateOrRotateBadge(selectedEmployee, true)}
+                              className="py-1.5 px-3 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 rounded-lg font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                            >
+                              {isMutatingBadge ? "Rotation..." : "Régénérer"}
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="pt-2 border-t border-slate-800/60 flex flex-col gap-2">
+                        <span className="text-slate-400 text-[11px]">
+                          Aucun badge QR actif n'est encore enregistré pour {selectedEmployee.name}.
+                        </span>
+                        {canManageBadges && (
+                          <button
+                            type="button"
+                            disabled={isMutatingBadge}
+                            onClick={() => handleGenerateOrRotateBadge(selectedEmployee, false)}
+                            className="py-2 px-3 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-lg font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                          >
+                            {isMutatingBadge ? "Génération..." : "Générer le Badge Officiel"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -931,20 +1093,54 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
       </div>
 
       {/* Modal Dialog Fiche HR Complète */}
-      {isFullProfileModalOpen && (
-        <EmployeeProfileDialog
-          employee={modalEmployee || selectedEmployee}
-          isOpen={isFullProfileModalOpen}
-          onClose={() => {
-            setIsFullProfileModalOpen(false);
-            setModalEmployee(null);
-            try {
-              setFocusedEmployeeIdForProfile(null);
-            } catch (e) {}
+      {isFullProfileModalOpen && (() => {
+        const targetEmp = modalEmployee || selectedEmployee;
+        const targetBadge = resolveActiveBadgeForEmployee(targetEmp?.id);
+        const targetBranch = targetEmp ? ReferenceResolver.resolveBranch(branches, targetEmp.branchId || targetEmp.branch_id) : null;
+        const targetDept = targetEmp ? ReferenceResolver.resolveDepartment(departments, targetEmp.departmentId || targetEmp.department_id) : null;
+        return (
+          <EmployeeProfileDialog
+            employee={targetEmp}
+            isOpen={isFullProfileModalOpen}
+            onClose={() => {
+              setIsFullProfileModalOpen(false);
+              setModalEmployee(null);
+              try {
+                setFocusedEmployeeIdForProfile(null);
+              } catch (e) {}
+            }}
+            businessName={currentBusiness?.name || "Tek Pou Nou S.A."}
+            branchName={targetBranch?.name || "Siège Principal"}
+            departmentName={targetDept?.name || "Non assigné"}
+            activeBadge={targetBadge}
+            assignedTills={resolveAssignedTillsForEmployee(targetEmp)}
+            canManageBadges={canManageBadges}
+            isMutatingBadge={isMutatingBadge}
+            onGenerateBadge={handleGenerateOrRotateBadge}
+            payrollRecords={payrollRecords}
+            ledgerTransactions={ledgerTransactions}
+          />
+        );
+      })()}
+
+      {selectedEmployee && selectedBadge && (
+        <EmployeeBadgePreviewDialog
+          isOpen={isSideBadgePreviewOpen}
+          onClose={() => setIsSideBadgePreviewOpen(false)}
+          employee={selectedEmployee}
+          businessName={currentBusiness?.name || "FINOPS ERP"}
+          branchName={selectedBranch?.name || "Siège Principal"}
+          departmentName={selectedDept?.name || "Non assigné"}
+          badgeToken={selectedBadge.id}
+          signature={selectedBadge.signature}
+          qrPayload={selectedBadge.qrPayload}
+          status={selectedBadge.status}
+          expiresAt={selectedBadge.expiresAt}
+          canRegenerate={canManageBadges}
+          isRegenerating={isMutatingBadge}
+          onRegenerate={async () => {
+            await handleGenerateOrRotateBadge(selectedEmployee, true);
           }}
-          businessName={currentBusiness?.name || "Tek Pou Nou S.A."}
-          payrollRecords={payrollRecords}
-          ledgerTransactions={ledgerTransactions}
         />
       )}
     </div>

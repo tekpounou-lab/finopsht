@@ -245,8 +245,11 @@ export class TillSessionAdminService {
           now
         });
 
-        tx.set(sessionRef, evaluated.closedSession);
-        tx.set(tillRef, evaluated.closedTill);
+        const stripUndefined = <T extends Record<string, any>>(obj: T): T =>
+          JSON.parse(JSON.stringify(obj));
+
+        tx.set(sessionRef, stripUndefined(evaluated.closedSession));
+        tx.set(tillRef, stripUndefined(evaluated.closedTill));
 
         if (evaluated.varianceLedgerTx && evaluated.varianceOutboxEvent && outboxRef) {
           tx.set(varianceGlRef, evaluated.varianceLedgerTx);

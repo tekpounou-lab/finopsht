@@ -14,6 +14,7 @@ import EmployeeTechnicalSheet from '../EmployeeTechnicalSheet';
 import EditEmployeeDialog from './EditEmployeeDialog';
 import { AssignBranchModal } from './AssignBranchModal';
 import { EmployeeBadgePreviewDialog } from './EmployeeBadgePreviewDialog';
+import { BadgeRepository, ExtendedEmployeeBadge } from '../../repositories/BadgeRepository';
 import { toast } from 'sonner';
 import EmployeeTable, { SortDirection, SortField } from './EmployeeTable';
 import { Search, Filter, X, SlidersHorizontal, Download, Columns, CheckCircle, FileText, QrCode, Scan, Camera, Volume2, VolumeX, ShieldCheck, Printer, Clock, AlertTriangle, Play, ChevronLeft, ChevronRight } from 'lucide-react';
@@ -240,6 +241,61 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
   const [editTarget, setEditTarget] = useState<Employee | null>(null);
   const [assignBranchTarget, setAssignBranchTarget] = useState<Employee | null>(null);
   const [badgePreviewTarget, setBadgePreviewTarget] = useState<Employee | null>(null);
+  const [localBadgesByEmployee, setLocalBadgesByEmployee] = useState<Record<string, ExtendedEmployeeBadge>>({});
+  const [isMutatingBadge, setIsMutatingBadge] = useState<boolean>(false);
+
+  const canManageBadges = ["OWNER", "ADMIN", "MANAGER", "SUPER_ADMIN"].includes(
+    String(currentRole || "").toUpperCase()
+  );
+
+  const resolveActiveBadge = (empId: string): ExtendedEmployeeBadge | null => {
+    const local = localBadgesByEmployee[empId];
+    if (local && local.status === "ACTIVE") return local;
+    const fromProp = employeeBadges.find(
+      (b) => b.employeeId === empId && String((b as any).status || "ACTIVE").toUpperCase() === "ACTIVE"
+    ) as ExtendedEmployeeBadge | undefined;
+    return fromProp || null;
+  };
+
+  const handleGenerateOrRotateBadge = async (
+    emp: Employee,
+    forceRegenerate: boolean = false
+  ): Promise<ExtendedEmployeeBadge | null> => {
+    if (isMutatingBadge) return null;
+    if (!canManageBadges) {
+      toast.error("Votre rôle ne permet pas d'émettre ou de régénérer un badge.");
+      return null;
+    }
+    setIsMutatingBadge(true);
+    try {
+      const badge = await BadgeRepository.generateBadge({
+        employeeId: emp.id,
+        businessId: currentBusiness?.id || emp.business_id,
+        branchId: emp.branchId || (emp as any).branch_id || "BRANCH_DEFAULT",
+        departmentId: emp.departmentId || (emp as any).department_id || "DEP_DEFAULT",
+        role: emp.role || "EMPLOYEE",
+        type: "QR",
+        actor: {
+          id: currentUserId || "actor",
+          name: currentUserEmail || "Manager",
+          role: String(currentRole || "OWNER")
+        },
+        forceRegenerate
+      });
+      setLocalBadgesByEmployee((prev) => ({ ...prev, [emp.id]: badge }));
+      toast.success(
+        forceRegenerate
+          ? `Badge régénéré pour ${emp.name} (ancien badge révoqué).`
+          : `Badge actif prêt pour ${emp.name}.`
+      );
+      return badge;
+    } catch (err: any) {
+      toast.error(err?.message || "Erreur lors de la génération du badge.");
+      return null;
+    } finally {
+      setIsMutatingBadge(false);
+    }
+  };
 
   // Use Real-time SRE hook for observability forensic logs
   const { data: realTimeAuditLogs } = useRealtimeSubscription<ForensicLog>(
@@ -1117,7 +1173,14 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
               } else if (action === 'assign_branch') {
                  setAssignBranchTarget(emp);
               } else if (action === 'badge') {
-                 setBadgePreviewTarget(emp);
+                 const existing = resolveActiveBadge(emp.id);
+                 if (existing) {
+                   setBadgePreviewTarget(emp);
+                 } else {
+                   handleGenerateOrRotateBadge(emp, false).then((created) => {
+                     if (created) setBadgePreviewTarget(emp);
+                   });
+                 }
               } else if (action === 'revoke' || action === 'delete') {
                  handleConfirmRevoke(emp);
               } else {
@@ -1281,55 +1344,80 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
                       
                       const bName = branches.find((b) => b.id === selectedEmp.branchId)?.name || "Corporate HQ";
                       const dName = departments.find((d) => d.id === selectedEmp.departmentId)?.name || "Management";
-                      const badgeObj = employeeBadges.find((b) => b.employeeId === selectedEmp.id);
-                      const badgeToken = badgeObj?.id || `tok_${selectedEmp.id}`;
-                      const signatureVal = badgeObj?.signature || `sig_${(selectedEmp.id || "").slice(0, 5)}`;
-                      
+                      const badgeObj = resolveActiveBadge(selectedEmp.id);
                       const badgeRef = React.createRef<HTMLDivElement>();
 
                       const handleDownload = async () => {
-                        if (!badgeRef.current) return;
+                        if (!badgeRef.current || !badgeObj) return;
                         try {
                           await generateBadgePdf(badgeRef.current, `Badge_${selectedEmp.name.replace(/\s+/g, "_")}.pdf`);
                         } catch (err) {
-                          alert("Erreur de génération PDF");
+                          toast.error("Erreur de génération PDF");
                         }
                       };
 
                       return (
                         <div className="flex flex-col items-center gap-4">
-                          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl shadow-xl">
-                            <EmployeeBadgeCard
-                              ref={badgeRef}
-                              employee={selectedEmp}
-                              businessName={currentBusiness?.name || "FINOPS ERP"}
-                              branchName={bName}
-                              departmentName={dName}
-                              badgeToken={badgeToken}
-                              signature={signatureVal}
-                              qrPayload={badgeObj?.qrPayload}
-                            />
-                          </div>
+                          {badgeObj ? (
+                            <>
+                              <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl shadow-xl">
+                                <EmployeeBadgeCard
+                                  ref={badgeRef}
+                                  employee={selectedEmp}
+                                  businessName={currentBusiness?.name || "FINOPS ERP"}
+                                  branchName={bName}
+                                  departmentName={dName}
+                                  badgeToken={badgeObj.id}
+                                  signature={badgeObj.signature}
+                                  qrPayload={badgeObj.qrPayload}
+                                />
+                              </div>
 
-                          <div className="flex gap-2 w-full">
-                            <button
-                              onClick={handleDownload}
-                              className="flex-1 py-2.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl font-bold text-xs uppercase tracking-wider transition flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Download className="w-4 h-4 text-cyan-400" />
-                              Télécharger PDF
-                            </button>
-                            <button
-                              onClick={() => {
-                                setKioskPreSelectedId(selectedEmp.id);
-                                setIsKioskModalOpen(true);
-                              }}
-                              className="flex-1 py-2.5 bg-cyan-600 hover:bg-cyan-500 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider transition flex items-center justify-center gap-1.5 shadow-lg shadow-cyan-900/10 cursor-pointer"
-                            >
-                              <Scan className="w-4 h-4" />
-                              Flasher sur la Borne
-                            </button>
-                          </div>
+                              <div className="flex flex-wrap gap-2 w-full">
+                                <button
+                                  onClick={handleDownload}
+                                  className="flex-1 py-2.5 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl font-bold text-xs uppercase tracking-wider transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                  <Download className="w-4 h-4 text-cyan-400" />
+                                  Télécharger PDF
+                                </button>
+                                {canManageBadges && (
+                                  <button
+                                    disabled={isMutatingBadge}
+                                    onClick={() => handleGenerateOrRotateBadge(selectedEmp, true)}
+                                    className="py-2.5 px-3 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 rounded-xl font-bold text-xs uppercase tracking-wider transition cursor-pointer disabled:opacity-50"
+                                  >
+                                    Régénérer
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => {
+                                    setKioskPreSelectedId(selectedEmp.id);
+                                    setIsKioskModalOpen(true);
+                                  }}
+                                  className="flex-1 py-2.5 bg-cyan-600 hover:bg-cyan-500 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider transition flex items-center justify-center gap-1.5 shadow-lg shadow-cyan-900/10 cursor-pointer"
+                                >
+                                  <Scan className="w-4 h-4" />
+                                  Flasher sur la Borne
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            <div className="p-6 text-center space-y-3 border border-dashed border-slate-800 rounded-xl w-full bg-slate-950/40">
+                              <p className="text-xs text-amber-300 font-semibold">
+                                Aucun badge actif enregistré pour cet employé.
+                              </p>
+                              {canManageBadges && (
+                                <button
+                                  disabled={isMutatingBadge}
+                                  onClick={() => handleGenerateOrRotateBadge(selectedEmp, false)}
+                                  className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl font-bold text-xs uppercase tracking-wider transition cursor-pointer disabled:opacity-50"
+                                >
+                                  {isMutatingBadge ? "Génération..." : "Générer le Badge Officiel"}
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })() : (
@@ -1578,20 +1666,31 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
         />
       )}
 
-      {/* BADGE PREVIEW DIALOG MODAL */}
-      {badgePreviewTarget && (
-        <EmployeeBadgePreviewDialog
-          isOpen={Boolean(badgePreviewTarget)}
-          onClose={() => setBadgePreviewTarget(null)}
-          employee={badgePreviewTarget}
-          businessName={currentBusiness?.name || "FINOPS ERP"}
-          branchName={branches?.find(b => b.id === badgePreviewTarget.branchId)?.name || "Succursale Centrale"}
-          departmentName={departments?.find(d => d.id === badgePreviewTarget.departmentId)?.name || "Non assigné"}
-          badgeToken={`BADGE_${badgePreviewTarget.id}`}
-          signature={`SIG_${badgePreviewTarget.id}`}
-          qrPayload={JSON.stringify({ id: badgePreviewTarget.id, name: badgePreviewTarget.name, role: badgePreviewTarget.role })}
-        />
-      )}
+      {/* BADGE PREVIEW DIALOG MODAL — Strictly backed by persisted badge */}
+      {badgePreviewTarget && (() => {
+        const activeBadge = resolveActiveBadge(badgePreviewTarget.id);
+        if (!activeBadge) return null;
+        return (
+          <EmployeeBadgePreviewDialog
+            isOpen={Boolean(badgePreviewTarget)}
+            onClose={() => setBadgePreviewTarget(null)}
+            employee={badgePreviewTarget}
+            businessName={currentBusiness?.name || "FINOPS ERP"}
+            branchName={branches?.find(b => b.id === badgePreviewTarget.branchId)?.name || "Succursale Centrale"}
+            departmentName={departments?.find(d => d.id === badgePreviewTarget.departmentId)?.name || "Non assigné"}
+            badgeToken={activeBadge.id}
+            signature={activeBadge.signature}
+            qrPayload={activeBadge.qrPayload}
+            status={activeBadge.status}
+            expiresAt={activeBadge.expiresAt}
+            canRegenerate={canManageBadges}
+            isRegenerating={isMutatingBadge}
+            onRegenerate={async () => {
+              await handleGenerateOrRotateBadge(badgePreviewTarget, true);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

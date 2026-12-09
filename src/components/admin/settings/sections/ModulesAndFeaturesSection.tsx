@@ -174,6 +174,7 @@ const MODULES_CATALOG: ErpModuleConfig[] = [
 const CONFIGURABLE_ROLES = [
   { id: "OWNER", label: "Propriétaire", isFixed: true },
   { id: "MANAGER", label: "Manager / Dirigeant", isFixed: false },
+  { id: "ACCOUNTANT", label: "Comptable", isFixed: false },
   { id: "MASTER_HEAD_TELLER", label: "Chef Caissier Principal", isFixed: false },
   { id: "HEAD_TELLER", label: "Chef Caissier", isFixed: false },
   { id: "SENIOR_TELLER", label: "Caissier Senior", isFixed: false },
@@ -195,7 +196,7 @@ export default function ModulesAndFeaturesSection() {
   const userRole = PermissionService.getRole();
   const isSuperAdmin = userRole === "SUPER_ADMIN";
   const isOwner = userRole === "OWNER";
-  const canManageRoles = isSuperAdmin || isOwner || userRole === "MANAGER";
+  const canManageRoles = isSuperAdmin || isOwner;
 
   // Active Plan determination
   const activePlanCode = (

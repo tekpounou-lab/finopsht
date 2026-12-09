@@ -12,6 +12,7 @@ import {
 } from "firebase-admin/app";
 import { getFirestore as getAdminSdkFirestore, Firestore } from "firebase-admin/firestore";
 import { getAuth, Auth } from "firebase-admin/auth";
+import { getStorage } from "firebase-admin/storage";
 import {
   BaseExternalAccountClient,
   GoogleAuth,
@@ -761,5 +762,59 @@ export function getAdminAuth(): Auth {
     }
   }
   return getAuth(app);
+}
+
+/**
+ * Returns the Firebase Admin Storage default bucket for server-controlled binary operations (KYC).
+ */
+export function getAdminStorageBucket() {
+  const app = getAdminApp();
+  const firebaseConfig = readFirebaseAppletConfig();
+  const projectId = cachedResolvedConfig?.projectId || firebaseConfig.projectId || DEFAULT_PROJECT_ID;
+  const bucketName =
+    process.env.FIREBASE_STORAGE_BUCKET?.trim() ||
+    (firebaseConfig as any).storageBucket ||
+    `${projectId}.appspot.com`;
+
+  const isEmulatorOnly =
+    process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true" ||
+    cachedResolvedConfig?.credentialSource === "emulator_only";
+  const storageEmulatorHost = process.env.FIREBASE_STORAGE_EMULATOR_HOST?.trim();
+
+  if (isEmulatorOnly && storageEmulatorHost) {
+    const baseUrl = storageEmulatorHost.startsWith("http")
+      ? storageEmulatorHost
+      : `http://${storageEmulatorHost}`;
+    return {
+      file: (objectPath: string) => ({
+        save: async (buffer: Buffer, options?: { contentType?: string }) => {
+          const uploadUrl = `${baseUrl}/upload/storage/v1/b/${encodeURIComponent(bucketName)}/o?uploadType=media&name=${encodeURIComponent(objectPath)}`;
+          const res = await fetch(uploadUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": options?.contentType || "application/octet-stream",
+            },
+            body: new Uint8Array(buffer),
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => "");
+            throw new Error(`STORAGE_EMULATOR_UPLOAD_FAILED (${res.status}): ${errText}`);
+          }
+        },
+        download: async (): Promise<[Buffer]> => {
+          const downloadUrl = `${baseUrl}/storage/v1/b/${encodeURIComponent(bucketName)}/o/${encodeURIComponent(objectPath)}?alt=media`;
+          const res = await fetch(downloadUrl, { method: "GET" });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => "");
+            throw new Error(`STORAGE_EMULATOR_DOWNLOAD_FAILED (${res.status}): ${errText}`);
+          }
+          const arr = await res.arrayBuffer();
+          return [Buffer.from(arr)];
+        },
+      }),
+    };
+  }
+
+  return getStorage(app).bucket(bucketName);
 }
 

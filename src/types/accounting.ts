@@ -156,6 +156,8 @@ export interface BankStatementLine {
   reference?: string;
   balanceAfterCents?: number;
   matchedTransactionId?: string;
+  matchedSettlementId?: string;
+  matchSource?: 'LEDGER' | 'SETTLEMENT' | 'NONE';
   reconciliationStatus: 'UNMATCHED' | 'EXACT_MATCH' | 'SUGGESTED_MATCH' | 'MANUAL_MATCH' | 'DISPUTED' | 'RECONCILED' | 'IGNORED';
   matchConfidenceScore?: number; // 0 to 100
   currency?: string;
@@ -174,6 +176,7 @@ export interface BankReconciliationBreakdown {
 export interface BankReconciliation {
   id: string;
   businessId: string;
+  branchId?: string;
   bankAccountCode: string;
   currency?: string;
   statementStartDate: string;
@@ -190,7 +193,14 @@ export interface BankReconciliation {
   status: 'IN_PROGRESS' | 'COMPLETED' | 'LOCKED';
   reconciledBy?: string;
   reconciledAt?: string;
+  finalizedBy?: string;
+  finalizedAt?: string;
+  updatedBy?: string;
+  updatedAt?: string;
+  lockReason?: string;
   notes?: string;
+  matchedTransactionIds?: string[];
+  matchedSettlementIds?: string[];
   breakdown?: BankReconciliationBreakdown;
 }
 

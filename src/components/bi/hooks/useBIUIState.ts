@@ -12,12 +12,30 @@ interface UseBIUIStateParams {
   currentRole?: Role;
 }
 
+export function resolveScopedBranchId(
+  requestedBranchId: string,
+  currentRole?: Role,
+  currentBranch?: Branch | null
+): string {
+  if (currentRole === "MANAGER" && currentBranch?.id) {
+    return currentBranch.id;
+  }
+  return requestedBranchId;
+}
+
 export function useBIUIState(params?: UseBIUIStateParams) {
   const { filters, updateFilter, setAccountingBasis: setExecAccountingBasis, setPresentationMode: setExecPresentationMode } = useExecutiveFilters();
 
-  // Delegation of filter parameters to the shared global ExecutiveFilterContext
-  const selectedBranchId = filters.branchId;
-  const setSelectedBranchId = (id: string) => updateFilter("branchId", id);
+  // Enforce branch scope lock for MANAGER role with an assigned branch
+  const isBranchLocked = params?.currentRole === "MANAGER" && Boolean(params?.currentBranch?.id);
+  const selectedBranchId = resolveScopedBranchId(filters.branchId, params?.currentRole, params?.currentBranch);
+  const setSelectedBranchId = (id: string) => {
+    if (isBranchLocked && params?.currentBranch?.id) {
+      updateFilter("branchId", params.currentBranch.id);
+      return;
+    }
+    updateFilter("branchId", id);
+  };
 
   const selectedDeptId = filters.departmentId;
   const setSelectedDeptId = (id: string) => updateFilter("departmentId", id);

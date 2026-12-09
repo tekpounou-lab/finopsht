@@ -4,6 +4,8 @@ import { useAnalytics } from "../context/AnalyticsContext";
 import { useExecutiveFilters } from "../context/ExecutiveFilterContext";
 import { useI18n } from "../../../i18n";
 import { useBusinessContext } from "../../../contexts/BusinessContext";
+import { useAuth } from "../../../hooks/useAuth";
+import { FinancialIntelligencePanel } from "../../../components/analytics/FinancialIntelligencePanel";
 import {
   TrendingUp,
   TrendingDown,
@@ -44,6 +46,10 @@ import {
   ReferenceLine
 } from "recharts";
 import { SafeChartContainer } from "../../../components/ui/SafeChartContainer";
+import {
+  buildRealHistoricalAndForecastSeries,
+  computeActualExpenditureByCategory,
+} from "../utils/predictiveForecastUtils";
 
 interface BudgetConfig {
   id: string;
@@ -66,7 +72,8 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
   const { snapshot, transactions, employees, contracts } = useAnalytics();
   const { filters } = useExecutiveFilters();
   const { language } = useI18n();
-  const { branches } = useBusinessContext();
+  const { branches, business, ledgerTransactions: liveLedgerTxs } = useBusinessContext();
+  const { role } = useAuth();
 
   const isFr = language === "fr";
   const isHt = language === "ht";
@@ -147,88 +154,24 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
     setSeasonMultiplier(preset.multiplier);
   };
 
-  // 1. DYNAMIC PREDICTIONS AND FORECAST DATA GENERATION
-  const historicalAndForecastData = useMemo(() => {
-    const currentRevenue = snapshot?.revenue.currentValue || 0;
-    const currentExpenses = snapshot?.expenses.currentValue || 0;
-
-    const now = new Date();
-    const monthNamesEn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-    const baseData = [];
-
-    // Historical 5 months prior + current month
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const label = `${monthNamesEn[d.getMonth()]} ${d.getFullYear()}${i === 0 ? " (Actuel)" : ""}`;
-      
-      let rev = currentRevenue;
-      let exp = currentExpenses;
-
-      if (i > 0) {
-        // Look up historical trend if present in snapshot
-        const trendPoint = snapshot?.historicalTrends?.[5 - i];
-        rev = trendPoint ? trendPoint.gross : currentRevenue * (1 - i * 0.05);
-        exp = trendPoint ? trendPoint.net : currentExpenses * (1 - i * 0.04);
-      }
-
-      baseData.push({
-        month: label,
-        actualRevenue: rev,
-        actualExpenses: exp,
-        forecastRevenue: i === 0 ? rev : null,
-        forecastExpenses: i === 0 ? exp : null,
-        isForecast: false
-      });
-    }
-
-    // Future 3 Forecast points influenced by slider and season presets
-    const forecastOffsets = [
-      { offset: 1, labelSuffix: "(F+7)", revMult: 1.05, expMult: 1.02 },
-      { offset: 2, labelSuffix: "(F+15)", revMult: 1.12, expMult: 1.04 },
-      { offset: 3, labelSuffix: "(F+30)", revMult: 1.20, expMult: 1.05 }
-    ];
-
-    forecastOffsets.forEach(({ offset, labelSuffix, revMult, expMult }) => {
-      const fd = new Date(now.getFullYear(), now.getMonth() + offset, 1);
-      const label = `${monthNamesEn[fd.getMonth()]} ${fd.getFullYear()} ${labelSuffix}`;
-      baseData.push({
-        month: label,
-        actualRevenue: null,
-        actualExpenses: null,
-        forecastRevenue: currentRevenue * revMult * seasonMultiplier,
-        forecastExpenses: currentExpenses * expMult,
-        isForecast: true
-      });
+  // 1. REAL HISTORICAL SERIES & STRICT FORECAST GENERATION (NO FABRICATION)
+  const forecastSeriesResult = useMemo(() => {
+    return buildRealHistoricalAndForecastSeries({
+      snapshot,
+      seasonMultiplier,
+      convertAmount,
     });
-
-    // Convert values if USD is active
-    return baseData.map(d => ({
-      ...d,
-      actualRevenue: d.actualRevenue !== null ? convertAmount(d.actualRevenue) : null,
-      actualExpenses: d.actualExpenses !== null ? convertAmount(d.actualExpenses) : null,
-      forecastRevenue: d.forecastRevenue !== null ? convertAmount(d.forecastRevenue) : null,
-      forecastExpenses: d.forecastExpenses !== null ? convertAmount(d.forecastExpenses) : null,
-    }));
   }, [snapshot, seasonMultiplier, activeCurrency]);
 
-  // Actual expenditures aggregated by category
-  const actualExpenditure = useMemo(() => {
-    const expenseTx = transactions.filter(t => t.type === "EXPENSE" || t.type === "PAYROLL");
-    const salariesSum = expenseTx.filter(t => t.description?.toLowerCase().includes("salaire") || t.description?.toLowerCase().includes("pay") || t.type === "PAYROLL").reduce((acc, t) => acc + t.amount, 0);
-    const opsSum = expenseTx.filter(t => t.description?.toLowerCase().includes("logis") || t.description?.toLowerCase().includes("oper") || t.description?.toLowerCase().includes("carb") || t.description?.toLowerCase().includes("fuel")).reduce((acc, t) => acc + t.amount, 0);
-    const suppliesSum = expenseTx.filter(t => t.description?.toLowerCase().includes("equip") || t.description?.toLowerCase().includes("bureau") || t.description?.toLowerCase().includes("achat")).reduce((acc, t) => acc + t.amount, 0);
-    
-    // Total expenses minus others is marketing or default
-    const totalEx = expenseTx.reduce((acc, t) => acc + t.amount, 0);
-    const marketingSum = Math.max(0, totalEx - (salariesSum + opsSum + suppliesSum));
+  const historicalAndForecastData = forecastSeriesResult.data;
 
-    return {
-      salaries: salariesSum || (snapshot?.payrollCost.currentValue || 0),
-      operations: opsSum,
-      supplies: suppliesSum,
-      marketing: marketingSum,
-    };
+  // Actual expenditures aggregated by category (excluding REVERSED, normalized to HTG)
+  const actualExpenditure = useMemo(() => {
+    return computeActualExpenditureByCategory(
+      transactions,
+      snapshot?.payrollCost?.currentValue || 0,
+      135
+    );
   }, [transactions, snapshot]);
 
   // Compare budgets with actuals
@@ -353,8 +296,8 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
       });
     }
 
-    // 5. High Cash Withdrawals / Expenses
-    const highExpense = transactions.find(t => (t.type === "EXPENSE" || t.type === "ADVANCE") && t.amount >= 50000);
+    // 5. High Cash Withdrawals / Expenses (excluding reversed transactions)
+    const highExpense = transactions.find(t => String(t.status || "").toUpperCase() !== "REVERSED" && (t.type === "EXPENSE" || t.type === "ADVANCE") && t.amount >= 50000);
     if (highExpense) {
       list.push({
         id: `an_high_cash_${highExpense.id}`,
@@ -616,26 +559,39 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
                 </div>
 
                 {/* Calculated forecast values cards */}
-                <div className="grid grid-cols-1 gap-2.5">
-                  <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl">
-                    <span className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">Projection F+7 Jours</span>
-                    <span className="text-lg font-black text-indigo-400 font-mono">
-                      +{Math.round(convertAmount((snapshot?.revenue.currentValue ?? 0) * 1.05 * seasonMultiplier)).toLocaleString()} {currencySymbol}
+                {forecastSeriesResult.status === "INSUFFICIENT_HISTORY" ? (
+                  <div className="p-3.5 bg-amber-950/30 border border-amber-500/40 rounded-xl space-y-1">
+                    <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-amber-300 block">
+                      INSUFFICIENT_HISTORY ({forecastSeriesResult.historyCount}/3)
                     </span>
+                    <p className="text-[11px] text-amber-100/80 leading-relaxed">
+                      {isFr
+                        ? "Historique réel insuffisant (< 3 périodes clôturées). Aucune projection synthétique n'est générée."
+                        : "Pa gen ase done istorik (< 3 peryòd) pou kalkile prévizyon reyèl."}
+                    </p>
                   </div>
-                  <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl">
-                    <span className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">Projection F+15 Jours</span>
-                    <span className="text-lg font-black text-indigo-400 font-mono">
-                      +{Math.round(convertAmount((snapshot?.revenue.currentValue ?? 0) * 1.12 * seasonMultiplier)).toLocaleString()} {currencySymbol}
-                    </span>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5">
+                    <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl">
+                      <span className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">Projection F+7 Jours</span>
+                      <span className="text-lg font-black text-indigo-400 font-mono">
+                        +{(forecastSeriesResult.projections.f7 ?? 0).toLocaleString()} {currencySymbol}
+                      </span>
+                    </div>
+                    <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl">
+                      <span className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">Projection F+15 Jours</span>
+                      <span className="text-lg font-black text-indigo-400 font-mono">
+                        +{(forecastSeriesResult.projections.f15 ?? 0).toLocaleString()} {currencySymbol}
+                      </span>
+                    </div>
+                    <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl">
+                      <span className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">Projection F+30 Jours</span>
+                      <span className="text-lg font-black text-indigo-400 font-mono animate-pulse">
+                        +{(forecastSeriesResult.projections.f30 ?? 0).toLocaleString()} {currencySymbol}
+                      </span>
+                    </div>
                   </div>
-                  <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl">
-                    <span className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">Projection F+30 Jours</span>
-                    <span className="text-lg font-black text-indigo-400 font-mono animate-pulse">
-                      +{Math.round(convertAmount((snapshot?.revenue.currentValue ?? 0) * 1.20 * seasonMultiplier)).toLocaleString()} {currencySymbol}
-                    </span>
-                  </div>
-                </div>
+                )}
               </div>
 
               {/* Chart of Forecast vs History */}
@@ -940,71 +896,16 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
           </motion.div>
         )}
 
-        {/* TAB 4: FORENSIC ANOMALY DETECTION ENGINE */}
+        {/* TAB 4: FINANCIAL INTELLIGENCE & ANOMALY DETECTION ENGINE */}
         {activeSubTab === "anomaly" && (
           <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} className="space-y-4">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 font-mono">
-                {isFr ? "Rapport d'Audit Interne & Détection d'Anomalies (V3)" : "Lis Tranzaksyon Sispèk Detekte yo"}
-              </h3>
-              <span className="text-[10px] text-slate-400 font-mono">
-                {isFr ? `Alertes Non-Auditées : ${anomalies.filter(a => !a.isAudited).length}` : `Alèt sispèk k ap tann : ${anomalies.filter(a => !a.isAudited).length}`}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3">
-              {anomalies.map((an) => (
-                <div 
-                  key={an.id} 
-                  className={`p-4 rounded-xl border transition-all hover:scale-[1.005] flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-                    an.isAudited 
-                      ? "bg-slate-950/40 border-slate-850 text-slate-500 opacity-65"
-                      : an.severity === "HIGH"
-                      ? "bg-rose-950/20 border-rose-900/35 text-slate-200"
-                      : "bg-amber-950/20 border-amber-900/30 text-slate-200"
-                  }`}
-                >
-                  <div className="space-y-1.5 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase font-mono tracking-wider ${
-                        an.isAudited 
-                          ? "bg-slate-800 text-slate-400"
-                          : an.severity === "HIGH"
-                          ? "bg-rose-500/25 text-rose-400 border border-rose-500/30"
-                          : "bg-amber-500/20 text-amber-400 border border-amber-500/30"
-                      }`}>
-                        {an.isAudited ? "AUDITÉ & CONFIRMÉ" : `${an.severity} INTENSITÉ`}
-                      </span>
-
-                      <span className="text-[10px] font-mono text-slate-400">
-                        Date: {an.date} | Source: {an.source}
-                      </span>
-                    </div>
-
-                    <p className={`text-xs leading-relaxed ${an.isAudited ? "line-through text-slate-500" : "text-slate-300 font-light"}`}>
-                      {an.description}
-                    </p>
-                  </div>
-
-                  {/* Actions buttons */}
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    <button
-                      onClick={() => toggleAuditStatus(an.id)}
-                      className={`px-3 py-1.5 rounded text-[11px] font-bold border transition cursor-pointer ${
-                        an.isAudited
-                          ? "bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-                          : "bg-slate-950 hover:bg-slate-900 border-slate-800 text-cyan-400 hover:text-cyan-300"
-                      }`}
-                    >
-                      {an.isAudited 
-                        ? (isFr ? "✔ Ré-ouvrir l'Audit" : "Re-ouvri")
-                        : (isFr ? "✔ Marquer comme Audité" : "Koche kòm Audite")
-                      }
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+            <FinancialIntelligencePanel
+              businessId={business?.id || transactions[0]?.business_id || ""}
+              currentRole={role || "AUDITOR"}
+              actorBranchId={filters.branchId && filters.branchId !== "ALL" ? filters.branchId : undefined}
+              branches={branches}
+              ledgerTransactions={(liveLedgerTxs && liveLedgerTxs.length > 0 ? liveLedgerTxs : transactions) as any}
+            />
           </motion.div>
         )}
 

@@ -19,6 +19,56 @@ import { FeatureResolver } from "../FeatureResolver";
 import { DepartmentRepository, BranchRepository } from "../../repositories/organization";
 import { OrganizationIntegrityService } from "../../domains/organization/services/OrganizationIntegrityService";
 
+const RESERVED_SYSTEM_ROLES = new Set(["SUPER_ADMIN", "SYSTEM", "OWNER", "OWNER_ADMIN"]);
+const SETTINGS_WRITE_ROLES = new Set(["SUPER_ADMIN", "OWNER", "OWNER_ADMIN", "ADMIN", "MANAGER"]);
+const OWNER_ONLY_SETTINGS_KEYS = ["roleModuleMatrix", "permissionMatrix", "customRoles", "approvalPolicies", "payrollPolicies", "payrollTaxes"];
+const SUPER_ADMIN_ONLY_SETTINGS_KEYS = ["features", "featureFlags", "entitlements", "subscription", "plan", "tier"];
+
+export function sanitizeSettingsPayloadForActor(data: any, actorRole?: string): any {
+  const role = String(actorRole || "").toUpperCase();
+  if (!role || !SETTINGS_WRITE_ROLES.has(role)) {
+    throw new Error(`SETTINGS_UNAUTHORIZED: Role '${role || "UNASSIGNED"}' cannot modify business settings.`);
+  }
+  if (role === "SUPER_ADMIN") {
+    return data;
+  }
+
+  const sanitized: Record<string, any> = { ...(data || {}) };
+  for (const key of SUPER_ADMIN_ONLY_SETTINGS_KEYS) {
+    delete sanitized[key];
+  }
+
+  if (role === "MANAGER") {
+    for (const key of OWNER_ONLY_SETTINGS_KEYS) {
+      if (key in sanitized) {
+        throw new Error(`SETTINGS_UNAUTHORIZED: Role 'MANAGER' cannot modify '${key}'.`);
+      }
+    }
+  }
+
+  if (sanitized.roleModuleMatrix && typeof sanitized.roleModuleMatrix === "object") {
+    const cleanModMatrix: Record<string, any> = { ...sanitized.roleModuleMatrix };
+    delete cleanModMatrix.SUPER_ADMIN;
+    delete cleanModMatrix.SYSTEM;
+    sanitized.roleModuleMatrix = cleanModMatrix;
+  }
+
+  if (sanitized.permissionMatrix && typeof sanitized.permissionMatrix === "object") {
+    const cleanPermMatrix: Record<string, any> = { ...sanitized.permissionMatrix };
+    delete cleanPermMatrix.SUPER_ADMIN;
+    delete cleanPermMatrix.SYSTEM;
+    sanitized.permissionMatrix = cleanPermMatrix;
+  }
+
+  if (Array.isArray(sanitized.customRoles)) {
+    sanitized.customRoles = sanitized.customRoles.filter(
+      (cr: any) => !RESERVED_SYSTEM_ROLES.has(String(cr?.id || cr || "").toUpperCase())
+    );
+  }
+
+  return sanitized;
+}
+
 export class BusinessAdministrationRepository {
   /**
    * BUSINESS PROFILE
@@ -107,8 +157,10 @@ export class BusinessAdministrationRepository {
   }
 
   static async updateSettings(businessId: string, data: any): Promise<void> {
+    const actorRole = PermissionService.getRole();
+    const sanitizedData = sanitizeSettingsPayloadForActor(data, actorRole);
     await setDoc(doc(db, "business_settings", businessId), {
-      ...data,
+      ...sanitizedData,
       business_id: businessId,
       updatedAt: serverTimestamp()
     }, { merge: true });

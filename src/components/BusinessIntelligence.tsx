@@ -149,6 +149,8 @@ export default function BusinessIntelligence({
   // Data Aggregation & Business Analytics Engine
   const dataAgg = useBIDataAggregation({
     currentBusiness,
+    currentRole,
+    currentBranch,
     branches,
     departments,
     employees,
@@ -191,6 +193,8 @@ export default function BusinessIntelligence({
   // Export handlers
   const { handleExportData } = useBIExport({
     currentBusiness,
+    currentRole,
+    selectedCurrency: dataAgg.selectedCurrency,
     reportType: uiState.reportType,
     employees,
     ledgerTransactions,
@@ -203,6 +207,7 @@ export default function BusinessIntelligence({
     totalExpenses: dataAgg.totalExpenses,
     netProfit: dataAgg.netProfit,
     profitMarginPercentage: dataAgg.profitMarginPercentage,
+    financialStressScore: dataAgg.financialStressScore,
     attendanceConsistencyPct: dataAgg.attendanceConsistencyPct,
     payrollTaxesTotal: dataAgg.payrollTaxesTotal,
     totalPayrollMass: dataAgg.totalPayrollMass,

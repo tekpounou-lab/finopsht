@@ -164,7 +164,21 @@ export interface BusinessAdministrationCenterProps {
 
 export const SECTION_ALLOWED_ROLES: Record<SettingsSection, Role[]> = {
   OVERVIEW: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"],
-  USER_PROFILE: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER", "SUPERVISOR", "EMPLOYEE"],
+  USER_PROFILE: [
+    "SUPER_ADMIN",
+    "OWNER",
+    "ADMIN",
+    "MANAGER",
+    "ACCOUNTANT",
+    "AUDITOR",
+    "MASTER_HEAD_TELLER",
+    "HEAD_TELLER",
+    "SENIOR_TELLER",
+    "JUNIOR_TELLER",
+    "TELLER",
+    "SUPERVISOR",
+    "EMPLOYEE",
+  ],
   PROFILE: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   BRANDING: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   ORGANIZATION: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"],
@@ -178,18 +192,27 @@ export const SECTION_ALLOWED_ROLES: Record<SettingsSection, Role[]> = {
   SUBSCRIPTION: ["SUPER_ADMIN", "OWNER"],
   NOTIFICATIONS: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   SECURITY: ["SUPER_ADMIN", "OWNER"],
-  AUDIT: ["SUPER_ADMIN", "OWNER", "ADMIN"],
+  AUDIT: ["SUPER_ADMIN", "OWNER", "ADMIN", "AUDITOR"],
   INTEGRATIONS: ["SUPER_ADMIN", "OWNER"],
   DATA: ["SUPER_ADMIN", "OWNER"],
   HEALTH: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   AI: ["SUPER_ADMIN", "OWNER", "ADMIN"],
 };
 
+export function isSettingsSectionAuthorized(section: SettingsSection, role?: Role): boolean {
+  if (!role) return false;
+  const allowed = SECTION_ALLOWED_ROLES[section];
+  if (!allowed) return false;
+  return allowed.includes(role);
+}
+
 export default function BusinessAdministrationCenter({ currentRole, businessId }: BusinessAdministrationCenterProps = {}) {
   const { t } = useI18n();
   const { dbUser, role: authRole } = useAuth();
   const effectiveRole: Role = currentRole || (authRole as Role) || "UNASSIGNED";
-  const [activeSection, setActiveSection] = useState<SettingsSection>("OVERVIEW");
+  const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
+    isSettingsSectionAuthorized("OVERVIEW", effectiveRole) ? "OVERVIEW" : "USER_PROFILE"
+  );
   const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -199,9 +222,7 @@ export default function BusinessAdministrationCenter({ currentRole, businessId }
 
   // Helper to check if a section is authorized for the current role
   const isSectionAuthorized = (section: SettingsSection): boolean => {
-    const allowed = SECTION_ALLOWED_ROLES[section];
-    if (!allowed) return true;
-    return allowed.includes(effectiveRole);
+    return isSettingsSectionAuthorized(section, effectiveRole);
   };
 
   // Filter categories and items according to current role permissions

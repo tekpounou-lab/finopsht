@@ -1433,6 +1433,17 @@ service cloud.firestore {
       allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/ledger/*, /api/cash/*, /api/transfers/*)
     }
 
+    match /accounting_periods/{periodId} {
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // LOT B: Server Admin SDK only (/api/accounting/periods/*)
+    }
+
+    match /kyc_submissions/{kycId} {
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isBusinessOwner(getBusinessId(resource.data))));
+      allow list, create, update, delete: if false; // LOT C: Server Admin SDK only (/api/kyc/*)
+    }
+
     match /financial_snapshots/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));

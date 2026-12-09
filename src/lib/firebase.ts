@@ -46,7 +46,10 @@ function readClientEnvValue(key: string, override?: Record<string, string | unde
   if (typeof process !== "undefined" && process.env && process.env[key] !== undefined) {
     return process.env[key];
   }
-  return (import.meta.env as Record<string, string | undefined> | undefined)?.[key];
+  if (typeof import.meta !== "undefined" && import.meta.env) {
+    return (import.meta.env as Record<string, string | undefined>)[key];
+  }
+  return undefined;
 }
 
 export function resolveClientFirebaseConfig(envOverride?: Record<string, string | undefined>) {

@@ -994,6 +994,8 @@ export default function FinanceLedger({
           businessId={current_business_id}
           ledgerTransactions={ledgerTransactions}
           currency={currentBusiness?.currency || "HTG"}
+          currentRole={currentRole}
+          branchId={currentBranchId}
         />
       ) : currentView === 'FINANCIAL_STATEMENTS' ? (
         <FinancialDashboard 

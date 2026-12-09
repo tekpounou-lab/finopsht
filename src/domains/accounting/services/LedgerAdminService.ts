@@ -9,6 +9,11 @@ import {
 } from "../security/AccountingValidator";
 import { FinancialTransactionContext } from "../security/FinancialTransactionContext";
 import { LedgerTransaction } from "../../../types";
+import {
+  ACCOUNTING_PERIODS_COLLECTION,
+  buildAccountingPeriodDocId,
+  resolvePeriodKeyFromIsoDate,
+} from "./AccountingPeriodService";
 
 export const LEDGER_REFERENCE_LOCKS_COLLECTION = "ledger_reference_locks";
 export const MAX_ATOMIC_BULK_ENTRIES = 200; // 2 writes/entry + audit + idem <= 402 (< 500 Firestore limit)
@@ -210,7 +215,7 @@ export class LedgerAdminService {
     const blueprint = AccountingValidator.validateLedgerIntent(validationInput);
 
     const execRes = await FinancialTransactionContext.execute<
-      { lockExists: boolean; existingTxId?: string; lockRef: any },
+      { lockExists: boolean; existingTxId?: string; lockRef: any; periodClosed?: boolean; periodKey?: string },
       { transactionId: string; businessReference: string; entry: LedgerTransaction }
     >({
       adminDb: params.adminDb,
@@ -247,13 +252,31 @@ export class LedgerAdminService {
         );
         const lockRef = params.adminDb.collection(LEDGER_REFERENCE_LOCKS_COLLECTION).doc(lockId);
         const lockSnap = await transaction.get(lockRef);
+
+        const periodKey = resolvePeriodKeyFromIsoDate(
+          typeof body.date === "string" ? body.date : undefined,
+          params.nowMs
+        );
+        const periodRef = params.adminDb
+          .collection(ACCOUNTING_PERIODS_COLLECTION)
+          .doc(buildAccountingPeriodDocId(auth.businessId, periodKey));
+        const periodSnap = await transaction.get(periodRef);
+
         return {
           lockExists: Boolean(lockSnap && lockSnap.exists),
           existingTxId: lockSnap?.exists ? lockSnap.data()?.transaction_id : undefined,
-          lockRef
+          lockRef,
+          periodClosed: Boolean(periodSnap && periodSnap.exists && periodSnap.data()?.status === "CLOSED"),
+          periodKey
         };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
+        if (reads.periodClosed) {
+          throw new FinopsException(
+            "ACCOUNTING_PERIOD_CLOSED",
+            `Écriture rétroactive refusée : la période comptable [${reads.periodKey}] est clôturée.`
+          );
+        }
         if (reads.lockExists) {
           throw new FinopsException(
             "DUPLICATE_BUSINESS_REFERENCE",
@@ -430,7 +453,7 @@ export class LedgerAdminService {
       chunkIdx: number
     ) => {
       return FinancialTransactionContext.execute<
-        { locks: Array<{ ref: any; exists: boolean; existingTxId?: string; businessReference: string; operationType: string }> },
+        { locks: Array<{ ref: any; exists: boolean; existingTxId?: string; businessReference: string; operationType: string }>; periodClosed?: boolean; periodKey?: string },
         { transactionIds: string[] }
       >({
         adminDb: params.adminDb,
@@ -473,9 +496,24 @@ export class LedgerAdminService {
               operationType: item.operationType
             });
           }
-          return { locks };
+          const periodKey = resolvePeriodKeyFromIsoDate(undefined, params.nowMs);
+          const periodRef = params.adminDb
+            .collection(ACCOUNTING_PERIODS_COLLECTION)
+            .doc(buildAccountingPeriodDocId(auth.businessId, periodKey));
+          const periodSnap = await transaction.get(periodRef);
+          return {
+            locks,
+            periodClosed: Boolean(periodSnap && periodSnap.exists && periodSnap.data()?.status === "CLOSED"),
+            periodKey,
+          };
         },
         validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
+          if (reads.periodClosed) {
+            throw new FinopsException(
+              "ACCOUNTING_PERIOD_CLOSED",
+              `Importation refusée : la période comptable [${reads.periodKey}] est clôturée.`
+            );
+          }
           const collision = reads.locks.find((l) => l.exists);
           if (collision) {
             throw new FinopsException(
@@ -613,6 +651,39 @@ export class LedgerAdminService {
     const reason = typeof body.reason === "string" ? body.reason : "";
     const reversalTxId = generateServerTxId("tx_rev");
 
+    // Guard against reversing entries inside a CLOSED accounting period
+    if (params.adminDb && targetBusinessId) {
+      const origSnap = await params.adminDb.collection("ledger_transactions").doc(params.txId).get();
+      if (origSnap?.exists) {
+        const origData = origSnap.data() || {};
+        const origPeriodKey = resolvePeriodKeyFromIsoDate(
+          String(origData.date || origData.postedAt || origData.created_at || ""),
+          params.nowMs
+        );
+        const origPeriodSnap = await params.adminDb
+          .collection(ACCOUNTING_PERIODS_COLLECTION)
+          .doc(buildAccountingPeriodDocId(targetBusinessId, origPeriodKey))
+          .get();
+        if (origPeriodSnap?.exists && origPeriodSnap.data()?.status === "CLOSED") {
+          throw new FinopsException(
+            "ACCOUNTING_PERIOD_CLOSED",
+            `Contrepassation refusée : la période comptable [${origPeriodKey}] est clôturée.`
+          );
+        }
+      }
+      const nowPeriodKey = resolvePeriodKeyFromIsoDate(undefined, params.nowMs);
+      const nowPeriodSnap = await params.adminDb
+        .collection(ACCOUNTING_PERIODS_COLLECTION)
+        .doc(buildAccountingPeriodDocId(targetBusinessId, nowPeriodKey))
+        .get();
+      if (nowPeriodSnap?.exists && nowPeriodSnap.data()?.status === "CLOSED") {
+        throw new FinopsException(
+          "ACCOUNTING_PERIOD_CLOSED",
+          `Contrepassation refusée : la période comptable [${nowPeriodKey}] est clôturée.`
+        );
+      }
+    }
+
     return FinancialTransactionContext.executeReversal({
       adminDb: params.adminDb,
       actor: params.actor,
@@ -739,6 +810,22 @@ export class LedgerAdminService {
               `Suppression physique interdite pour l'écriture officielle [${id}] (statut: ${statusUpper || "INCONNU"}). Utilisez la contrepassation.`
             );
           }
+          const draftPeriodKey = resolvePeriodKeyFromIsoDate(
+            String(data.date || data.created_at || ""),
+            params.nowMs
+          );
+          const draftPeriodSnap = await transaction.get(
+            params.adminDb
+              .collection(ACCOUNTING_PERIODS_COLLECTION)
+              .doc(buildAccountingPeriodDocId(auth.businessId, draftPeriodKey))
+          );
+          if (draftPeriodSnap?.exists && draftPeriodSnap.data()?.status === "CLOSED") {
+            throw new FinopsException(
+              "ACCOUNTING_PERIOD_CLOSED",
+              `Suppression refusée : la période comptable [${draftPeriodKey}] est clôturée.`
+            );
+          }
+
           docs.push({ id, ref, data });
         }
         return { docs };

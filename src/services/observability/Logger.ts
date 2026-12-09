@@ -30,8 +30,8 @@ class EnterpriseLogger {
 
     if (typeof process !== "undefined" && process.env) {
       envLevel = process.env.LOG_LEVEL || process.env.VITE_LOG_LEVEL;
-    } else {
-      envLevel = import.meta.env?.VITE_LOG_LEVEL as string | undefined;
+    } else if (typeof import.meta !== "undefined" && import.meta.env) {
+      envLevel = import.meta.env.VITE_LOG_LEVEL as string | undefined;
     }
 
     if (envLevel) {
@@ -40,7 +40,7 @@ class EnterpriseLogger {
       // Default to INFO in dev, WARN in prod
       const isProd = 
         (typeof process !== "undefined" && process.env?.NODE_ENV === "production") ||
-        Boolean(import.meta.env?.PROD);
+        (typeof import.meta !== "undefined" && Boolean(import.meta.env?.PROD));
       this.currentLevel = isProd ? LogLevel.WARN : LogLevel.INFO;
     }
   }

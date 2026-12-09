@@ -3,9 +3,11 @@ import {
   CurrencyRateRepository, 
   DailyExchangeRateGrid, 
   DEFAULT_RATE_GRID_VALUES, 
+  ExchangeRate,
   RateTypology, 
   getHaitiDateString 
 } from "../../repositories/CurrencyRateRepository";
+import { CentralExchangeRatesPanel } from "./CentralExchangeRatesPanel";
 import { 
   Coins, 
   RefreshCw, 
@@ -112,6 +114,7 @@ export const TodayRatesEditor: React.FC<TodayRatesEditorProps> = ({
   onAddForensicLog
 }) => {
   const [grid, setGrid] = useState<DailyExchangeRateGrid | null>(null);
+  const [pairRates, setPairRates] = useState<ExchangeRate[]>([]);
   const [editedRates, setEditedRates] = useState<Record<RateTypology, string>>({
     ACHAT_CLIENT: String(DEFAULT_RATE_GRID_VALUES.ACHAT_CLIENT),
     VENTE_CLIENT: String(DEFAULT_RATE_GRID_VALUES.VENTE_CLIENT),
@@ -135,12 +138,16 @@ export const TodayRatesEditor: React.FC<TodayRatesEditorProps> = ({
   const userRole = (currentUser.role || "").toUpperCase();
   const isAuthorized = ["OWNER", "MANAGER", "ADMIN", "SUPER_ADMIN"].includes(userRole);
 
-  // Fetch today's rate grid with fallback
+  // Fetch today's rate grid with fallback and directional pair rates
   const loadRates = useCallback(async () => {
     setIsLoading(true);
     try {
-      const activeGrid = await CurrencyRateRepository.getTodayRatesWithFallback(businessId, todayStr);
+      const [activeGrid, listedPairs] = await Promise.all([
+        CurrencyRateRepository.getTodayRatesWithFallback(businessId, todayStr),
+        CurrencyRateRepository.listPairRates(businessId, 100)
+      ]);
       setGrid(activeGrid);
+      setPairRates(listedPairs);
 
       const ratesObj: Record<RateTypology, string> = {
         ACHAT_CLIENT: String(activeGrid.rates.ACHAT_CLIENT ?? DEFAULT_RATE_GRID_VALUES.ACHAT_CLIENT),
@@ -432,6 +439,14 @@ export const TodayRatesEditor: React.FC<TodayRatesEditorProps> = ({
           </button>
         )}
       </div>
+
+      <CentralExchangeRatesPanel
+        businessId={businessId}
+        isAuthorized={isAuthorized}
+        pairRates={pairRates}
+        activeGrid={grid}
+        onRateSaved={loadRates}
+      />
 
       {/* Confirmation Modal */}
       {showConfirmModal && (

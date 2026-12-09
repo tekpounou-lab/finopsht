@@ -12,8 +12,16 @@ const generateFileName = (prefix: string, ext: string) => {
 export const exportToExcel = (
   type: "TRANSACTIONS" | "PAYROLL" | "ATTENDANCE" | "TAX_SUMMARY",
   data: any[],
-  business_id: string
+  business_id: string,
+  actorRole?: string
 ) => {
+  if (actorRole !== undefined) {
+    const r = String(actorRole).toUpperCase();
+    const tellerBlocked = ["JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER", "MASTER_HEAD_TELLER", "TELLER", "EMPLOYEE", "GUEST"].includes(r);
+    if (tellerBlocked || (type === "PAYROLL" && r === "AUDITOR")) {
+      throw new Error(`EXPORT_UNAUTHORIZED: Role ${r} cannot export ${type}.`);
+    }
+  }
   const ws = xlsx.utils.json_to_sheet(data);
   const wb = xlsx.utils.book_new();
   xlsx.utils.book_append_sheet(wb, ws, type);
@@ -167,8 +175,16 @@ export const exportCardSnapshotToPdf = (
 export const generatePayrollPdfReport = (
   payrollData: any[],
   businessName: string,
-  businessSettings?: any
+  businessSettings?: any,
+  actorRole?: string
 ) => {
+  if (actorRole !== undefined) {
+    const r = String(actorRole).toUpperCase();
+    const allowed = ["SYSTEM", "SUPER_ADMIN", "ADMIN", "OWNER", "OWNER_ADMIN", "DIRECTOR", "MANAGER", "ACCOUNTANT", "PAYROLL_MANAGER", "CFO", "CONTROLLER"].includes(r);
+    if (!allowed) {
+      throw new Error(`EXPORT_UNAUTHORIZED: Role ${r} cannot export individual payroll PDF.`);
+    }
+  }
   const isSocialTaxEnabled = businessSettings
     ? TaxPolicyEngine.isSocialTaxEnabled(businessSettings)
     : payrollData.some((item) => (item.cnssDeduction || item.cnss || 0) > 0 || (item.cnsDeduction || item.cns || 0) > 0);
