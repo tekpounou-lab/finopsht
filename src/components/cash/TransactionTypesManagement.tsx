@@ -454,6 +454,7 @@ export const TransactionTypesManagement: React.FC<TransactionTypesManagementProp
         businessId={businessId}
         currentRole={currentRole}
         initialData={editingType}
+        existingTypes={types}
         onSaved={loadTypes}
       />
 

@@ -722,6 +722,10 @@ export const useBusinessContext = () => {
   return ctx;
 };
 
+export const useOptionalBusinessContext = () => {
+  return useContext(BusinessContext);
+};
+
 // --- Specialized Business Selectors for Maximum Render Performance ---
 
 export const useCurrentBusiness = () => {

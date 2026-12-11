@@ -50,7 +50,7 @@ export interface EmployeeContractualHoursResolution {
   weeklyHours: number | null;
   workingDaysPerWeek: number;
   isIncompleteConfig: boolean;
-  resolutionSource: "CONTRACT_DAILY" | "CONTRACT_WEEKLY" | "INCOMPLETE_CONFIG";
+  resolutionSource: "CONTRACT_DAILY" | "CONTRACT_WEEKLY" | "TENANT_ATTENDANCE_RULES" | "INCOMPLETE_CONFIG";
 }
 
 export function resolveEmployeeContractualHours(
@@ -58,9 +58,14 @@ export function resolveEmployeeContractualHours(
   contract?: EmployeeContract,
   businessSettings?: any
 ): EmployeeContractualHoursResolution {
-  const tenantWorkingDays = (businessSettings?.workingDays && Array.isArray(businessSettings.workingDays) && businessSettings.workingDays.length > 0)
-    ? businessSettings.workingDays.length
-    : 6;
+  const configuredWorkingDays =
+    (Array.isArray(businessSettings?.workingDays) && businessSettings.workingDays.length > 0
+      ? businessSettings.workingDays
+      : null) ||
+    (Array.isArray(businessSettings?.attendanceRules?.workingDays) && businessSettings.attendanceRules.workingDays.length > 0
+      ? businessSettings.attendanceRules.workingDays
+      : null);
+  const tenantWorkingDays = configuredWorkingDays ? configuredWorkingDays.length : 6;
 
   const contractDaily = (contract as any)?.dailyHours ?? (employee as any)?.dailyHours ?? (employee as any)?.daily_hours ?? (contract as any)?.daily_hours;
   if (typeof contractDaily === "number" && !isNaN(contractDaily) && contractDaily > 0) {
@@ -84,6 +89,24 @@ export function resolveEmployeeContractualHours(
       workingDaysPerWeek: empDays,
       isIncompleteConfig: false,
       resolutionSource: "CONTRACT_WEEKLY",
+    };
+  }
+
+  const rulesDaily =
+    businessSettings?.standardHoursPerDay ??
+    businessSettings?.standard_hours_per_day ??
+    businessSettings?.attendanceRules?.standardHoursPerDay ??
+    businessSettings?.attendance_rules?.standardHoursPerDay ??
+    businessSettings?.dailyHours ??
+    businessSettings?.daily_hours;
+  if (typeof rulesDaily === "number" && !isNaN(rulesDaily) && rulesDaily > 0) {
+    const empDays = (contract as any)?.workingDaysPerWeek || (employee as any)?.workingDaysPerWeek || tenantWorkingDays;
+    return {
+      dailyHours: rulesDaily,
+      weeklyHours: rulesDaily * empDays,
+      workingDaysPerWeek: empDays,
+      isIncompleteConfig: false,
+      resolutionSource: "TENANT_ATTENDANCE_RULES",
     };
   }
 
@@ -1935,32 +1958,72 @@ export class AnalyticsEngine {
     const burnRate = this.compareValues(totalCurExpenses / curDays, totalPrevExpenses / prevDays, true);
 
     // 4. Workforce, Payroll & Attendance KPIs
+    const extractTimestampDate = (raw: any): Date | null => {
+      if (!raw) return null;
+      if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw;
+      if (typeof raw === "number") {
+        const d = new Date(raw);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof raw === "string") {
+        const d = new Date(raw);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof raw === "object") {
+        if (typeof raw.toDate === "function") {
+          const d = raw.toDate();
+          return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+        }
+        if (typeof raw.seconds === "number") {
+          const d = new Date(raw.seconds * 1000);
+          return isNaN(d.getTime()) ? null : d;
+        }
+        const nested = raw.timestamp ?? raw.deviceTime ?? raw.iso ?? raw.time ?? raw.at;
+        if (nested && nested !== raw) return extractTimestampDate(nested);
+      }
+      return null;
+    };
+
+    const extractTimeOnlyStr = (raw: any): string => {
+      if (!raw) return "";
+      if (typeof raw === "string") return raw.includes("T") ? raw.split("T").pop() || "" : raw;
+      if (typeof raw === "object") {
+        const nested = raw.deviceTime ?? raw.time ?? raw.timestamp;
+        if (typeof nested === "string") return nested.includes("T") ? nested.split("T").pop() || "" : nested;
+      }
+      return "";
+    };
+
     const getAttendanceHours = (r: AttendanceRecord | any): number => {
       if (!r) return 0;
       const st = String(r.status || "").toUpperCase();
       if (st === "ABSENT" || st === "CANCELLED" || st === "VOID" || st === "REJECTED") {
         return 0;
       }
-      if (typeof r.realHours === "number" && !isNaN(r.realHours) && r.realHours > 0) return r.realHours;
-      if (typeof r.hoursWorked === "number" && !isNaN(r.hoursWorked) && r.hoursWorked > 0) return r.hoursWorked;
-      if (typeof r.hours_worked === "number" && !isNaN(r.hours_worked) && r.hours_worked > 0) return r.hours_worked;
-      if (typeof r.totalHours === "number" && !isNaN(r.totalHours) && r.totalHours > 0) return r.totalHours;
-      if (typeof r.workedHours === "number" && !isNaN(r.workedHours) && r.workedHours > 0) return r.workedHours;
-      if (typeof r.totalMinutes === "number" && !isNaN(r.totalMinutes) && r.totalMinutes > 0) return Number((r.totalMinutes / 60).toFixed(2));
+      const directHours = [r.realHours, r.hoursWorked, r.hours_worked, r.totalHours, r.workedHours];
+      for (const h of directHours) {
+        const num = typeof h === "number" ? h : (typeof h === "string" && h.trim() !== "" ? Number(h) : NaN);
+        if (!isNaN(num) && num > 0) return Number(num.toFixed(2));
+      }
+      const directMinutes = [r.totalMinutes, r.worked_minutes, r.workedMinutes, r.durationMinutes, r.duration_minutes];
+      for (const m of directMinutes) {
+        const num = typeof m === "number" ? m : (typeof m === "string" && m.trim() !== "" ? Number(m) : NaN);
+        if (!isNaN(num) && num > 0) return Number((num / 60).toFixed(2));
+      }
 
       const rawIn = r.checkIn || r.check_in || r.checkInTime || r.check_in_time;
       const rawOut = r.checkOut || r.check_out || r.checkOutTime || r.check_out_time;
 
       if (rawIn && rawOut) {
-        const dIn = new Date(rawIn);
-        const dOut = new Date(rawOut);
-        if (!isNaN(dIn.getTime()) && !isNaN(dOut.getTime()) && dOut > dIn) {
+        const dIn = extractTimestampDate(rawIn);
+        const dOut = extractTimestampDate(rawOut);
+        if (dIn && dOut && dOut > dIn) {
           const hrs = (dOut.getTime() - dIn.getTime()) / 3600000;
           if (hrs > 0 && hrs <= 24) return Number(hrs.toFixed(2));
         }
 
-        const strIn = typeof rawIn === "string" ? rawIn.split("T").pop() || "" : "";
-        const strOut = typeof rawOut === "string" ? rawOut.split("T").pop() || "" : "";
+        const strIn = extractTimeOnlyStr(rawIn);
+        const strOut = extractTimeOnlyStr(rawOut);
         if (strIn.includes(":") && strOut.includes(":")) {
           const [h1, m1] = strIn.split(":").map(Number);
           const [h2, m2] = strOut.split(":").map(Number);
@@ -1980,14 +2043,20 @@ export class AnalyticsEngine {
     // Active staff: distinct employees who have worked and have at least ONE day of presence in attendance logs for the period
     const curActiveEmpIds = new Set(
       curAttendance
-        .filter((a) => (a.status as string) !== "ABSENT" && (a.status as string) !== "CANCELLED" && (a.status as string) !== "VOID" && (a.status as string) !== "REJECTED")
-        .map((a) => a.employeeId || (a as any).employee_id)
+        .filter((a) => {
+          const st = String(a.status || "").toUpperCase();
+          return st !== "ABSENT" && st !== "CANCELLED" && st !== "VOID" && st !== "REJECTED";
+        })
+        .map((a) => a.employeeId || (a as any).employee_id || (a as any).employeeUid || (a as any).employee_uid || (a as any).userId)
         .filter(Boolean)
     );
     const prevActiveEmpIds = new Set(
       prevAttendance
-        .filter((a) => (a.status as string) !== "ABSENT" && (a.status as string) !== "CANCELLED" && (a.status as string) !== "VOID" && (a.status as string) !== "REJECTED")
-        .map((a) => a.employeeId || (a as any).employee_id)
+        .filter((a) => {
+          const st = String(a.status || "").toUpperCase();
+          return st !== "ABSENT" && st !== "CANCELLED" && st !== "VOID" && st !== "REJECTED";
+        })
+        .map((a) => a.employeeId || (a as any).employee_id || (a as any).employeeUid || (a as any).employee_uid || (a as any).userId)
         .filter(Boolean)
     );
 
@@ -2040,7 +2109,7 @@ export class AnalyticsEngine {
             (emp as any)?.workingDays ||
             ((empContract as any)?.workingDaysPerWeek || (emp as any)?.workingDaysPerWeek
               ? undefined
-              : actualSettings?.workingDays);
+              : (actualSettings?.workingDays || actualSettings?.attendanceRules?.workingDays));
           const wDays = AnalyticsEngine.getEmployeeExpectedWorkingDays(
             range.startDate,
             range.endDate,
@@ -2060,10 +2129,24 @@ export class AnalyticsEngine {
 
       // Calculate attendance for eligible employees
       eligibleEmployees.forEach(({ emp }) => {
+        const empIdCandidates = new Set(
+          [emp.id, (emp as any).employee_id, (emp as any).firebase_uid, (emp as any).uid, (emp as any).user_uid].filter(Boolean).map(String)
+        );
+        const empEmail = (emp.email || "").toLowerCase().trim();
+
         const empAtt = attendance.filter((a) => {
-          const eId = a.employeeId || (a as any).employee_id;
+          const attIds = [
+            a.employeeId,
+            (a as any).employee_id,
+            (a as any).employeeUid,
+            (a as any).employee_uid,
+            (a as any).userId,
+          ]
+            .filter(Boolean)
+            .map(String);
+          if (attIds.some((id) => empIdCandidates.has(id))) return true;
           const aEmail = ((a as any).employee_email || (a as any).email || "").toLowerCase().trim();
-          return eId === emp.id || (aEmail && emp.email && emp.email.toLowerCase().trim() === aEmail);
+          return Boolean(aEmail && empEmail && empEmail === aEmail);
         });
 
         // Distinct present days in range for this eligible employee
@@ -2073,7 +2156,7 @@ export class AnalyticsEngine {
           const hrs = getAttendanceHours(a);
           const isPresent = st !== "ABSENT" && st !== "CANCELLED" && st !== "VOID" && st !== "REJECTED";
           if (isPresent || hrs > 0) {
-            const d = a.date ? a.date.split("T")[0] : "";
+            const d = resolveAnalyticsAttendanceDate(a);
             if (d && (!range.startDate || d >= range.startDate) && (!range.endDate || d <= range.endDate)) {
               presentDates.add(d);
             }
@@ -2122,8 +2205,8 @@ export class AnalyticsEngine {
 
       // Lateness and Absence rates across recorded logs
       const total = attendance.length;
-      const lates = attendance.filter((a) => a.status === "LATE").length;
-      const absents = attendance.filter((a) => a.status === "ABSENT").length;
+      const lates = attendance.filter((a) => String(a.status || "").toUpperCase() === "LATE").length;
+      const absents = attendance.filter((a) => String(a.status || "").toUpperCase() === "ABSENT").length;
       const explicitAbsenceRate = total > 0 ? Math.round((absents / total) * 100) : 0;
       const hoursDeficitAbsenceRate = (expectedTotalHours > 0 && attRate !== null && workedHoursSum > 0)
         ? Math.max(0, 100 - attRate)
@@ -2133,9 +2216,13 @@ export class AnalyticsEngine {
         : 0;
 
       // Operational total worked hours across ALL employees (for avgHours reporting)
-      const allPresentRecords = attendance.filter((a) => (a.status as string) !== "ABSENT" && (a.status as string) !== "CANCELLED" && (a.status as string) !== "VOID" && (a.status as string) !== "REJECTED");
+      const allPresentRecords = attendance.filter((a) => {
+        const st = String(a.status || "").toUpperCase();
+        return st !== "ABSENT" && st !== "CANCELLED" && st !== "VOID" && st !== "REJECTED";
+      });
       const allAttendanceWorkedHours = allPresentRecords.reduce((sum, r) => sum + getAttendanceHours(r), 0);
       const totalReportedWorkedHours = allAttendanceWorkedHours > 0 ? allAttendanceWorkedHours : workedHoursSum;
+      const avgDenominator = allPresentRecords.length > 0 ? allPresentRecords.length : total;
 
       console.debug("[KPI:Attendance] Pipeline step breakdown:", {
         filterParameters: {
@@ -2163,11 +2250,11 @@ export class AnalyticsEngine {
         attendanceFrequency: attFreq,
         latenessRate: total > 0 ? Math.max(0, Math.min(100, Math.round((lates / total) * 100))) : 0,
         absenceRate: computedAbsenceRate,
-        avgHours: total > 0 ? Number((totalReportedWorkedHours / total).toFixed(1)) : 0.0,
+        avgHours: avgDenominator > 0 ? Number((totalReportedWorkedHours / avgDenominator).toFixed(1)) : 0.0,
       };
     };
 
-    const curAttStats = computeAttendanceKPIs(curAttendance, curActiveStaffCount || activeEmployees.length, curPayroll, current);
+    const curAttStats = computeAttendanceKPIs(curAttendance, curActiveStaffCount || activeEmployees.length, curPayroll, effectiveAttendanceRange);
     const prevAttStats = computeAttendanceKPIs(prevAttendance, prevActiveStaffCount || activeEmployees.length, prevPayroll, previous);
 
     const attendanceRate = this.compareNullableValues(curAttStats.attendanceRate, prevAttStats.attendanceRate);
@@ -2950,7 +3037,10 @@ export class AnalyticsEngine {
       effectiveAttendanceRange.startDate,
       effectiveAttendanceRange.endDate,
       actualSettings,
-      normalizationContext
+      normalizationContext,
+      actualContracts,
+      actualCycles,
+      actualAccountingMode
     );
 
     const profitMargin = revenue.currentValue > 0 ? (profit.currentValue / revenue.currentValue) * 100 : 0;

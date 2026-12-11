@@ -83,7 +83,7 @@ export function useBIDataAggregation({
   const effectiveAccountingBasis: "CASH" | "ACCRUAL" = accountingBasis || (isSimplifiedMode ? "CASH" : "ACCRUAL");
   const isCashBasis = effectiveAccountingBasis === "CASH";
   const { snapshot, loading, status, contracts: ctxContracts } = useAnalytics();
-  const { selectedCurrency, businessSettings, employeeContracts, payrollCycles, departmentActivities, invoices } = useBusinessContext() as any;
+  const { selectedCurrency, businessSettings, attendanceRules, employeeContracts, payrollCycles, departmentActivities, invoices } = useBusinessContext() as any;
   const [usdToHtgRate, setUsdToHtgRate] = useState<number>(135.0);
   const [normalizationContext, setNormalizationContext] = useState<NormalizationContext>({});
 
@@ -145,12 +145,39 @@ export function useBIDataAggregation({
     return filterOperationalEmployees(employees || [], currentBusiness?.id);
   }, [employees, currentBusiness?.id]);
 
+  const mergedBusinessSettings = useMemo(() => {
+    const resolvedWorkingDays =
+      (Array.isArray(currentBusiness?.settings?.workingDays) && currentBusiness.settings.workingDays.length > 0
+        ? currentBusiness.settings.workingDays
+        : Array.isArray(businessSettings?.workingDays) && businessSettings.workingDays.length > 0
+          ? businessSettings.workingDays
+          : Array.isArray(attendanceRules?.workingDays) && attendanceRules.workingDays.length > 0
+            ? attendanceRules.workingDays
+            : undefined);
+
+    const resolvedStandardHoursPerDay =
+      currentBusiness?.settings?.standardHoursPerDay ??
+      businessSettings?.standardHoursPerDay ??
+      attendanceRules?.standardHoursPerDay;
+
+    return {
+      ...businessSettings,
+      ...currentBusiness?.settings,
+      ...(attendanceRules ? { attendanceRules } : {}),
+      ...(resolvedWorkingDays ? { workingDays: resolvedWorkingDays } : {}),
+      ...(typeof resolvedStandardHoursPerDay === "number" && resolvedStandardHoursPerDay > 0
+        ? { standardHoursPerDay: resolvedStandardHoursPerDay }
+        : {}),
+    };
+  }, [attendanceRules, businessSettings, currentBusiness?.settings]);
+
   const empBranchMap = useMemo(() => {
     const map = new Map<string, string>();
     (employees || []).forEach((e) => {
-      if (e.id) {
-        map.set(e.id, e.branchId || (e as any).branch_id || "");
-      }
+      const branchVal = e.branchId || (e as any).branch_id || "";
+      if (e.id) map.set(e.id, branchVal);
+      if ((e as any).firebase_uid) map.set(String((e as any).firebase_uid), branchVal);
+      if ((e as any).uid) map.set(String((e as any).uid), branchVal);
     });
     return map;
   }, [employees]);
@@ -158,9 +185,10 @@ export function useBIDataAggregation({
   const empDeptMap = useMemo(() => {
     const map = new Map<string, string>();
     (employees || []).forEach((e) => {
-      if (e.id) {
-        map.set(e.id, e.departmentId || (e as any).department_id || "");
-      }
+      const deptVal = e.departmentId || (e as any).department_id || "";
+      if (e.id) map.set(e.id, deptVal);
+      if ((e as any).firebase_uid) map.set(String((e as any).firebase_uid), deptVal);
+      if ((e as any).uid) map.set(String((e as any).uid), deptVal);
     });
     return map;
   }, [employees]);
@@ -351,9 +379,14 @@ export function useBIDataAggregation({
     }
 
     if (typeof a.plannedHours === "number" && a.plannedHours > 0) return a.plannedHours;
-    const emp = (employees || []).find((e) => e.id === a.employeeId || (e as any).id === (a as any).employee_id);
+    const emp = (employees || []).find(
+      (e) =>
+        e.id === a.employeeId ||
+        e.id === (a as any).employee_id ||
+        ((a as any).employeeUid && ((e as any).firebase_uid === (a as any).employeeUid || (e as any).uid === (a as any).employeeUid))
+    );
     if (emp) {
-      const res = resolveEmployeeContractualHours(emp, undefined, businessSettings);
+      const res = resolveEmployeeContractualHours(emp, undefined, mergedBusinessSettings);
       if (res.dailyHours && res.dailyHours > 0) return res.dailyHours;
     }
 
@@ -362,22 +395,51 @@ export function useBIDataAggregation({
 
   const scopedAttendance = useMemo(() => {
     if (!currentBusiness?.id) return [];
+    const selectedBranchObj =
+      selectedBranchId !== "ALL"
+        ? (branches || []).find((b) => b.id === selectedBranchId || b.name === selectedBranchId)
+        : undefined;
+    const selectedDeptObj =
+      selectedDeptId !== "ALL"
+        ? (departments || []).find((d) => d.id === selectedDeptId || d.name === selectedDeptId)
+        : undefined;
+
     return attendanceRecords.filter((rec) => {
       const recBizId = rec.business_id || (rec as any).businessId;
       if (recBizId && recBizId !== currentBusiness.id) return false;
-      
-      const rEmp = rec.employeeId || (rec as any).employee_id;
-      const rBranch = rec.branchId || (rec as any).branch_id || (rEmp ? empBranchMap.get(rEmp) : undefined);
-      if (selectedBranchId !== "ALL" && (!rBranch || rBranch !== selectedBranchId)) return false;
-      
-      const rDept = rec.departmentId || (rec as any).department_id || (rEmp ? empDeptMap.get(rEmp) : undefined);
-      if (selectedDeptId !== "ALL" && (!rDept || rDept !== selectedDeptId)) return false;
-      if (selectedEmployeeId !== "ALL" && rEmp !== selectedEmployeeId) return false;
+
+      const rEmp = rec.employeeId || (rec as any).employee_id || (rec as any).employeeUid || (rec as any).employee_uid;
+      const rBranch = rec.branchId || (rec as any).branch_id || (rEmp ? empBranchMap.get(String(rEmp)) : undefined);
+      if (selectedBranchId !== "ALL") {
+        const matchesBranch =
+          rBranch === selectedBranchId ||
+          (selectedBranchObj &&
+            (rBranch === selectedBranchObj.id || rBranch === selectedBranchObj.name || rBranch === selectedBranchObj.code));
+        if (!matchesBranch) return false;
+      }
+
+      const rDept = rec.departmentId || (rec as any).department_id || (rEmp ? empDeptMap.get(String(rEmp)) : undefined);
+      if (selectedDeptId !== "ALL") {
+        const matchesDept =
+          rDept === selectedDeptId ||
+          (selectedDeptObj &&
+            (rDept === selectedDeptObj.id || rDept === selectedDeptObj.name || rDept === selectedDeptObj.code));
+        if (!matchesDept) return false;
+      }
+
+      if (selectedEmployeeId !== "ALL") {
+        const selectedEmpObj = (employees || []).find((e) => e.id === selectedEmployeeId);
+        const matchesEmp =
+          rEmp === selectedEmployeeId ||
+          (selectedEmpObj &&
+            (rEmp === (selectedEmpObj as any).firebase_uid || rEmp === (selectedEmpObj as any).uid));
+        if (!matchesEmp) return false;
+      }
 
       if (selectedAttendanceStatus !== "ALL" && rec.status !== selectedAttendanceStatus) return false;
       return true;
     });
-  }, [attendanceRecords, currentBusiness?.id, selectedBranchId, selectedDeptId, selectedEmployeeId, empDeptMap, empBranchMap, selectedAttendanceStatus]);
+  }, [attendanceRecords, currentBusiness?.id, selectedBranchId, selectedDeptId, selectedEmployeeId, empDeptMap, empBranchMap, selectedAttendanceStatus, branches, departments, employees]);
 
   const filteredAttendance = useMemo(() => {
     return scopedAttendance.filter((rec) => {
@@ -514,14 +576,13 @@ export function useBIDataAggregation({
       invoices: scopedInvoices,
       businessId: currentBusiness.id,
       language: language as "fr" | "ht" | "en",
-      businessSettings: { ...businessSettings, ...currentBusiness?.settings },
+      businessSettings: mergedBusinessSettings,
       accountingMode: effectiveAccountingBasis,
       normalizationContext
     });
   }, [
     currentBusiness?.id,
-    currentBusiness?.settings,
-    businessSettings,
+    mergedBusinessSettings,
     startDate,
     endDate,
     language,
@@ -711,6 +772,17 @@ export function useBIDataAggregation({
   }, [effectiveSnapshot?.activeStaff?.currentValue]);
 
   const attendanceAggregates = useMemo(() => {
+    const realOverridesCount = (filteredAttendance || []).filter((a: any) =>
+      Boolean(
+        a?.isManualOverride ||
+        a?.isOverride ||
+        a?.overrideReason ||
+        a?.overriddenBy ||
+        String(a?.source || "").toUpperCase().includes("OVERRIDE") ||
+        String(a?.status || "").toUpperCase() === "OVERRIDE"
+      )
+    ).length;
+
     if (effectiveSnapshot?.attendanceRate && effectiveSnapshot.attendanceRate.currentValue !== undefined) {
       const val = effectiveSnapshot.attendanceRate.currentValue;
       const resolvedState: MetricSemanticState =
@@ -723,7 +795,7 @@ export function useBIDataAggregation({
         latenessRate: effectiveSnapshot.latenessRate?.currentValue ?? null,
         absenceRate: effectiveSnapshot.absenceRate?.currentValue ?? null,
         avgHours: effectiveSnapshot.avgHoursWorked?.currentValue ?? null,
-        overrides: 0,
+        overrides: realOverridesCount,
         state: resolvedState,
       };
     }
@@ -734,10 +806,10 @@ export function useBIDataAggregation({
       latenessRate: null,
       absenceRate: null,
       avgHours: null,
-      overrides: 0,
+      overrides: realOverridesCount,
       state,
     };
-  }, [effectiveSnapshot, loading, status]);
+  }, [effectiveSnapshot, filteredAttendance, loading, status]);
 
   // Branch Performance Details
   const branchMetrics: EnrichedBranchMetric[] = useMemo(() => {

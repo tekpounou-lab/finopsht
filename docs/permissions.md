@@ -8,8 +8,8 @@ FINOPS ERP implements a multi-tier RBAC system managed by `PermissionService` (`
 
 ## 1. Role Hierarchy
 
-1. `SUPER_ADMIN`: Universal sovereign control across all tenants, licensing configurations, global tax rates, system infrastructure, and forensic audit logs.
-2. `OWNER`: Sovereign control within their specific business tenant (`business_id`). Full access to all 14 business ERP modules (HR, Organization, Performance, Documents, Planning, Attendance, Leaves, Payroll V3, General Ledger, BI, AI CFO, Settings, and Custom Roles). Cannot perform cross-tenant system actions.
+1. `SUPER_ADMIN`: Universal sovereign control across all tenants, licensing configurations, global tax rates, system infrastructure, forensic audit logs, and custom role creation (`ROLES` section).
+2. `OWNER`: Sovereign operational control within their specific business tenant (`business_id`). Full access to all 14 business ERP modules (HR, Organization, Performance, Documents, Planning, Attendance, Leaves, Payroll V3, General Ledger, BI, AI CFO, Settings, and Module Habilitations). Cannot perform cross-tenant system actions or create custom roles.
 3. `ADMIN`: Full tenant operational administration (HR, Payroll, Accounting, Settings). Cannot modify global SRE parameters or system-level tax defaults.
 4. `MANAGER`: Departmental & branch management, operational timecards, leave request authorization, branch payroll preparation.
 5. `SUPERVISOR`: Team operational monitoring, shift schedules, on-ground attendance QR scanning and live attendance verification.
@@ -42,7 +42,7 @@ FINOPS ERP implements a multi-tier RBAC system managed by `PermissionService` (`
 
 ## 3. Dynamic Role-to-Module Access Matrix (`roleModuleMatrix`)
 
-Tenant administrators can customize module-level access per role directly from the **Business Admin Center (`ROLES` section)**.
+Custom role creation and global RBAC matrix administration in the **Business Admin Center (`ROLES` section)** are strictly restricted to `SUPER_ADMIN`. Tenant owners (`OWNER`) can still toggle module-level access for existing standard roles on subscribed modules from the **`FEATURES` (`Modules & Habilitations`) section**.
 
 - **Storage**: Stored within `business_settings.roleModuleMatrix` (`Record<RoleId, Record<ModuleId, boolean>>`).
 - **Enforcement**: Evaluated via `PermissionService.hasRoleModuleAccess(role, moduleId)` which factors in:

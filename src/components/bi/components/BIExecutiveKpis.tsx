@@ -281,16 +281,27 @@ export const BIExecutiveKpis: React.FC<BIExecutiveKpisProps> = ({
               )}
             </div>
             <div className="text-[9.5px] text-slate-500 truncate flex items-center gap-1.5">
-               {attendanceAggregates.avgHours === null && attendanceAggregates.attendanceRate === null ? (
-                 <span className="text-amber-500 font-bold flex items-center gap-1">
-                   <AlertTriangle className="w-3 h-3" /> {tbi.incompleteConfig}
-                 </span>
-               ) : (
-                 <>
-                   <span className="opacity-70">{tbi.avgWorkHours}:</span>
-                   <span className="font-bold text-slate-300">{attendanceAggregates.avgHours !== null ? `${attendanceAggregates.avgHours} hrs` : "N/D"}</span>
-                 </>
-               )}
+              {attendanceAggregates.attendanceRate === null && (!attendanceAggregates.avgHours || attendanceAggregates.avgHours <= 0) ? (
+                <span className="text-amber-500 font-bold flex items-center gap-1 truncate">
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  {biSnapshot?.incompleteConfigCount > 0 ? (tbi.incompleteConfig || "Config. horaire incomplète") : (tbi.noData || "Aucune donnée")}
+                </span>
+              ) : (
+                <>
+                  <span className="opacity-70">{tbi.avgWorkHours}:</span>
+                  <span className="font-bold text-slate-300">
+                    {attendanceAggregates.avgHours !== null ? `${attendanceAggregates.avgHours} hrs` : "N/D"}
+                  </span>
+                  {attendanceAggregates.attendanceRate === null && biSnapshot?.incompleteConfigCount > 0 && (
+                    <span
+                      className="text-amber-500 font-bold flex items-center gap-0.5 ml-1"
+                      title={tbi.incompleteConfig || "Configuration horaire contractuelle incomplète"}
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                    </span>
+                  )}
+                </>
+              )}
             </div>
           </motion.div>
 

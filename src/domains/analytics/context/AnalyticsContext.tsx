@@ -108,6 +108,7 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     employeeContracts: contextContracts,
     invoices: contextInvoices,
     businessSettings,
+    attendanceRules,
     state,
   } = useBusinessContext() as any;
   const { language } = useI18n();
@@ -250,7 +251,12 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const map = new Map<string, string>();
     effectiveEmployees.forEach((e) => {
       const dept = e.departmentId || (e as any).department_id;
-      if (dept) map.set(e.id, dept);
+      if (!dept) return;
+      if (e.id) map.set(String(e.id), dept);
+      if ((e as any).employee_id) map.set(String((e as any).employee_id), dept);
+      if ((e as any).firebase_uid) map.set(String((e as any).firebase_uid), dept);
+      if ((e as any).uid) map.set(String((e as any).uid), dept);
+      if ((e as any).user_uid) map.set(String((e as any).user_uid), dept);
     });
     return map;
   }, [effectiveEmployees]);
@@ -259,10 +265,88 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const map = new Map<string, string>();
     effectiveEmployees.forEach((e) => {
       const br = e.branchId || (e as any).branch_id;
-      if (br) map.set(e.id, br);
+      if (!br) return;
+      if (e.id) map.set(String(e.id), br);
+      if ((e as any).employee_id) map.set(String((e as any).employee_id), br);
+      if ((e as any).firebase_uid) map.set(String((e as any).firebase_uid), br);
+      if ((e as any).uid) map.set(String((e as any).uid), br);
+      if ((e as any).user_uid) map.set(String((e as any).user_uid), br);
     });
     return map;
   }, [effectiveEmployees]);
+
+  const selectedBranchObj = useMemo(
+    () =>
+      filters.branchId !== "ALL"
+        ? (branches || []).find(
+            (b) => b.id === filters.branchId || b.name === filters.branchId || b.code === filters.branchId
+          )
+        : undefined,
+    [branches, filters.branchId]
+  );
+
+  const selectedDeptObj = useMemo(
+    () =>
+      filters.departmentId !== "ALL"
+        ? (departments || []).find(
+            (d) => d.id === filters.departmentId || d.name === filters.departmentId || d.code === filters.departmentId
+          )
+        : undefined,
+    [departments, filters.departmentId]
+  );
+
+  const selectedEmpObj = useMemo(
+    () =>
+      filters.employeeId && filters.employeeId !== "ALL"
+        ? effectiveEmployees.find(
+            (e) =>
+              e.id === filters.employeeId ||
+              (e as any).employee_id === filters.employeeId ||
+              (e as any).firebase_uid === filters.employeeId ||
+              (e as any).uid === filters.employeeId
+          )
+        : undefined,
+    [effectiveEmployees, filters.employeeId]
+  );
+
+  const matchesScopedBranch = (branchVal: any): boolean => {
+    if (filters.branchId === "ALL") return true;
+    if (!branchVal) return false;
+    const val = String(branchVal);
+    if (val === filters.branchId) return true;
+    if (selectedBranchObj) {
+      return val === selectedBranchObj.id || val === selectedBranchObj.name || val === selectedBranchObj.code;
+    }
+    return false;
+  };
+
+  const matchesScopedDept = (deptVal: any): boolean => {
+    if (filters.departmentId === "ALL") return true;
+    if (!deptVal) return false;
+    const val = String(deptVal);
+    if (val === filters.departmentId) return true;
+    if (selectedDeptObj) {
+      return val === selectedDeptObj.id || val === selectedDeptObj.name || val === selectedDeptObj.code;
+    }
+    return false;
+  };
+
+  const matchesScopedEmp = (empVal: any): boolean => {
+    if (!filters.employeeId || filters.employeeId === "ALL") return true;
+    if (!empVal) return false;
+    const val = String(empVal);
+    if (val === filters.employeeId) return true;
+    if (selectedEmpObj) {
+      return (
+        val === selectedEmpObj.id ||
+        val === String((selectedEmpObj as any).employee_id || "") ||
+        val === String((selectedEmpObj as any).firebase_uid || "") ||
+        val === String((selectedEmpObj as any).uid || "") ||
+        val === String((selectedEmpObj as any).user_uid || "")
+      );
+    }
+    return false;
+  };
 
   const activeCustomRange = useMemo(() => {
     if (filters.startDate !== undefined && filters.endDate !== undefined) {
@@ -314,62 +398,69 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   // These allow AnalyticsEngine to calculate both CURRENT and PREVIOUS period trends.
   const scopedTransactions = useMemo(() => {
     return effectiveTransactions.filter((tx) => {
-      const empId = tx.employeeId || (tx as any).employee_id;
-      const txBranch = tx.branchId || (tx as any).branch_id || (tx as any).cost_center_id || (empId ? empBranchMap.get(empId) : undefined);
-      const txDept = tx.departmentId || (tx as any).department_id || (empId ? empDeptMap.get(empId) : undefined);
+      const empId =
+        tx.employeeId ||
+        (tx as any).employee_id ||
+        (tx as any).employeeUid ||
+        (tx as any).employee_uid ||
+        (tx as any).tellerId ||
+        (tx as any).cashierId ||
+        (tx as any).sellerId;
+      const txBranch = tx.branchId || (tx as any).branch_id || (tx as any).cost_center_id || (empId ? empBranchMap.get(String(empId)) : undefined);
+      const txDept = tx.departmentId || (tx as any).department_id || (empId ? empDeptMap.get(String(empId)) : undefined);
 
-      if (filters.branchId !== "ALL" && txBranch !== filters.branchId) return false;
-      if (filters.departmentId !== "ALL" && txDept !== filters.departmentId) return false;
-      if (filters.employeeId && filters.employeeId !== "ALL" && (!empId || empId !== filters.employeeId)) return false;
+      if (!matchesScopedBranch(txBranch)) return false;
+      if (!matchesScopedDept(txDept)) return false;
+      if (!matchesScopedEmp(empId)) return false;
       if (filters.transactionType !== "ALL" && tx.type !== filters.transactionType) return false;
       if (filters.status !== "ALL" && tx.status !== filters.status) return false;
 
       return true;
     });
-  }, [effectiveTransactions, filters.branchId, filters.departmentId, filters.employeeId, filters.transactionType, filters.status, empDeptMap, empBranchMap]);
+  }, [effectiveTransactions, filters.branchId, filters.departmentId, filters.employeeId, filters.transactionType, filters.status, empDeptMap, empBranchMap, selectedBranchObj, selectedDeptObj, selectedEmpObj]);
 
   const scopedInvoices = useMemo(() => {
     return (effectiveInvoices || []).filter((inv: any) => {
-      const empId = inv.employeeId || inv.employee_id || inv.assignedTo;
-      const invBranch = inv.branchId || inv.branch_id || inv.cost_center_id || (empId ? empBranchMap.get(empId) : undefined);
-      const invDept = inv.departmentId || inv.department_id || (empId ? empDeptMap.get(empId) : undefined);
+      const empId = inv.employeeId || inv.employee_id || inv.employeeUid || inv.employee_uid || inv.assignedTo;
+      const invBranch = inv.branchId || inv.branch_id || inv.cost_center_id || (empId ? empBranchMap.get(String(empId)) : undefined);
+      const invDept = inv.departmentId || inv.department_id || (empId ? empDeptMap.get(String(empId)) : undefined);
 
-      if (filters.branchId !== "ALL" && invBranch !== filters.branchId) return false;
-      if (filters.departmentId !== "ALL" && invDept !== filters.departmentId) return false;
-      if (filters.employeeId && filters.employeeId !== "ALL" && (!empId || empId !== filters.employeeId)) return false;
+      if (!matchesScopedBranch(invBranch)) return false;
+      if (!matchesScopedDept(invDept)) return false;
+      if (!matchesScopedEmp(empId)) return false;
       if (filters.transactionType && filters.transactionType !== "ALL" && filters.transactionType !== "INCOME") return false;
 
       return true;
     });
-  }, [effectiveInvoices, filters.branchId, filters.departmentId, filters.employeeId, filters.transactionType, empDeptMap, empBranchMap]);
+  }, [effectiveInvoices, filters.branchId, filters.departmentId, filters.employeeId, filters.transactionType, empDeptMap, empBranchMap, selectedBranchObj, selectedDeptObj, selectedEmpObj]);
 
   const scopedAttendance = useMemo(() => {
     return effectiveAttendance.filter((rec) => {
-      const rBranch = rec.branchId || (rec as any).branch_id || (rec.employeeId ? empBranchMap.get(rec.employeeId) : undefined);
-      const rDept = rec.departmentId || (rec as any).department_id || (rec.employeeId ? empDeptMap.get(rec.employeeId) : undefined);
-      const rEmp = rec.employeeId || (rec as any).employee_id;
-      if (filters.branchId !== "ALL" && (!rBranch || rBranch !== filters.branchId)) return false;
-      if (filters.departmentId !== "ALL" && (!rDept || rDept !== filters.departmentId)) return false;
-      if (filters.employeeId !== "ALL" && (!rEmp || rEmp !== filters.employeeId)) return false;
+      const rEmp = rec.employeeId || (rec as any).employee_id || (rec as any).employeeUid || (rec as any).employee_uid;
+      const rBranch = rec.branchId || (rec as any).branch_id || (rEmp ? empBranchMap.get(String(rEmp)) : undefined);
+      const rDept = rec.departmentId || (rec as any).department_id || (rEmp ? empDeptMap.get(String(rEmp)) : undefined);
+      if (!matchesScopedBranch(rBranch)) return false;
+      if (!matchesScopedDept(rDept)) return false;
+      if (!matchesScopedEmp(rEmp)) return false;
 
       return true;
     });
-  }, [effectiveAttendance, filters.branchId, filters.departmentId, filters.employeeId, empBranchMap, empDeptMap]);
+  }, [effectiveAttendance, filters.branchId, filters.departmentId, filters.employeeId, empBranchMap, empDeptMap, selectedBranchObj, selectedDeptObj, selectedEmpObj]);
 
   const scopedPayrolls = useMemo(() => {
     return effectivePayrolls.filter((rec) => {
-      const rEmpId = rec.employeeId || rec.employee_id;
-      const rBranchId = rec.branch_id || (rec as any).branchId || (rEmpId ? empBranchMap.get(rEmpId) : undefined);
-      const rDeptId = rec.department_id || (rec as any).departmentId || (rEmpId ? empDeptMap.get(rEmpId) : undefined);
+      const rEmpId = rec.employeeId || rec.employee_id || (rec as any).employeeUid || (rec as any).employee_uid;
+      const rBranchId = rec.branch_id || (rec as any).branchId || (rEmpId ? empBranchMap.get(String(rEmpId)) : undefined);
+      const rDeptId = rec.department_id || (rec as any).departmentId || (rEmpId ? empDeptMap.get(String(rEmpId)) : undefined);
 
-      if (filters.branchId !== "ALL" && (!rBranchId || rBranchId !== filters.branchId)) return false;
-      if (filters.departmentId !== "ALL" && (!rDeptId || rDeptId !== filters.departmentId)) return false;
-      if (filters.employeeId !== "ALL" && (!rEmpId || rEmpId !== filters.employeeId)) return false;
+      if (!matchesScopedBranch(rBranchId)) return false;
+      if (!matchesScopedDept(rDeptId)) return false;
+      if (!matchesScopedEmp(rEmpId)) return false;
       if (filters.status !== "ALL" && rec.status && rec.status !== filters.status) return false;
 
       return true;
     });
-  }, [effectivePayrolls, filters.branchId, filters.departmentId, filters.employeeId, filters.status, empBranchMap, empDeptMap]);
+  }, [effectivePayrolls, filters.branchId, filters.departmentId, filters.employeeId, filters.status, empBranchMap, empDeptMap, selectedBranchObj, selectedDeptObj, selectedEmpObj]);
 
   const filteredTransactions = useMemo(() => {
     return scopedTransactions.filter((tx) => {
@@ -415,11 +506,11 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
 
-      const eBranch = e.branchId || (e as any).branch_id;
-      const eDept = e.departmentId || (e as any).department_id;
-      if (filters.branchId !== "ALL" && eBranch !== filters.branchId) return false;
-      if (filters.departmentId !== "ALL" && eDept !== filters.departmentId) return false;
-      if (filters.employeeId !== "ALL" && e.id !== filters.employeeId) return false;
+      const eBranch = e.branchId || (e as any).branch_id || (e as any).branchName;
+      const eDept = e.departmentId || (e as any).department_id || (e as any).departmentName;
+      if (!matchesScopedBranch(eBranch)) return false;
+      if (!matchesScopedDept(eDept)) return false;
+      if (!matchesScopedEmp(e.id)) return false;
 
       return true;
     });
@@ -428,6 +519,9 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     filters.branchId,
     filters.departmentId,
     filters.employeeId,
+    selectedBranchObj,
+    selectedDeptObj,
+    selectedEmpObj,
   ]);
 
   const [snapshot, setSnapshot] = useState<AnalyticsSnapshot | null>(null);
@@ -474,7 +568,17 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           businessId: businessId || "",
           language: (language as "fr" | "ht" | "en") || "fr",
           activities: effectiveActivities,
-          businessSettings,
+          businessSettings: {
+            ...businessSettings,
+            ...business?.settings,
+            ...(attendanceRules ? { attendanceRules } : {}),
+            ...(attendanceRules?.workingDays && !business?.settings?.workingDays && !businessSettings?.workingDays
+              ? { workingDays: attendanceRules.workingDays }
+              : {}),
+            ...(typeof (business?.settings?.standardHoursPerDay ?? businessSettings?.standardHoursPerDay ?? attendanceRules?.standardHoursPerDay) === "number"
+              ? { standardHoursPerDay: business?.settings?.standardHoursPerDay ?? businessSettings?.standardHoursPerDay ?? attendanceRules?.standardHoursPerDay }
+              : {}),
+          },
           payrollCycles: effectiveCycles,
           invoices: scopedInvoices,
           accountingMode: filters.accountingMode || "CASH",
@@ -511,6 +615,8 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     language,
     effectiveActivities,
     businessSettings,
+    business?.settings,
+    attendanceRules,
     effectiveCycles,
     filters.accountingMode,
     normalizationContext,
@@ -624,4 +730,8 @@ export const useAnalytics = () => {
     throw new Error("useAnalytics must be inside an AnalyticsProvider");
   }
   return ctx;
+};
+
+export const useOptionalAnalytics = () => {
+  return useContext(AnalyticsContext);
 };

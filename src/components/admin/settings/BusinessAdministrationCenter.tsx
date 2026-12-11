@@ -183,7 +183,7 @@ export const SECTION_ALLOWED_ROLES: Record<SettingsSection, Role[]> = {
   BRANDING: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   ORGANIZATION: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"],
   VISUALIZER: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"],
-  ROLES: ["SUPER_ADMIN", "OWNER"],
+  ROLES: ["SUPER_ADMIN"],
   APPROVAL_POLICIES: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   PAYROLL_POLICIES: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   PAYROLL_TAXES: ["SUPER_ADMIN", "OWNER", "ADMIN"],
@@ -288,7 +288,7 @@ export default function BusinessAdministrationCenter({ currentRole, businessId }
       return (
         <div className="p-8">
           <AccessDenied
-            requiredRole="OWNER"
+            requiredRole={activeSection === "ROLES" ? "SUPER_ADMIN" : "OWNER"}
             message="Cette section de l'administration est protégée et requiert des privilèges supérieurs."
           />
         </div>
@@ -296,12 +296,21 @@ export default function BusinessAdministrationCenter({ currentRole, businessId }
     }
 
     switch (activeSection) {
-      case "OVERVIEW": return <SettingsHomeDashboard onNavigate={handleSelectSection} />;
+      case "OVERVIEW": return <SettingsHomeDashboard onNavigate={handleSelectSection} currentRole={effectiveRole} />;
       case "USER_PROFILE": return <UserProfileSection />;
       case "PROFILE": return <BusinessProfileSection />;
       case "VISUALIZER": return <OrganizationStructureSection />;
       case "ORGANIZATION": return <BranchDepartmentSection />;
-      case "ROLES": return <RolesPermissionsSection />;
+      case "ROLES": return effectiveRole === "SUPER_ADMIN" ? (
+        <RolesPermissionsSection currentRole={effectiveRole} />
+      ) : (
+        <div className="p-8">
+          <AccessDenied
+            requiredRole="SUPER_ADMIN"
+            message="La création et la gestion des rôles sont strictement réservées au Super Administrateur."
+          />
+        </div>
+      );
       case "APPROVAL_POLICIES": return <ApprovalPoliciesSection />;
       case "PAYROLL_POLICIES": return <PayrollPoliciesSection />;
       case "PAYROLL_TAXES": return <PayrollTaxConfigurationSection />;

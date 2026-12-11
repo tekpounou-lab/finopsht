@@ -1,9 +1,11 @@
 import React, { useState, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
-import { useAnalytics } from "../context/AnalyticsContext";
+import { useOptionalAnalytics } from "../context/AnalyticsContext";
 import { useExecutiveFilters } from "../context/ExecutiveFilterContext";
-import { useBusinessContext } from "../../../contexts/BusinessContext";
+import { useOptionalBusinessContext } from "../../../contexts/BusinessContext";
+import { ReferenceResolver } from "../../../services/ReferenceResolver";
+import { AnalyticsSnapshot } from "../types";
 import {
   Users,
   Building,
@@ -68,13 +70,21 @@ import {
 
 export interface WorkforceProfitabilityDashboardProps {
   initialTab?: "employee" | "department";
+  snapshotOverride?: AnalyticsSnapshot | null;
+  usdToHtgRate?: number;
 }
 
 export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDashboardProps> = ({
   initialTab = "employee",
+  snapshotOverride,
+  usdToHtgRate,
 }) => {
-  const { snapshot } = useAnalytics();
-  const { business, branches, departments } = useBusinessContext();
+  const analyticsCtx = useOptionalAnalytics();
+  const snapshot = snapshotOverride !== undefined ? snapshotOverride : (analyticsCtx?.snapshot ?? null);
+  const businessCtx = useOptionalBusinessContext();
+  const business = businessCtx?.business ?? null;
+  const branches = businessCtx?.branches ?? [];
+  const departments = businessCtx?.departments ?? [];
   const { filters, setFilters } = useExecutiveFilters();
 
   // Active Main Sub-Tab
@@ -226,11 +236,24 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
   const [deptModalTab, setDeptModalTab] = useState<"overview" | "employees" | "payroll" | "revenue" | "ai">("overview");
 
   // Currency helpers
-  const activeCurrency = filters.currency || "HTG";
+  const requestedCurrency = filters.currency || "HTG";
+  const effectiveUsdRate =
+    typeof usdToHtgRate === "number" && Number.isFinite(usdToHtgRate) && usdToHtgRate > 0 ? usdToHtgRate : 135;
+  const activeCurrency = requestedCurrency === "USD" ? "USD" : "HTG";
   const currencySymbol = activeCurrency === "USD" ? "$" : "HTG";
   const formatMoney = (amountHtg: number) => {
-    const val = activeCurrency === "USD" ? amountHtg / 135 : amountHtg;
+    const val = activeCurrency === "USD" ? amountHtg / effectiveUsdRate : amountHtg;
+    const absVal = Math.abs(val);
+    if (activeCurrency === "USD" && absVal > 0 && absVal < 10) {
+      return `${currencySymbol} ${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
     return `${currencySymbol} ${Math.round(val).toLocaleString()}`;
+  };
+
+  const formatRoi = (roi: number, totalCost?: number) => {
+    if (typeof totalCost === "number" && totalCost <= 0) return "N/D";
+    if (!Number.isFinite(roi)) return "N/D";
+    return `${roi > 0 ? "+" : ""}${roi}%`;
   };
 
   const wfData = snapshot?.workforceProfitability;
@@ -239,9 +262,28 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
   const filteredEmployees = useMemo(() => {
     if (!wfData?.employees) return [];
 
+    const selectedDeptObj =
+      selectedDeptFilter !== "ALL" ? ReferenceResolver.resolveDepartment(departments, selectedDeptFilter) : undefined;
+    const selectedBranchObj =
+      selectedBranchFilter !== "ALL" ? ReferenceResolver.resolveBranch(branches, selectedBranchFilter) : undefined;
+
     let list = wfData.employees.filter((emp) => {
-      if (selectedDeptFilter !== "ALL" && emp.departmentId !== selectedDeptFilter) return false;
-      if (selectedBranchFilter !== "ALL" && emp.branchId !== selectedBranchFilter) return false;
+      if (selectedDeptFilter !== "ALL") {
+        const matchesDept =
+          emp.departmentId === selectedDeptFilter ||
+          emp.departmentName === selectedDeptFilter ||
+          (selectedDeptObj &&
+            (emp.departmentId === selectedDeptObj.id || emp.departmentName === selectedDeptObj.name));
+        if (!matchesDept) return false;
+      }
+      if (selectedBranchFilter !== "ALL") {
+        const matchesBranch =
+          emp.branchId === selectedBranchFilter ||
+          emp.branchName === selectedBranchFilter ||
+          (selectedBranchObj &&
+            (emp.branchId === selectedBranchObj.id || emp.branchName === selectedBranchObj.name));
+        if (!matchesBranch) return false;
+      }
       if (selectedRoleFilter !== "ALL" && emp.role !== selectedRoleFilter) return false;
 
       if (healthFilter === "EXCELLENT" && emp.healthScore.score < 80) return false;
@@ -535,8 +577,8 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
 
             <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800/80">
               <span className="text-[10px] font-mono text-slate-400 uppercase">ROI Capital Humain</span>
-              <div className="text-lg font-bold font-mono text-purple-400 mt-1">
-                +{execSummary.overallRoi}%
+              <div className={`text-lg font-bold font-mono mt-1 ${execSummary.overallRoi >= 0 ? "text-purple-400" : "text-rose-400"}`}>
+                {formatRoi(execSummary.overallRoi, execSummary.totalWorkforceCost)}
               </div>
               <span className="text-[10px] text-slate-400">Rendement sur coût salarial</span>
             </div>
@@ -700,7 +742,7 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
                             <p className="text-slate-300">Rôle: {data.role}</p>
                             <p className="text-rose-400">Coût: {formatMoney(data.cost)}</p>
                             <p className="text-emerald-400">Revenu: {formatMoney(data.revenue)}</p>
-                            <p className="text-purple-400">ROI: +{data.roi}%</p>
+                            <p className={data.roi >= 0 ? "text-purple-400" : "text-rose-400"}>ROI: {formatRoi(data.roi, data.cost)}</p>
                           </div>
                         );
                       }}
@@ -817,7 +859,9 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
                           <p className="text-[10px] text-slate-400">{formatMoney(e.profitability.employeeGrossMargin)}</p>
                         </div>
                       </div>
-                      <span className="font-mono text-purple-400 font-bold">+{e.profitability.roi}%</span>
+                      <span className={`font-mono font-bold ${e.profitability.roi >= 0 ? "text-purple-400" : "text-rose-400"}`}>
+                        {formatRoi(e.profitability.roi, e.financial.totalEmploymentCost)}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -1058,7 +1102,17 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
                       </td>
 
                       <td className="py-3 px-4">
-                        <span className="inline-block px-2 py-0.5 rounded font-mono text-[10px] font-bold border bg-emerald-500/10 border-emerald-500/30 text-emerald-400">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+                            emp.efficiency.performanceScore >= 80
+                              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+                              : emp.efficiency.performanceScore >= 50
+                              ? "bg-cyan-500/10 border-cyan-500/30 text-cyan-300"
+                              : emp.efficiency.performanceScore > 0
+                              ? "bg-amber-500/10 border-amber-500/30 text-amber-400"
+                              : "bg-slate-800/80 border-slate-700 text-slate-400"
+                          }`}
+                        >
                           {emp.efficiency.performanceScore}/100
                         </span>
                       </td>
@@ -1071,29 +1125,51 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
                         {formatMoney(emp.profitability.employeeRevenue)}
                       </td>
 
-                      <td className="py-3 px-4 font-mono font-bold text-cyan-300">
+                      <td
+                        className={`py-3 px-4 font-mono font-bold ${
+                          emp.profitability.employeeGrossMargin >= 0 ? "text-cyan-300" : "text-rose-400"
+                        }`}
+                      >
                         {formatMoney(emp.profitability.employeeGrossMargin)}
                       </td>
 
                       <td className="py-3 px-4 font-mono font-bold">
-                        <span className={emp.profitability.roi >= 0 ? "text-emerald-400" : "text-rose-400"}>
-                          +{emp.profitability.roi}%
+                        <span
+                          className={
+                            emp.financial.totalEmploymentCost <= 0
+                              ? "text-slate-400"
+                              : emp.profitability.roi >= 0
+                              ? "text-emerald-400"
+                              : "text-rose-400"
+                          }
+                        >
+                          {formatRoi(emp.profitability.roi, emp.financial.totalEmploymentCost)}
                         </span>
                       </td>
 
                       <td className="py-3 px-4 font-mono text-[11px]">
                         <div className="flex flex-col gap-0.5">
-                          <span className={emp.attendance.attendanceRate >= 95 ? "text-emerald-400 font-bold" : emp.attendance.attendanceRate >= 80 ? "text-amber-400 font-bold" : "text-rose-400 font-bold"}>
-                            {emp.attendance.attendanceRate}%
+                          <span
+                            className={
+                              emp.attendance.expectedHours <= 0
+                                ? "text-slate-400 font-bold"
+                                : emp.attendance.attendanceRate >= 95
+                                ? "text-emerald-400 font-bold"
+                                : emp.attendance.attendanceRate >= 80
+                                ? "text-amber-400 font-bold"
+                                : "text-rose-400 font-bold"
+                            }
+                          >
+                            {emp.attendance.expectedHours > 0 ? `${emp.attendance.attendanceRate}%` : "N/D"}
                           </span>
                           <span className="text-[9px] text-slate-500 whitespace-nowrap">
-                            {emp.attendance.lateArrivals} R / {emp.attendance.unauthorizedAbsences} A
+                            {emp.attendance.workedHours}h • {emp.attendance.lateArrivals} R / {emp.attendance.unauthorizedAbsences} A
                           </span>
                         </div>
                       </td>
 
                       <td className="py-3 px-4 font-mono text-purple-300">
-                        {formatMoney(emp.efficiency.revenuePerHour)}/h
+                        {emp.attendance.workedHours > 0 ? `${formatMoney(emp.efficiency.revenuePerHour)}/h` : "N/D"}
                       </td>
 
                       <td className="py-3 px-4 text-right">
@@ -1521,8 +1597,8 @@ export const WorkforceProfitabilityDashboard: React.FC<WorkforceProfitabilityDas
                           </div>
                           <div className="flex items-center justify-between text-xs py-1 border-b border-slate-800/60">
                             <span className="text-slate-400">Rendement sur Coût (ROI):</span>
-                            <span className="font-mono font-bold text-purple-400">
-                              +{selectedEmployee.profitability.roi}%
+                            <span className={`font-mono font-bold ${selectedEmployee.profitability.roi >= 0 ? "text-purple-400" : "text-rose-400"}`}>
+                              {formatRoi(selectedEmployee.profitability.roi, selectedEmployee.financial.totalEmploymentCost)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between text-xs py-1">

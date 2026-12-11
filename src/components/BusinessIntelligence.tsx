@@ -407,7 +407,15 @@ export default function BusinessIntelligence({
           />
 
           <div className="mb-8 mt-8">
-            <ExecutiveIntelligenceCenter usdToHtgRate={dataAgg.usdToHtgRate} />
+            <ExecutiveIntelligenceCenter
+              usdToHtgRate={dataAgg.usdToHtgRate}
+              snapshotOverride={dataAgg.biSnapshot}
+              employeesOverride={dataAgg.filteredEmployees}
+              accountingBasisOverride={uiState.accountingBasis}
+              cashSnapshot={cashSnapshot}
+              accrualSnapshot={accrualSnapshot}
+              isLoadingOverride={isLoading}
+            />
           </div>
 
           {uiState.accountingBasis === "ACCRUAL" && (
@@ -439,7 +447,10 @@ export default function BusinessIntelligence({
       {/* TAB 2: WORKFORCE */}
       {uiState.activeBiTab === "workforce" && (
         <React.Fragment>
-          <WorkforceIntelligenceFramework />
+          <WorkforceIntelligenceFramework
+            snapshotOverride={dataAgg.biSnapshot}
+            usdToHtgRate={dataAgg.usdToHtgRate}
+          />
         </React.Fragment>
       )}
 

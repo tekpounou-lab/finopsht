@@ -28,15 +28,19 @@ import { motion } from "motion/react";
 import { useBusinessContext } from "../../../../contexts/BusinessContext";
 import { useAuth } from "../../../../hooks/useAuth";
 import { ForensicLogRepository } from "../../../../repositories/ForensicLogRepository";
-import { ForensicLog } from "../../../../types";
+import { ForensicLog, Role } from "../../../../types";
+import { PermissionService } from "../../../../services/PermissionService";
 
 export interface SettingsHomeDashboardProps {
   onNavigate: (section: any) => void;
+  currentRole?: Role;
 }
 
-export default function SettingsHomeDashboard({ onNavigate }: SettingsHomeDashboardProps) {
+export default function SettingsHomeDashboard({ onNavigate, currentRole }: SettingsHomeDashboardProps) {
   const { currentBusiness, branches, departments, businessSettings, forensicLogs: ctxForensicLogs } = useBusinessContext();
-  const { dbUser } = useAuth();
+  const { dbUser, role: authRole } = useAuth();
+  const effectiveRole = String(currentRole || authRole || PermissionService.getRole() || "").toUpperCase();
+  const isSuperAdmin = effectiveRole === "SUPER_ADMIN";
 
   const [realAuditLogs, setRealAuditLogs] = useState<ForensicLog[]>([]);
   const [isLoadingLogs, setIsLoadingLogs] = useState<boolean>(false);
@@ -168,7 +172,7 @@ export default function SettingsHomeDashboard({ onNavigate }: SettingsHomeDashbo
     { label: "Départements structurés", done: (departments?.length || 0) > 0, section: "ORGANIZATION" },
     { label: "Taxes ONA / OFATMA configurées", done: true, section: "PAYROLL_TAXES" },
     { label: "Politiques de paie actives", done: Boolean(businessSettings?.payroll), section: "PAYROLL_POLICIES" },
-    { label: "Matrice des Rôles & RBAC", done: true, section: "ROLES" },
+    ...(isSuperAdmin ? [{ label: "Matrice des Rôles & RBAC", done: true, section: "ROLES" }] : []),
     { label: "Identité Visuelle (Logo)", done: Boolean((currentBusiness as any)?.logo_url || (currentBusiness as any)?.logo), section: "BRANDING" },
     { label: "Contrôles de Sécurité", done: true, section: "SECURITY" },
   ];
@@ -268,7 +272,7 @@ export default function SettingsHomeDashboard({ onNavigate }: SettingsHomeDashbo
         </div>
 
         {/* Quick Check Pills Bar */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 pt-6 mt-6 border-t border-slate-800/80">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-[repeat(auto-fit,minmax(125px,1fr))] gap-2 pt-6 mt-6 border-t border-slate-800/80">
           {configChecks.map((check, idx) => (
             <button
               key={idx}

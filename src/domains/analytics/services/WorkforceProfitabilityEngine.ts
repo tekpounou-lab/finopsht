@@ -6,6 +6,8 @@ import {
   Department,
   Branch,
   EmployeeDepartmentActivity,
+  EmployeeContract,
+  PayrollCycle,
 } from "../../../types";
 import {
   EmployeeProfitabilityRecord,
@@ -21,7 +23,7 @@ import { RevenueAttributionService } from "../../../services/RevenueAttributionS
 import { TaxPolicyEngine } from "../../../services/payroll/TaxPolicyEngine";
 import { ReferenceResolver } from "../../../services/ReferenceResolver";
 import { CommissionEngine } from "../../../services/CommissionEngine";
-import { AnalyticsEngine, resolveEmployeeContractualHours } from "./AnalyticsEngine";
+import { AnalyticsEngine, DateRange, resolveEmployeeContractualHours } from "./AnalyticsEngine";
 import { NormalizationContext, NormalizedAmountResolver } from "../utils/NormalizedAmountResolver";
 import { toDateOnly } from "../../../utils/dateNormalization";
 
@@ -43,7 +45,10 @@ export class WorkforceProfitabilityEngine {
     startDate?: string,
     endDate?: string,
     businessSettings?: any,
-    normalizationContext?: any
+    normalizationContext?: any,
+    contracts?: EmployeeContract[],
+    payrollCycles?: PayrollCycle[],
+    accountingMode: "CASH" | "ACCRUAL" = "ACCRUAL"
   ): WorkforceProfitabilitySnapshot {
     const safeEmployees = employees || [];
     const safeTransactions = transactions || [];
@@ -52,6 +57,15 @@ export class WorkforceProfitabilityEngine {
     const safeDepts = departments || [];
     const safeBranches = branches || [];
     const safeActivities = activities || [];
+    const safeContracts = contracts || [];
+    const isCashMode = accountingMode === "CASH";
+
+    const cycleMap = new Map<string, PayrollCycle>();
+    (payrollCycles || []).forEach((c) => {
+      if (c?.id) cycleMap.set(c.id, c);
+    });
+    const prorationRange: DateRange | undefined =
+      startDate && endDate ? { startDate, endDate } : undefined;
 
     const isSocialTaxEnabled = TaxPolicyEngine.isSocialTaxEnabled(businessSettings);
 
@@ -72,49 +86,114 @@ export class WorkforceProfitabilityEngine {
     const matchedBranches = safeBranches.filter((b) => matchesBusiness(b));
     const businessBranches = matchedBranches.length > 0 ? matchedBranches : safeBranches;
 
+    const extractTimestampDate = (raw: any): Date | null => {
+      if (!raw) return null;
+      if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw;
+      if (typeof raw?.toDate === "function") {
+        const d = raw.toDate();
+        return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+      }
+      if (typeof raw === "object" && typeof raw.seconds === "number") {
+        const d = new Date(raw.seconds * 1000);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof raw === "object" && raw.timestamp) {
+        const d = new Date(raw.timestamp);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof raw === "string") {
+        const d = new Date(raw);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      return null;
+    };
+
+    const extractTimeOnlyStr = (raw: any): string => {
+      if (!raw) return "";
+      if (typeof raw === "string") return raw.includes("T") ? raw.split("T").pop() || "" : raw;
+      if (typeof raw === "object") {
+        const nested = raw.deviceTime ?? raw.time ?? raw.timestamp;
+        if (typeof nested === "string") return nested.includes("T") ? nested.split("T").pop() || "" : nested;
+      }
+      return "";
+    };
+
     // 1. Calculate Employee Profitability Records
     const employeeRecords: EmployeeProfitabilityRecord[] = businessEmployees.map((emp) => {
-      const dept = businessDepts.find((d) => d.id === emp.departmentId || d.id === (emp as any).department_id);
-      const branch = businessBranches.find((b) => b.id === emp.branchId || b.id === (emp as any).branch_id);
+      const dept = ReferenceResolver.resolveDepartment(
+        businessDepts,
+        emp.departmentId || (emp as any).department_id || (emp as any).departmentName
+      );
+      const branch = ReferenceResolver.resolveBranch(
+        businessBranches,
+        emp.branchId || (emp as any).branch_id || (emp as any).branchName
+      );
 
-      const deptName = dept?.name || "Général / Non Assigné";
-      const branchName = branch?.name || "Siège Principal";
+      const deptName = dept?.name || (emp as any).departmentName || "Général / Non Assigné";
+      const branchName = branch?.name || (emp as any).branchName || "Siège Principal";
 
-      // Filter employee-specific data with email matching fallback for mass imports
+      const empIdCandidates = new Set(
+        [
+          emp.id,
+          (emp as any).employee_id,
+          (emp as any).firebase_uid,
+          (emp as any).uid,
+          (emp as any).user_uid,
+        ]
+          .filter(Boolean)
+          .map(String)
+      );
       const empEmail = emp.email ? emp.email.toLowerCase().trim() : "";
-      const empAttendance = safeAttendance.filter(
-        (a) =>
-          a.employeeId === emp.id ||
-          (a as any).employee_id === emp.id ||
-          (empEmail &&
-            (((a as any).employee_email && (a as any).employee_email.toLowerCase().trim() === empEmail) ||
-              ((a as any).email && (a as any).email.toLowerCase().trim() === empEmail) ||
-              ((a as any).courriel && (a as any).courriel.toLowerCase().trim() === empEmail)))
-      );
-      const empTxs = safeTransactions.filter(
-        (t) =>
-          matchesBusiness(t) &&
-          (t.employeeId === emp.id ||
-            (t as any).employee_id === emp.id ||
-            (empEmail &&
-              (((t as any).employee_email && (t as any).employee_email.toLowerCase().trim() === empEmail) ||
-                ((t as any).employeeEmail && (t as any).employeeEmail.toLowerCase().trim() === empEmail) ||
-                ((t as any).email && (t as any).email.toLowerCase().trim() === empEmail)))) &&
-          t.status !== "REVERSED"
-      );
-      const empPayrolls = safePayroll.filter(
-        (p) =>
-          p.employeeId === emp.id ||
-          (p as any).employee_id === emp.id ||
-          (empEmail &&
-            (((p as any).employee_email && (p as any).employee_email.toLowerCase().trim() === empEmail) ||
-              ((p as any).employeeEmail && (p as any).employeeEmail.toLowerCase().trim() === empEmail) ||
-              ((p as any).email && (p as any).email.toLowerCase().trim() === empEmail)))
+
+      const matchesEmpRecord = (rec: any, extraIdFields: any[] = []): boolean => {
+        const ids = [
+          rec?.employeeId,
+          rec?.employee_id,
+          rec?.employeeUid,
+          rec?.employee_uid,
+          rec?.userId,
+          ...extraIdFields,
+        ]
+          .filter(Boolean)
+          .map(String);
+        if (ids.some((id) => empIdCandidates.has(id))) return true;
+        if (!empEmail) return false;
+        const recEmail = (
+          rec?.employee_email ||
+          rec?.employeeEmail ||
+          rec?.email ||
+          rec?.courriel ||
+          ""
+        )
+          .toString()
+          .toLowerCase()
+          .trim();
+        return Boolean(recEmail && recEmail === empEmail);
+      };
+
+      const empAttendance = safeAttendance.filter((a) => matchesEmpRecord(a));
+      const empTxs = safeTransactions.filter((t: any) => {
+        if (!matchesBusiness(t)) return false;
+        const st = String(t.status || "").toUpperCase();
+        if (st === "REVERSED" || st === "VOID" || st === "CANCELLED") return false;
+        return matchesEmpRecord(t, [t.tellerId, t.cashierId, t.sellerId]);
+      });
+      const empPayrolls = safePayroll.filter((p: any) => {
+        if (p?.isExcluded) return false;
+        const st = String(p?.status || "").toUpperCase();
+        if (st === "CANCELLED" || st === "VOID" || st === "REJECTED") return false;
+        return matchesEmpRecord(p);
+      });
+      const activeEmpPayrolls = isCashMode
+        ? empPayrolls.filter((p: any) => AnalyticsEngine.isPayrollCashDisbursed(p, cycleMap))
+        : empPayrolls;
+      const empActivities = safeActivities.filter(
+        (a: any) =>
+          matchesBusiness(a) &&
+          empIdCandidates.has(String(a.employee_id || a.employeeId || ""))
       );
 
-      const hasActivity = empAttendance.length > 0 || empTxs.length > 0 || empPayrolls.length > 0;
-
-      // Financial Calculation - Sum across all payroll records in period
+      // Financial Calculation - Sum across valid payroll records in period with proration
       let monthlySalary = 0;
       let employerContributions = 0;
       let commissions = 0;
@@ -122,84 +201,217 @@ export class WorkforceProfitabilityEngine {
       let salesFromPayroll = 0;
       let payrollHours = 0;
 
-      if (empPayrolls.length > 0) {
-        empPayrolls.forEach((p: any) => {
+      if (activeEmpPayrolls.length > 0) {
+        activeEmpPayrolls.forEach((p: any) => {
+          const factor = prorationRange
+            ? AnalyticsEngine.getRecordProrationFactor(p, prorationRange, cycleMap)
+            : 1;
+          if (factor <= 0) return;
+
           const isAlreadyHtg = p.grossSalaryHtg !== undefined && p.grossSalaryHtg !== null;
-          const rawGross = p.grossSalaryHtg ?? (p.grossSalary || (p.gross_salary_cents ? p.gross_salary_cents / 100 : (p.gross || 0)));
-          const currency = isAlreadyHtg ? "HTG" : (p.currency || p.currency_code || p.currencyCode || "HTG");
-          const paymentDate = p.paymentDate || p.effectiveAccountingDate || p.created_at || p.createdAt;
+          const rawGross =
+            p.grossSalaryHtg ??
+            (p.gross_salary_cents !== undefined && p.gross_salary_cents !== null
+              ? p.gross_salary_cents / 100
+              : undefined) ??
+            p.grossSalary ??
+            p.gross ??
+            p.baseSalary ??
+            0;
+          const currency = isAlreadyHtg
+            ? "HTG"
+            : p.currency || p.currency_code || p.currencyCode || "HTG";
+          const paymentDate =
+            p.paidAt ||
+            p.paymentDate ||
+            p.effectiveAccountingDate ||
+            p.created_at ||
+            p.createdAt;
           const normDate = toDateOnly(paymentDate);
+          const explicitRate = p.exchange_rate ?? p.exchangeRate;
 
-          const normalizedGross = normalizationContext && rawGross !== 0
-            ? NormalizedAmountResolver.resolveToHTG(rawGross, currency, normDate, normalizationContext)
-            : rawGross;
+          const normalizedGross =
+            normalizationContext && rawGross !== 0 && currency.toUpperCase() !== "HTG"
+              ? NormalizedAmountResolver.resolveToHTG(
+                  rawGross,
+                  currency,
+                  normDate,
+                  normalizationContext,
+                  "BRH",
+                  explicitRate
+                )
+              : rawGross;
 
-          monthlySalary += normalizedGross;
+          monthlySalary += normalizedGross * factor;
 
           let employerTaxes = 0;
           if (isSocialTaxEnabled) {
-            employerTaxes = ((p.cnss_employer_cents || 0) + (p.ofatma_employer_cents || 0)) / 100;
+            if (p.employer_contributions_cents !== undefined && p.employer_contributions_cents !== null) {
+              employerTaxes = p.employer_contributions_cents / 100;
+            } else {
+              const erCnss =
+                (p.cnss_employer_cents ? p.cnss_employer_cents / 100 : 0) ||
+                p.onaEmployer ||
+                p.cnssDeduction ||
+                0;
+              const erOfatma =
+                (p.ofatma_employer_cents ? p.ofatma_employer_cents / 100 : 0) ||
+                (p.cns_employer_cents ? p.cns_employer_cents / 100 : 0) ||
+                p.ofatmaEmployer ||
+                p.cnsDeduction ||
+                0;
+              employerTaxes = erCnss + erOfatma;
+            }
           }
 
-          const normalizedEmployerTaxes = normalizationContext && employerTaxes !== 0
-            ? NormalizedAmountResolver.resolveToHTG(employerTaxes, "HTG", normDate, normalizationContext)
-            : employerTaxes;
+          const taxCurrency =
+            p.employerContributionsHtg !== undefined
+              ? "HTG"
+              : p.currency || p.currency_code || p.currencyCode || "HTG";
+          const normalizedEmployerTaxes =
+            normalizationContext && employerTaxes !== 0 && taxCurrency.toUpperCase() !== "HTG"
+              ? NormalizedAmountResolver.resolveToHTG(
+                  employerTaxes,
+                  taxCurrency,
+                  normDate,
+                  normalizationContext,
+                  "BRH",
+                  explicitRate
+                )
+              : employerTaxes;
 
-          employerContributions += normalizedEmployerTaxes;
+          employerContributions += normalizedEmployerTaxes * factor;
 
           const isCommHtg = p.commissionHtg !== undefined && p.commissionHtg !== null;
-          const rawCommissions = p.commissionHtg ?? (p.commissions || (p.commission_cents ? p.commission_cents / 100 : 0));
+          const rawCommissions =
+            p.commissionHtg ??
+            (p.commissions !== undefined
+              ? p.commissions
+              : p.commission_cents
+              ? p.commission_cents / 100
+              : 0);
           const commCurrency = isCommHtg ? "HTG" : currency;
-          const normalizedCommissions = normalizationContext && rawCommissions !== 0
-            ? NormalizedAmountResolver.resolveToHTG(rawCommissions, commCurrency, normDate, normalizationContext)
-            : rawCommissions;
-          commissions += normalizedCommissions;
+          const normalizedCommissions =
+            normalizationContext && rawCommissions !== 0 && commCurrency.toUpperCase() !== "HTG"
+              ? NormalizedAmountResolver.resolveToHTG(
+                  rawCommissions,
+                  commCurrency,
+                  normDate,
+                  normalizationContext,
+                  "BRH",
+                  explicitRate
+                )
+              : rawCommissions;
+          commissions += normalizedCommissions * factor;
 
           const isAllowHtg = p.allowancesHtg !== undefined && p.allowancesHtg !== null;
-          const rawAllowances = p.allowancesHtg ?? (p.allowances_cents ? p.allowances_cents / 100 : (p.primes || p.overtimePayout || 0));
+          const rawAllowances =
+            p.allowancesHtg ??
+            (p.allowances_cents
+              ? p.allowances_cents / 100
+              : p.primes || p.overtimePayout || 0);
           const allowCurrency = isAllowHtg ? "HTG" : currency;
-          const normalizedAllowances = normalizationContext && rawAllowances !== 0
-            ? NormalizedAmountResolver.resolveToHTG(rawAllowances, allowCurrency, normDate, normalizationContext)
-            : rawAllowances;
-          allowances += normalizedAllowances;
+          const normalizedAllowances =
+            normalizationContext && rawAllowances !== 0 && allowCurrency.toUpperCase() !== "HTG"
+              ? NormalizedAmountResolver.resolveToHTG(
+                  rawAllowances,
+                  allowCurrency,
+                  normDate,
+                  normalizationContext,
+                  "BRH",
+                  explicitRate
+                )
+              : rawAllowances;
+          allowances += normalizedAllowances * factor;
 
           const isSalesHtg = p.salesHtg !== undefined && p.salesHtg !== null;
-          const rawSales = p.salesHtg ?? (p.sales_cents ? p.sales_cents / 100 : (p.salesVolume || p.sales_gl || 0));
+          const rawSales =
+            p.salesHtg ??
+            (p.sales_cents
+              ? p.sales_cents / 100
+              : p.salesVolume || p.sales_gl || 0);
           const salesCurrency = isSalesHtg ? "HTG" : currency;
-          const normalizedSales = normalizationContext && rawSales !== 0
-            ? NormalizedAmountResolver.resolveToHTG(rawSales, salesCurrency, normDate, normalizationContext)
-            : rawSales;
-          salesFromPayroll += normalizedSales;
-          
-          const pHours = p.workedHours ?? (p.worked_minutes ? p.worked_minutes / 60 : (p.hours || 0));
-          payrollHours += Number(pHours) || 0;
+          const normalizedSales =
+            normalizationContext && rawSales !== 0 && salesCurrency.toUpperCase() !== "HTG"
+              ? NormalizedAmountResolver.resolveToHTG(
+                  rawSales,
+                  salesCurrency,
+                  normDate,
+                  normalizationContext,
+                  "BRH",
+                  explicitRate
+                )
+              : rawSales;
+          salesFromPayroll += normalizedSales * factor;
+
+          const pHours =
+            p.workedHours ??
+            p.worked_hours ??
+            (p.worked_minutes ? p.worked_minutes / 60 : p.hours || 0);
+          payrollHours += (Number(pHours) || 0) * factor;
         });
-      } else if (empAttendance.length > 0) {
-        monthlySalary = emp.salaryBaseHtg || emp.baseSalary || 0;
+      } else if (!isCashMode && empPayrolls.length === 0 && empAttendance.length > 0) {
+        const rawBaseSalary =
+          emp.salaryBaseHtg ??
+          emp.baseSalary ??
+          (emp as any).base_salary ??
+          ((emp as any).base_salary_cents ? (emp as any).base_salary_cents / 100 : 0);
+        const empCurr = String((emp as any).currency || "HTG").toUpperCase();
+        monthlySalary =
+          normalizationContext && rawBaseSalary !== 0 && empCurr !== "HTG"
+            ? NormalizedAmountResolver.resolveToHTG(
+                rawBaseSalary,
+                empCurr,
+                endDate || undefined,
+                normalizationContext
+              )
+            : rawBaseSalary;
       }
 
       if (commissions === 0) {
-        commissions = empTxs.filter((t) => t.type === "COMPENSATION" || t.type === "BONUS").reduce((s, t: any) => {
-          const isAlreadyHtg = t.amount_htg !== undefined || t.amountHtg !== undefined;
-          const amt = t.amount_htg ?? t.amountHtg ?? t.amount ?? 0;
-          const currency = isAlreadyHtg ? "HTG" : (t.currency || t.currency_code || t.currencyCode || "HTG");
-          const date = toDateOnly(t.date || t.created_at);
-          const normalized = normalizationContext && amt !== 0
-            ? NormalizedAmountResolver.resolveToHTG(amt, currency, date, normalizationContext)
-            : amt;
-          return s + normalized;
-        }, 0);
+        commissions = empTxs
+          .filter((t) => t.type === "COMPENSATION" || t.type === "BONUS")
+          .reduce((s, t: any) => {
+            const isAlreadyHtg = t.amount_htg !== undefined || t.amountHtg !== undefined;
+            const amt =
+              t.amount_htg ??
+              t.amountHtg ??
+              t.amount ??
+              (t.amount_cents !== undefined ? t.amount_cents / 100 : undefined) ??
+              (t.amountCents !== undefined ? t.amountCents / 100 : 0);
+            const currency = isAlreadyHtg
+              ? "HTG"
+              : t.currency || t.currency_code || t.currencyCode || "HTG";
+            const date = toDateOnly(t.date || t.created_at);
+            const explicitRate = t.exchange_rate ?? t.exchangeRate;
+            const normalized =
+              normalizationContext && amt !== 0 && currency.toUpperCase() !== "HTG"
+                ? NormalizedAmountResolver.resolveToHTG(
+                    amt,
+                    currency,
+                    date,
+                    normalizationContext,
+                    "BRH",
+                    explicitRate
+                  )
+                : amt;
+            return s + normalized;
+          }, 0);
       }
       const benefitsCost = Math.round(commissions + allowances);
       const totalEmploymentCost = Math.round(monthlySalary + employerContributions);
 
       // Attendance & Contractual Hours Resolution (Zero 8-Hour Fallback)
-      const empHoursRes = resolveEmployeeContractualHours(emp, undefined, businessSettings);
+      const empContract = safeContracts.find((c) =>
+        empIdCandidates.has(String(c.employeeId || (c as any).employee_id || ""))
+      );
+      const empHoursRes = resolveEmployeeContractualHours(emp, empContract, businessSettings);
       const specificDays =
+        (empContract as any)?.workingDays ||
         (emp as any)?.workingDays ||
-        ((emp as any)?.workingDaysPerWeek
+        ((empContract as any)?.workingDaysPerWeek || (emp as any)?.workingDaysPerWeek
           ? undefined
-          : businessSettings?.workingDays);
+          : businessSettings?.workingDays || businessSettings?.attendanceRules?.workingDays);
       const totalExpectedDays =
         startDate && endDate && !empHoursRes.isIncompleteConfig && empHoursRes.dailyHours
           ? AnalyticsEngine.getEmployeeExpectedWorkingDays(
@@ -218,37 +430,48 @@ export class WorkforceProfitabilityEngine {
       const avgCostPerDay = totalExpectedDays > 0 ? Math.round(totalEmploymentCost / totalExpectedDays) : 0;
       const avgCostPerHour = expectedHours > 0 ? Math.round(totalEmploymentCost / expectedHours) : 0;
 
-      const workedDays = empAttendance.filter((a) => a.status === "NORMAL" || a.status === "LATE" || a.status === "OVERTIME").length;
-      const lateArrivals = empAttendance.filter((a) => a.status === "LATE").length;
-      const unauthorizedAbsences = empAttendance.filter((a) => a.status === "ABSENT").length;
-      const leaveDays = empAttendance.filter((a) => (a.status as string) === "LEAVE" || (a.status as string) === "VACATION").length;
+      const lateArrivals = empAttendance.filter((a) => {
+        const st = String(a.status || "").toUpperCase();
+        return st === "LATE" || st === "RETARD";
+      }).length;
+      const unauthorizedAbsences = empAttendance.filter(
+        (a) => String(a.status || "").toUpperCase() === "ABSENT"
+      ).length;
+      const leaveDays = empAttendance.filter((a) => {
+        const st = String(a.status || "").toUpperCase();
+        return st === "LEAVE" || st === "VACATION" || st === "ON_LEAVE" || st === "CONGE";
+      }).length;
+
       const getAttHours = (a: AttendanceRecord | any): number => {
         if (!a) return 0;
         const st = String(a.status || "").toUpperCase();
         if (st === "ABSENT" || st === "CANCELLED" || st === "VOID" || st === "REJECTED") {
           return 0;
         }
-        if (typeof a.realHours === "number" && !isNaN(a.realHours) && a.realHours > 0) return a.realHours;
-        if (typeof a.hoursWorked === "number" && !isNaN(a.hoursWorked) && a.hoursWorked > 0) return a.hoursWorked;
-        if (typeof a.hours_worked === "number" && !isNaN(a.hours_worked) && a.hours_worked > 0) return a.hours_worked;
-        if (typeof a.totalHours === "number" && !isNaN(a.totalHours) && a.totalHours > 0) return a.totalHours;
-        if (typeof a.workedHours === "number" && !isNaN(a.workedHours) && a.workedHours > 0) return a.workedHours;
-        if (typeof a.totalMinutes === "number" && !isNaN(a.totalMinutes) && a.totalMinutes > 0) return Number((a.totalMinutes / 60).toFixed(2));
+        const directHours = [a.realHours, a.hoursWorked, a.hours_worked, a.totalHours, a.workedHours];
+        for (const h of directHours) {
+          const num = typeof h === "number" ? h : typeof h === "string" && h.trim() !== "" ? Number(h) : NaN;
+          if (!isNaN(num) && num > 0) return Number(num.toFixed(2));
+        }
+        const directMinutes = [a.totalMinutes, a.worked_minutes, a.workedMinutes, a.durationMinutes, a.duration_minutes];
+        for (const m of directMinutes) {
+          const num = typeof m === "number" ? m : typeof m === "string" && m.trim() !== "" ? Number(m) : NaN;
+          if (!isNaN(num) && num > 0) return Number((num / 60).toFixed(2));
+        }
 
         const rawIn = a.checkIn || a.check_in || a.checkInTime || a.check_in_time;
         const rawOut = a.checkOut || a.check_out || a.checkOutTime || a.check_out_time;
 
         if (rawIn && rawOut) {
-          const dIn = new Date(rawIn);
-          const dOut = new Date(rawOut);
-          if (!isNaN(dIn.getTime()) && !isNaN(dOut.getTime()) && dOut > dIn) {
-            const diffMs = dOut.getTime() - dIn.getTime();
-            const hrs = diffMs / 3600000;
+          const dIn = extractTimestampDate(rawIn);
+          const dOut = extractTimestampDate(rawOut);
+          if (dIn && dOut && dOut > dIn) {
+            const hrs = (dOut.getTime() - dIn.getTime()) / 3600000;
             if (hrs > 0 && hrs <= 24) return Number(hrs.toFixed(2));
           }
 
-          const strIn = typeof rawIn === "string" ? rawIn.split("T").pop() || "" : "";
-          const strOut = typeof rawOut === "string" ? rawOut.split("T").pop() || "" : "";
+          const strIn = extractTimeOnlyStr(rawIn);
+          const strOut = extractTimeOnlyStr(rawOut);
           if (strIn.includes(":") && strOut.includes(":")) {
             const [h1, m1] = strIn.split(":").map(Number);
             const [h2, m2] = strOut.split(":").map(Number);
@@ -265,8 +488,19 @@ export class WorkforceProfitabilityEngine {
         return 0;
       };
       let workedHours = empAttendance.reduce((sum, a) => {
-        const status = a.status as string;
-        if (status === "ABSENT" || status === "LEAVE" || status === "VACATION") return sum;
+        const st = String(a.status || "").toUpperCase();
+        if (
+          st === "ABSENT" ||
+          st === "LEAVE" ||
+          st === "VACATION" ||
+          st === "ON_LEAVE" ||
+          st === "CONGE" ||
+          st === "CANCELLED" ||
+          st === "VOID" ||
+          st === "REJECTED"
+        ) {
+          return sum;
+        }
         return sum + getAttHours(a);
       }, 0);
 
@@ -274,11 +508,16 @@ export class WorkforceProfitabilityEngine {
       if (workedHours === 0 && payrollHours > 0) {
         workedHours = payrollHours;
       }
+      workedHours = parseFloat(workedHours.toFixed(1));
 
-      const overtimeHours = empAttendance.reduce((sum, a) => {
-        const baselineHours = typeof a.plannedHours === "number" && a.plannedHours > 0 ? a.plannedHours : (empHoursRes.dailyHours || 0);
+      const rawOvertimeHours = empAttendance.reduce((sum, a) => {
+        const baselineHours =
+          typeof a.plannedHours === "number" && a.plannedHours > 0
+            ? a.plannedHours
+            : empHoursRes.dailyHours || 0;
         return sum + Math.max(0, getAttHours(a) - baselineHours);
       }, 0);
+      const overtimeHours = parseFloat(rawOvertimeHours.toFixed(1));
 
       const attendanceRate = expectedHours > 0 ? Math.min(100, Math.round((workedHours / expectedHours) * 100)) : 0;
       const absenceRate = totalExpectedDays > 0 ? Math.min(100, Math.round((unauthorizedAbsences / totalExpectedDays) * 100)) : 0;
@@ -293,22 +532,58 @@ export class WorkforceProfitabilityEngine {
             typeUpper === "INCOME" ||
             typeUpper === "SALES" ||
             typeUpper === "REVENUE" ||
-            catUpper === "REVENUE" ||
-            catUpper === "SALES" ||
-            catUpper === "VENTES" ||
-            catUpper === "INCOME"
+            ((typeUpper === "" || typeUpper === "CREDIT") &&
+              (catUpper === "REVENUE" ||
+                catUpper === "SALES" ||
+                catUpper === "VENTES" ||
+                catUpper === "INCOME"))
           );
         })
         .reduce((sum, t: any) => {
           const isAlreadyHtg = t.amount_htg !== undefined || t.amountHtg !== undefined;
-          const amt = t.amount_htg ?? t.amountHtg ?? t.amount ?? 0;
-          const currency = isAlreadyHtg ? "HTG" : (t.currency || t.currency_code || t.currencyCode || "HTG");
+          const amt =
+            t.amount_htg ??
+            t.amountHtg ??
+            t.amount ??
+            (t.amount_cents !== undefined ? t.amount_cents / 100 : undefined) ??
+            (t.amountCents !== undefined ? t.amountCents / 100 : 0);
+          const currency = isAlreadyHtg
+            ? "HTG"
+            : t.currency || t.currency_code || t.currencyCode || "HTG";
           const date = toDateOnly(t.date || t.created_at);
-          const normalized = normalizationContext && amt !== 0
-            ? NormalizedAmountResolver.resolveToHTG(amt, currency, date, normalizationContext)
-            : amt;
+          const explicitRate = t.exchange_rate ?? t.exchangeRate;
+          const normalized =
+            normalizationContext && amt !== 0 && currency.toUpperCase() !== "HTG"
+              ? NormalizedAmountResolver.resolveToHTG(
+                  amt,
+                  currency,
+                  date,
+                  normalizationContext,
+                  "BRH",
+                  explicitRate
+                )
+              : amt;
           return sum + normalized;
         }, 0);
+
+      const salesFromActivities = empActivities.reduce((sum, a: any) => {
+        const isAlreadyHtg = a.sales_amount_htg !== undefined;
+        const amt = a.sales_amount_htg ?? a.sales_amount ?? a.salesAmount ?? 0;
+        const currency = isAlreadyHtg ? "HTG" : a.currency || a.currency_code || a.currencyCode || "HTG";
+        const date = toDateOnly(a.date || a.created_at);
+        const normalized =
+          normalizationContext && amt !== 0 && currency.toUpperCase() !== "HTG"
+            ? NormalizedAmountResolver.resolveToHTG(amt, currency, date, normalizationContext)
+            : amt;
+        return sum + normalized;
+      }, 0);
+
+      const hasActivity =
+        empAttendance.length > 0 ||
+        empTxs.length > 0 ||
+        activeEmpPayrolls.length > 0 ||
+        empActivities.length > 0 ||
+        workedHours > 0;
 
       const transactionsProcessed = empTxs.length;
       const invoicesProcessed = empTxs.filter((t) => t.type === "INCOME" || t.type === "EXPENSE").length;
@@ -318,20 +593,20 @@ export class WorkforceProfitabilityEngine {
       const projectsCompleted = 0;
       const unitsProduced = 0;
 
-      // Revenue Generation Logic (Direct Sales or Payroll-attributed Sales)
-      let revenueGenerated = Math.max(salesGenerated, salesFromPayroll);
+      // Revenue Generation Logic (Direct Sales, Payroll-attributed Sales, or Department Activities)
+      const revenueGenerated = Math.max(salesGenerated, salesFromPayroll, salesFromActivities);
 
       const grossProfitGenerated = revenueGenerated - totalEmploymentCost;
 
       // Efficiency Metrics
       const revenuePerHour = workedHours > 0 ? Math.round(revenueGenerated / workedHours) : 0;
       const revenuePerDay = totalExpectedDays > 0 ? Math.round(revenueGenerated / totalExpectedDays) : 0;
-      const revenuePerPayrollDollar = Number((revenueGenerated / (totalEmploymentCost || 1)).toFixed(2));
+      const revenuePerPayrollDollar = totalEmploymentCost > 0 ? Number((revenueGenerated / totalEmploymentCost).toFixed(2)) : 0;
       const costPerOutput = Math.round(totalEmploymentCost / (transactionsProcessed || 1));
-      const outputPerHour = Number(((transactionsProcessed || 1) / (workedHours || 1)).toFixed(2));
+      const outputPerHour = workedHours > 0 ? Number((transactionsProcessed / workedHours).toFixed(2)) : 0;
 
       const productivityScore = hasActivity && expectedHours > 0 ? Math.max(0, Math.min(100, Math.round((workedHours / expectedHours) * 100 - lateArrivals * 2))) : 0;
-      const efficiencyScore = hasActivity ? Math.max(0, Math.min(100, Math.round((revenuePerPayrollDollar / 3) * 100))) : 0;
+      const efficiencyScore = hasActivity && totalEmploymentCost > 0 ? Math.max(0, Math.min(100, Math.round((revenuePerPayrollDollar / 3) * 100))) : 0;
       const performanceScore = hasActivity ? Math.round((productivityScore + efficiencyScore + attendanceRate) / 3) : 0;
       const utilizationRate = expectedHours > 0 ? Math.round((workedHours / expectedHours) * 100) : 0;
 
@@ -342,7 +617,7 @@ export class WorkforceProfitabilityEngine {
       const roi = hasActivity && employeeCost > 0 ? Math.round(((employeeRevenue - employeeCost) / employeeCost) * 100) : 0;
       const profitContribution = employeeGrossMargin;
       const netValueCreated = employeeGrossMargin;
-      const profitabilityIndex = Number((employeeRevenue / (employeeCost || 1)).toFixed(2));
+      const profitabilityIndex = employeeCost > 0 ? Number((employeeRevenue / employeeCost).toFixed(2)) : 0;
 
       let profitabilityLabel: "Excellent" | "Good" | "Needs Attention" | "Critical" = "Needs Attention";
       if (roi >= 120) profitabilityLabel = "Excellent";
@@ -351,12 +626,6 @@ export class WorkforceProfitabilityEngine {
       else profitabilityLabel = "Critical";
 
       // DEF-9B-09: Executive Operational Performance Heuristic (Score 0-100).
-      // This is an internal operational heuristic, NOT an audited actuarial or financial credit index.
-      // Component factor weights:
-      // 1. Attendance Rate: 25% (0-100% attendance rate * 0.25)
-      // 2. Productivity Score: 25% (0-100 commercial volume score * 0.25)
-      // 3. Profitability Component: 25% (ROI scaled against a 200% benchmark * 0.25)
-      // 4. Compliance / Punctuality: 25% (Base 100 minus 5pts/late and 15pts/unauthorized absence * 0.25)
       const attendanceComponent = attendanceRate * 0.25;
       const productivityComponent = productivityScore * 0.25;
       const profitabilityComponent = Math.min(100, Math.max(0, (roi / 200) * 100)) * 0.25;
@@ -476,7 +745,7 @@ export class WorkforceProfitabilityEngine {
           attendanceScore: attendanceRate,
           performanceScore,
           productivityScore,
-          profitabilityScore: Math.min(100, Math.round((roi / 200) * 100)),
+          profitabilityScore: Math.min(100, Math.max(0, Math.round((roi / 200) * 100))),
           complianceScore: Math.max(0, 100 - lateArrivals * 5 - unauthorizedAbsences * 15),
           qualityScore: 92,
         },

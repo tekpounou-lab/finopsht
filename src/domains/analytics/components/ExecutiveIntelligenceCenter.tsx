@@ -1,7 +1,12 @@
 import React from "react";
-import { ExecutiveIntelligenceCenter as ExecutiveIntelligenceCenterImpl } from "../../../components/executive/ExecutiveIntelligenceCenter";
+import {
+  ExecutiveIntelligenceCenter as ExecutiveIntelligenceCenterImpl,
+  type ExecutiveIntelligenceCenterProps,
+} from "../../../components/executive/ExecutiveIntelligenceCenter";
 
-export const ExecutiveIntelligenceCenter: React.FC<{ usdToHtgRate?: number }> = (props) => {
+export type { ExecutiveIntelligenceCenterProps };
+
+export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterProps> = (props) => {
   return <ExecutiveIntelligenceCenterImpl {...props} />;
 };
 

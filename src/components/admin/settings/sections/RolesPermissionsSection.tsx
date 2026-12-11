@@ -2,6 +2,7 @@ import React, { useState, useMemo } from "react";
 import { 
   Users, 
   Shield, 
+  ShieldAlert,
   Plus, 
   Layers, 
   Sliders, 
@@ -15,7 +16,9 @@ import {
 } from "lucide-react";
 import { useBusinessContext } from "../../../../contexts/BusinessContext";
 import { useBusinessAdmin } from "../../../../hooks/useBusinessAdmin";
+import { useOptionalAuth } from "../../../../hooks/useAuth";
 import { PermissionService } from "../../../../services/PermissionService";
+import { Role } from "../../../../types";
 import { ERP_MODULES, AVAILABLE_PERMISSIONS, STANDARD_ROLE_METADATA, RolePreset } from "./roles/types";
 import { RoleModuleMatrixGrid } from "./roles/RoleModuleMatrixGrid";
 import { RoleDetailConfig } from "./roles/RoleDetailConfig";
@@ -39,9 +42,18 @@ const DEFAULT_CORE_ROLES = [
 ];
 const PROTECTED_ROLES = new Set(DEFAULT_CORE_ROLES);
 
-export default function RolesPermissionsSection() {
+export interface RolesPermissionsSectionProps {
+  currentRole?: Role;
+}
+
+export default function RolesPermissionsSection({ currentRole }: RolesPermissionsSectionProps = {}) {
   const { roles: contextRoles, permissionMatrix: ctxPermMatrix, roleModuleMatrix: ctxRoleModMatrix, businessSettings } = useBusinessContext();
   const { updateSettings, loading } = useBusinessAdmin();
+  const optionalAuth = useOptionalAuth();
+  const effectiveActorRole = String(
+    currentRole || optionalAuth?.role || PermissionService.getRole() || ""
+  ).toUpperCase();
+  const isSuperAdmin = effectiveActorRole === "SUPER_ADMIN";
 
   // Tab State: matrix | detail | simulator
   const [activeTab, setActiveTab] = useState<"matrix" | "detail" | "simulator">("matrix");
@@ -113,6 +125,10 @@ export default function RolesPermissionsSection() {
 
   // Handler: Toggle single module for a role
   const handleToggleModule = (role: string, moduleId: string) => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     if (role === "SUPER_ADMIN" || role === "OWNER") return;
 
     const mod = ERP_MODULES.find(m => m.id === moduleId);
@@ -145,6 +161,10 @@ export default function RolesPermissionsSection() {
 
   // Handler: Bulk set modules for a role
   const handleBulkSetRoleModules = (role: string, moduleIds: string[], enable: boolean) => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     if (role === "SUPER_ADMIN" || role === "OWNER") return;
 
     // Filter out platform-exclusive modules
@@ -170,6 +190,10 @@ export default function RolesPermissionsSection() {
 
   // Handler: Toggle granular capability
   const handleTogglePermission = (role: string, permId: string) => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     if (role === "SUPER_ADMIN" || role === "OWNER") return;
 
     setLocalPermissionMatrix(prev => {
@@ -189,6 +213,10 @@ export default function RolesPermissionsSection() {
 
   // Handler: Apply preset
   const handleApplyPreset = (role: string, preset: RolePreset) => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     if (role === "SUPER_ADMIN" || role === "OWNER") return;
 
     // Apply module configuration
@@ -214,6 +242,10 @@ export default function RolesPermissionsSection() {
 
   // Handler: Duplicate role
   const handleDuplicateRole = (role: string) => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     const copyId = `${role}_COPY`;
     const roleModConfig = localRoleModuleMatrix[role] || {};
     const rolePerms = localPermissionMatrix[role] || [];
@@ -246,6 +278,10 @@ export default function RolesPermissionsSection() {
     initialModules: string[],
     templateRole?: string
   ) => {
+    if (!isSuperAdmin) {
+      showToast("Seul le Super Administrateur peut créer des rôles.", "error");
+      return;
+    }
     const normalizedId = String(roleId || "").trim().toUpperCase();
     if (!normalizedId || PROTECTED_ROLES.has(normalizedId)) {
       showToast(`Impossible de créer ou écraser le rôle protégé "${normalizedId || roleId}".`, "error");
@@ -301,6 +337,11 @@ export default function RolesPermissionsSection() {
 
   // Handler: Delete custom role
   const handleDeleteRole = async () => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      setConfirmDelete(null);
+      return;
+    }
     if (!confirmDelete) return;
 
     const target = confirmDelete;
@@ -336,6 +377,10 @@ export default function RolesPermissionsSection() {
 
   // Handler: Save All Settings
   const handleSaveAll = async () => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     try {
       await updateSettings({
         roleModuleMatrix: localRoleModuleMatrix,
@@ -353,6 +398,10 @@ export default function RolesPermissionsSection() {
 
   // Reset to default recommendations
   const handleResetToDefaults = () => {
+    if (!isSuperAdmin) {
+      showToast("Action réservée exclusivement au Super Administrateur.", "error");
+      return;
+    }
     const defaultMatrix: Record<string, Record<string, boolean>> = {};
     DEFAULT_CORE_ROLES.forEach(r => {
       defaultMatrix[r] = {};
@@ -370,6 +419,30 @@ export default function RolesPermissionsSection() {
     setHasUnsavedChanges(true);
     showToast("Matrice réinitialisée aux profils métiers recommandés.");
   };
+
+  if (!isSuperAdmin) {
+    return (
+      <div
+        id="roles-permissions-restricted-notice"
+        data-testid="roles-superadmin-only-denied"
+        role="alert"
+        className="p-8 bg-slate-900/80 border border-amber-500/30 rounded-3xl text-center space-y-4 max-w-xl mx-auto my-8"
+      >
+        <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+          <ShieldAlert className="w-7 h-7" />
+        </div>
+        <div className="space-y-1.5">
+          <h3 className="text-lg font-bold text-slate-100">Accès Réservé au Super Admin</h3>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            La création et la gestion des rôles sont strictement réservées au Super Administrateur de la plateforme.
+          </p>
+        </div>
+        <div className="inline-block px-3 py-1 bg-slate-800 border border-slate-700 rounded-lg text-xs font-mono text-cyan-400">
+          Rôle requis : SUPER_ADMIN
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 relative" id="roles-permissions-management-center">
@@ -458,9 +531,9 @@ export default function RolesPermissionsSection() {
             <span className="text-[10px] px-2 py-0.5 bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 rounded-full font-mono">Multi-Tenant Sécurisé</span>
           </h4>
           <p className="text-slate-400 leading-relaxed text-[11px]">
-            <strong className="text-slate-200">Super Administrateur :</strong> Gouvernance et supervision globale de tous les tenants et de l'infrastructure SRE.
+            <strong className="text-slate-200">Super Administrateur :</strong> Gouvernance et supervision globale de tous les tenants, création de rôles personnalisés et cloisonnement RBAC.
             <br />
-            <strong className="text-slate-200">Propriétaire d'Entreprise :</strong> Contrôle souverain sur votre organisation. Vous déléguez manuellement l'accès à chaque module (RH, Paie, Finances, Présences) aux rôles de vos collaborateurs en cochant ou décochant les fonctionnalités ci-dessous. Vos employés accèdent strictement à leur périmètre autorisé.
+            <strong className="text-slate-200">Propriétaire d'Entreprise :</strong> Gère l'attribution des modules actifs aux rôles existants de son organisation depuis l'onglet Modules &amp; Habilitations.
           </p>
         </div>
       </div>
@@ -540,7 +613,7 @@ export default function RolesPermissionsSection() {
       )}
 
       {/* Modal: Create Custom Role */}
-      {showCreateModal && (
+      {showCreateModal && isSuperAdmin && (
         <CreateRoleModal
           existingRoles={effectiveRoles}
           onClose={() => setShowCreateModal(false)}

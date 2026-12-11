@@ -1,9 +1,9 @@
 import React, { useState, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
-import { useAnalytics } from "../context/AnalyticsContext";
+import { useOptionalAnalytics } from "../context/AnalyticsContext";
 import { useExecutiveFilters } from "../context/ExecutiveFilterContext";
-import { useBusinessContext } from "../../../contexts/BusinessContext";
+import { useOptionalBusinessContext } from "../../../contexts/BusinessContext";
 import { useI18n } from "../../../i18n";
 import {
   Users,
@@ -65,18 +65,33 @@ import {
 } from "../../../types";
 import { WorkforceRepository } from "../../../repositories/WorkforceRepository";
 import { WorkforceProfitabilityDashboard } from "./WorkforceProfitabilityDashboard";
+import { AnalyticsSnapshot } from "../types";
 import { toast } from "sonner";
 
-export const WorkforceIntelligenceFramework: React.FC = () => {
-  const { snapshot, transactions, employees, contracts, attendanceLogs } = useAnalytics();
-  const { 
-    business, 
-    branches, 
-    departments,
-    compensationModels,
-    payrollPolicies,
-    roleProfiles
-  } = useBusinessContext();
+export interface WorkforceIntelligenceFrameworkProps {
+  snapshotOverride?: AnalyticsSnapshot | null;
+  usdToHtgRate?: number;
+  initialSubTab?: "employee_perf" | "department_perf" | "analytics" | "compensation" | "policies" | "kpis" | "scoring" | "advisor";
+}
+
+export const WorkforceIntelligenceFramework: React.FC<WorkforceIntelligenceFrameworkProps> = ({
+  snapshotOverride,
+  usdToHtgRate,
+  initialSubTab = "employee_perf",
+}) => {
+  const analyticsCtx = useOptionalAnalytics();
+  const snapshot = snapshotOverride !== undefined ? snapshotOverride : (analyticsCtx?.snapshot ?? null);
+  const transactions = analyticsCtx?.transactions ?? [];
+  const employees = analyticsCtx?.employees ?? [];
+  const contracts = analyticsCtx?.contracts ?? [];
+  const attendanceLogs = analyticsCtx?.attendanceLogs ?? [];
+  const businessCtx = useOptionalBusinessContext();
+  const business = businessCtx?.business ?? null;
+  const branches = businessCtx?.branches ?? [];
+  const departments = businessCtx?.departments ?? [];
+  const compensationModels = businessCtx?.compensationModels ?? [];
+  const payrollPolicies = businessCtx?.payrollPolicies ?? [];
+  const roleProfiles = businessCtx?.roleProfiles ?? [];
   const { filters } = useExecutiveFilters();
   const { language } = useI18n();
 
@@ -100,7 +115,7 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
   // Navigation Tab within the Workforce Intelligence Framework
   const [activeSubTab, setActiveSubTab] = useState<
     "employee_perf" | "department_perf" | "analytics" | "compensation" | "policies" | "kpis" | "scoring" | "advisor"
-  >("employee_perf");
+  >(initialSubTab);
 
   // Selection state for drilldown views
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string | null>(null);
@@ -251,9 +266,6 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
     roleKpiScore: 30 // KPIs catalog score average
   });
 
-  // Timeframe selector for ranking
-  const [rankingTimeframe, setRankingTimeframe] = useState<"fortnight" | "month" | "quarter" | "year">("month");
-
   // Excel Table Filter & Sort States for Leaderboard
   type LeaderboardSortCol = "rank" | "displayName" | "role" | "simulatedHours" | "payrollTotal" | "globalScore";
   const [activityFilter, setActivityFilter] = useState<"ACTIVE_ONLY" | "ALL" | "INACTIVE_ONLY">("ACTIVE_ONLY");
@@ -271,31 +283,38 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
   const [aiAdvisorResponse, setAiAdvisorResponse] = useState<string | null>(null);
 
   // Currency utility helper
-  const activeCurrency = filters.currency || "HTG";
+  const activeCurrency = filters.currency === "USD" ? "USD" : "HTG";
+  const effectiveUsdRate =
+    typeof usdToHtgRate === "number" && Number.isFinite(usdToHtgRate) && usdToHtgRate > 0 ? usdToHtgRate : 135;
   const convertAmount = (amountHtg: number) => {
-    return activeCurrency === "USD" ? amountHtg / 135 : amountHtg;
+    return activeCurrency === "USD" ? amountHtg / effectiveUsdRate : amountHtg;
   };
   const currencySymbol = activeCurrency === "USD" ? "$" : "HTG";
+  const formatCurrency = (amountHtg: number) => {
+    const val = convertAmount(amountHtg);
+    const absVal = Math.abs(val);
+    if (activeCurrency === "USD" && absVal > 0 && absVal < 10) {
+      return `${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currencySymbol}`;
+    }
+    return `${Math.round(val).toLocaleString()} ${currencySymbol}`;
+  };
 
-  // Dynamic system evaluation logic with timeframe scaling
+  // Real SSOT employee evaluation data from active period snapshot (zero synthetic multipliers)
   const computedEmployeesData = useMemo(() => {
     const wfData = snapshot?.workforceProfitability;
     if (!wfData) return [];
 
-    let timeframeMultiplier = 1.0;
-    if (rankingTimeframe === "fortnight") timeframeMultiplier = 0.5;
-    else if (rankingTimeframe === "quarter") timeframeMultiplier = 3.0;
-    else if (rankingTimeframe === "year") timeframeMultiplier = 12.0;
+    return wfData.employees.map((emp) => {
+      const workedHours = Number((emp.attendance.workedHours || 0).toFixed(1));
+      const expectedHours = Number((emp.attendance.expectedHours || 0).toFixed(1));
+      const attendanceRate = emp.attendance.attendanceRate || 0;
+      const monthlySalary = Math.round(emp.financial.monthlySalary || 0);
+      const employerContributions = Math.round(emp.financial.employerContributions || 0);
+      const totalCost = Math.round(emp.financial.totalEmploymentCost || 0);
+      const benefitsCost = Math.round(emp.financial.benefitsCost || 0);
+      const revenue = Math.round(emp.profitability.employeeRevenue || 0);
 
-    return wfData.employees.map(emp => {
-      const scaledWorkedHours = Math.round(emp.attendance.workedHours * timeframeMultiplier);
-      const scaledMonthlySalary = Math.round(emp.financial.monthlySalary * timeframeMultiplier);
-      const scaledTotalCost = Math.round(emp.financial.totalEmploymentCost * timeframeMultiplier);
-      const scaledBenefits = Math.round(emp.financial.benefitsCost * timeframeMultiplier);
-      const scaledRevenue = Math.round(emp.profitability.employeeRevenue * timeframeMultiplier);
-      
-      const hasWorked = scaledWorkedHours > 0 || scaledRevenue > 0 || scaledTotalCost > 0;
-      // Inactive / unworked employees receive score 0 or flagged
+      const hasWorked = workedHours > 0 || revenue > 0 || totalCost > 0;
       const globalScore = hasWorked ? emp.healthScore.score : 0;
 
       return {
@@ -304,41 +323,51 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
         role: emp.role,
         branch: emp.branchName,
         department: emp.departmentName,
-        commissionsHtg: scaledBenefits,
+        commissionsHtg: benefitsCost,
         attendanceScore: emp.healthScore.attendanceScore,
         financialScore: emp.healthScore.profitabilityScore,
         kpiAvgScore: emp.healthScore.productivityScore,
-        globalScore: globalScore,
+        complianceScore: emp.healthScore.complianceScore,
+        globalScore,
         rawScore: emp.healthScore.score,
-        simulatedHours: scaledWorkedHours,
-        hasWorked: hasWorked,
+        simulatedHours: workedHours,
+        workedHours,
+        expectedHours,
+        attendanceRate,
+        overtimeHours: emp.attendance.overtimeHours || 0,
+        hasWorked,
         latenessCount: emp.attendance.lateArrivals,
         absencesCount: emp.attendance.leaveDays + emp.attendance.unauthorizedAbsences,
-        compensationModel: { 
-          employeeId: emp.employeeId, 
-          business_id: wfData.businessId, 
-          type: "HYBRID", 
-          baseSalaryHtg: scaledMonthlySalary, 
-          hourlyRateHtg: emp.financial.avgCostPerHour, 
-          commissionRate: 10, 
-          revenuePercentage: 5 
+        unauthorizedAbsences: emp.attendance.unauthorizedAbsences,
+        leaveDays: emp.attendance.leaveDays,
+        revenueHtg: revenue,
+        roi: emp.profitability.roi,
+        compensationModel: {
+          employeeId: emp.employeeId,
+          business_id: wfData.businessId,
+          type: "HYBRID",
+          baseSalaryHtg: monthlySalary,
+          hourlyRateHtg: emp.financial.avgCostPerHour,
+          commissionRate: 0,
+          revenuePercentage: 0,
         },
-        applicablePolicy: { 
-          expectedHours: Math.round(emp.attendance.expectedHours * timeframeMultiplier), 
-          lateDeductionHtg: 0, 
-          absenceDeductionHtg: 0 
+        applicablePolicy: {
+          expectedHours,
+          lateDeductionHtg: 0,
+          absenceDeductionHtg: 0,
         },
-        simulatedPayrollHtg: { 
-          base: scaledMonthlySalary, 
-          overtime: 0, 
-          commission: scaledBenefits, 
-          deductions: 0, 
-          net: scaledTotalCost 
+        simulatedPayrollHtg: {
+          base: monthlySalary,
+          employerContributions,
+          overtime: 0,
+          commission: benefitsCost,
+          deductions: 0,
+          net: totalCost,
         },
-        trendData: emp.productivityTrend.map(t => ({ name: t.date, score: t.score, billing: scaledRevenue }))
+        trendData: emp.productivityTrend.map((t) => ({ name: t.date, score: t.score, billing: revenue })),
       };
     });
-  }, [snapshot, rankingTimeframe]);
+  }, [snapshot]);
 
   const handleLeaderboardSort = (col: LeaderboardSortCol) => {
     if (sortColumn === col) {
@@ -589,14 +618,22 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
         {/* SUB-TAB: EMPLOYEE PERFORMANCE */}
         {activeSubTab === "employee_perf" && (
           <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}>
-            <WorkforceProfitabilityDashboard initialTab="employee" />
+            <WorkforceProfitabilityDashboard
+              initialTab="employee"
+              snapshotOverride={snapshot}
+              usdToHtgRate={effectiveUsdRate}
+            />
           </motion.div>
         )}
 
         {/* SUB-TAB: DEPARTMENT PERFORMANCE */}
         {activeSubTab === "department_perf" && (
           <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}>
-            <WorkforceProfitabilityDashboard initialTab="department" />
+            <WorkforceProfitabilityDashboard
+              initialTab="department"
+              snapshotOverride={snapshot}
+              usdToHtgRate={effectiveUsdRate}
+            />
           </motion.div>
         )}
 
@@ -668,24 +705,16 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                     </p>
                   </div>
 
-                  {/* Timeframe controls */}
-                  <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded border border-slate-800">
-                    {[
-                      { id: "fortnight", label: isFr ? "Quinzaine" : "Kenz jou" },
-                      { id: "month", label: isFr ? "Mois" : "Mwa" },
-                      { id: "quarter", label: isFr ? "Trimestre" : "Trimès" },
-                      { id: "year", label: isFr ? "Année" : "Ane" }
-                    ].map((tf) => (
-                      <button
-                        key={tf.id}
-                        onClick={() => setRankingTimeframe(tf.id as any)}
-                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer transition ${
-                          rankingTimeframe === tf.id ? "bg-cyan-600 text-slate-950" : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        {tf.label}
-                      </button>
-                    ))}
+                  {/* Active SSOT period badge (no synthetic multiplier) */}
+                  <div className="flex items-center gap-1.5 bg-slate-900 px-2.5 py-1 rounded border border-slate-800 text-[10px] font-mono text-cyan-300">
+                    <Clock className="w-3 h-3 text-cyan-400" />
+                    <span>
+                      {snapshot?.customRange?.startDate && snapshot?.customRange?.endDate
+                        ? `${snapshot.customRange.startDate} → ${snapshot.customRange.endDate}`
+                        : isFr
+                        ? "Période active (SSOT)"
+                        : "Peryòd aktif"}
+                    </span>
                   </div>
                 </div>
 
@@ -713,9 +742,9 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                     onChange={(e) => setActivityFilter(e.target.value as any)}
                     className="bg-slate-950 border border-slate-800 text-slate-300 text-[11px] font-mono py-1 px-2 rounded outline-none focus:border-cyan-500/50 cursor-pointer"
                   >
-                    <option value="ACTIVE_ONLY">Actifs (&gt;0h)</option>
+                    <option value="ACTIVE_ONLY">Actifs (données &gt; 0)</option>
                     <option value="ALL">Tous les agents</option>
-                    <option value="INACTIVE_ONLY">Non travaillés (0h)</option>
+                    <option value="INACTIVE_ONLY">Sans activité</option>
                   </select>
 
                   {/* Score Filter */}
@@ -825,34 +854,55 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                                 {index > 2 && index + 1}
                               </td>
                               <td className="py-2.5 px-2 font-semibold text-slate-200">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <span>{emp.displayName}</span>
                                   {!emp.hasWorked && (
                                     <span className="text-[9px] bg-slate-800 text-slate-400 px-1.5 py-0.2 rounded font-mono font-normal">
-                                      Inactif 0h
+                                      Inactif
                                     </span>
                                   )}
                                 </div>
                               </td>
-                              <td className="py-2.5 px-2 text-slate-500 text-[10.5px]">
-                                {emp.role}
+                              <td className="py-2.5 px-2 text-slate-400 text-[10.5px]">
+                                <div className="font-medium text-slate-300">{emp.role}</div>
+                                <div className="text-[9px] text-slate-500 font-mono truncate max-w-[140px]">
+                                  {emp.department}
+                                </div>
                               </td>
                               <td className="py-2.5 px-2 text-center font-mono font-medium">
-                                <span className={emp.simulatedHours === 0 ? "text-slate-600" : "text-slate-200"}>
-                                  {emp.simulatedHours}h
-                                </span>
+                                <div className={emp.workedHours === 0 ? "text-slate-500" : "text-slate-200"}>
+                                  {emp.workedHours}h
+                                </div>
+                                <div className="text-[9px] text-slate-500">
+                                  {emp.expectedHours > 0
+                                    ? `${emp.attendanceRate}% / ${emp.expectedHours}h`
+                                    : "Horaire N/D"}
+                                </div>
                               </td>
-                              <td className="py-2.5 px-2 text-right font-mono font-bold text-emerald-400">
-                                {convertAmount(emp.simulatedPayrollHtg.net).toLocaleString()} {currencySymbol}
+                              <td className="py-2.5 px-2 text-right font-mono">
+                                <div className="font-bold text-emerald-400">
+                                  {formatCurrency(emp.simulatedPayrollHtg.net)}
+                                </div>
+                                {(emp.simulatedPayrollHtg.base > 0 || emp.simulatedPayrollHtg.employerContributions > 0) && (
+                                  <div className="text-[9px] text-slate-500">
+                                    Brut {formatCurrency(emp.simulatedPayrollHtg.base)}
+                                    {emp.simulatedPayrollHtg.employerContributions > 0
+                                      ? ` + Chg ${formatCurrency(emp.simulatedPayrollHtg.employerContributions)}`
+                                      : ""}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-2.5 px-3 text-right">
                                 {emp.hasWorked ? (
-                                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-extrabold ${getScoreColor(emp.globalScore)}`}>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-extrabold ${getScoreColor(emp.globalScore)}`}
+                                    title={`Assiduité ${emp.attendanceScore} • Prod ${emp.kpiAvgScore} • ROI ${emp.financialScore} • Conf ${emp.complianceScore}`}
+                                  >
                                     {emp.globalScore} / 100
                                   </span>
                                 ) : (
                                   <span className="text-[10px] font-mono text-slate-500 bg-slate-900 border border-slate-800 px-1.5 py-0.5 rounded">
-                                    N/A (0h)
+                                    N/D
                                   </span>
                                 )}
                               </td>
@@ -920,14 +970,16 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                         <div className="mt-4 grid grid-cols-3 gap-2">
                           <div className="bg-slate-900/60 p-2 rounded text-center">
                             <span className="text-[8px] text-slate-500 uppercase block font-mono">Assiduité</span>
-                            <span className="text-xs font-black text-cyan-400 font-mono">{activeEmployeeDrilldown.attendanceScore}%</span>
+                            <span className="text-xs font-black text-cyan-400 font-mono">
+                              {activeEmployeeDrilldown.expectedHours > 0 ? `${activeEmployeeDrilldown.attendanceScore}%` : "N/D"}
+                            </span>
                           </div>
                           <div className="bg-slate-900/60 p-2 rounded text-center">
-                            <span className="text-[8px] text-slate-500 uppercase block font-mono">Recettes/Com.</span>
+                            <span className="text-[8px] text-slate-500 uppercase block font-mono">Rentabilité</span>
                             <span className="text-xs font-black text-emerald-400 font-mono">{activeEmployeeDrilldown.financialScore}%</span>
                           </div>
                           <div className="bg-slate-900/60 p-2 rounded text-center">
-                            <span className="text-[8px] text-slate-500 uppercase block font-mono">Métier KPIs</span>
+                            <span className="text-[8px] text-slate-500 uppercase block font-mono">Productivité</span>
                             <span className="text-xs font-black text-purple-400 font-mono">{activeEmployeeDrilldown.kpiAvgScore}%</span>
                           </div>
                         </div>
@@ -935,13 +987,13 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                         {/* Behavior anomalies list */}
                         <div className="mt-4 space-y-1.5">
                           <span className="text-[9.5px] uppercase font-bold tracking-wider text-slate-400 block font-mono">Alertes de Conformité</span>
-                          {activeEmployeeDrilldown.latenessCount > 0 ? (
+                          {activeEmployeeDrilldown.latenessCount > 0 || activeEmployeeDrilldown.unauthorizedAbsences > 0 ? (
                             <div className="p-2 bg-rose-950/20 border border-rose-900/40 text-rose-300 text-[10px] rounded flex items-start gap-1.5">
                               <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                               <p>
-                                {isFr 
-                                  ? `${activeEmployeeDrilldown.latenessCount} retards enregistrés. Pénalités de ${convertAmount(activeEmployeeDrilldown.simulatedPayrollHtg.deductions).toLocaleString()} ${currencySymbol} imputées.`
-                                  : `${activeEmployeeDrilldown.latenessCount} reta pou mwa sa a.`
+                                {isFr
+                                  ? `${activeEmployeeDrilldown.latenessCount} retard(s) et ${activeEmployeeDrilldown.unauthorizedAbsences} absence(s) non justifiée(s) enregistrés sur la période.`
+                                  : `${activeEmployeeDrilldown.latenessCount} reta ak ${activeEmployeeDrilldown.unauthorizedAbsences} absans pou peryòd la.`
                                 }
                               </p>
                             </div>
@@ -954,37 +1006,32 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Simulated Payroll breakdown footer */}
+                      {/* Real Payroll breakdown footer */}
                       <div className="pt-3 border-t border-slate-900 mt-auto bg-slate-900/40 p-3 rounded-lg border border-slate-850">
-                        <span className="text-[8.5px] uppercase font-bold tracking-wider text-slate-400 block font-mono mb-2">Simulation Paie en Direct</span>
+                        <span className="text-[8.5px] uppercase font-bold tracking-wider text-slate-400 block font-mono mb-2">
+                          {isFr ? "Détail Coût & Paie Réels (Période)" : "Detay Salè Reyèl"}
+                        </span>
                         <div className="grid grid-cols-2 gap-y-1.5 text-[10.5px] text-slate-350">
-                          <div>{isFr ? "Base calculée :" : "Baz salè :"}</div>
-                          <div className="text-right font-mono font-medium">{convertAmount(activeEmployeeDrilldown.simulatedPayrollHtg.base).toLocaleString()} {currencySymbol}</div>
-                          
-                          {activeEmployeeDrilldown.simulatedPayrollHtg.overtime > 0 && (
+                          <div>{isFr ? "Salaire brut :" : "Baz salè :"}</div>
+                          <div className="text-right font-mono font-medium">{formatCurrency(activeEmployeeDrilldown.simulatedPayrollHtg.base)}</div>
+
+                          {activeEmployeeDrilldown.simulatedPayrollHtg.employerContributions > 0 && (
                             <>
-                              <div>{isFr ? "Heures Supp. (OT) :" : "Èdtan Anplis :"}</div>
-                              <div className="text-right font-mono text-emerald-400">+{convertAmount(activeEmployeeDrilldown.simulatedPayrollHtg.overtime).toLocaleString()} {currencySymbol}</div>
+                              <div>{isFr ? "Charges patronales :" : "Chaj patwonal :"}</div>
+                              <div className="text-right font-mono text-rose-400">+{formatCurrency(activeEmployeeDrilldown.simulatedPayrollHtg.employerContributions)}</div>
                             </>
                           )}
 
                           {activeEmployeeDrilldown.simulatedPayrollHtg.commission > 0 && (
                             <>
-                              <div>{isFr ? "Commissions :" : "Komisyon :"}</div>
-                              <div className="text-right font-mono text-emerald-400">+{convertAmount(activeEmployeeDrilldown.simulatedPayrollHtg.commission).toLocaleString()} {currencySymbol}</div>
+                              <div>{isFr ? "Commissions / Primes :" : "Komisyon :"}</div>
+                              <div className="text-right font-mono text-emerald-400">+{formatCurrency(activeEmployeeDrilldown.simulatedPayrollHtg.commission)}</div>
                             </>
                           )}
 
-                          {activeEmployeeDrilldown.simulatedPayrollHtg.deductions > 0 && (
-                            <>
-                              <div>Deductions (L/A) :</div>
-                              <div className="text-right font-mono text-rose-400">-{convertAmount(activeEmployeeDrilldown.simulatedPayrollHtg.deductions).toLocaleString()} {currencySymbol}</div>
-                            </>
-                          )}
-
-                          <div className="border-t border-slate-800 pt-1.5 font-bold text-slate-100">{isFr ? "Rémunération Nette :" : "Sòm Net :"}</div>
+                          <div className="border-t border-slate-800 pt-1.5 font-bold text-slate-100">{isFr ? "Coût Total Emploi :" : "Kou Total :"}</div>
                           <div className="border-t border-slate-800 pt-1.5 text-right font-mono font-black text-cyan-400 text-xs">
-                            {convertAmount(activeEmployeeDrilldown.simulatedPayrollHtg.net).toLocaleString()} {currencySymbol}
+                            {formatCurrency(activeEmployeeDrilldown.simulatedPayrollHtg.net)}
                           </div>
                         </div>
                       </div>
@@ -1691,18 +1738,22 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
                 <p className="text-slate-200">
                   Le Score Global est un indice synthétique sur 100 points qui reflète la contribution opérationnelle et financière réelle de chaque collaborateur :
                 </p>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-3">
                   <div className="bg-slate-950/60 p-3 rounded-lg border border-slate-800 text-center">
-                    <span className="text-xs font-black text-cyan-400 font-mono block">40% Assiduité</span>
-                    <span className="text-[10px] text-slate-400 block mt-1">Heures réelles / requises + pénalités de retards et absences.</span>
+                    <span className="text-xs font-black text-cyan-400 font-mono block">25% Assiduité</span>
+                    <span className="text-[10px] text-slate-400 block mt-1">Heures travaillées / heures contractuelles de la période.</span>
                   </div>
                   <div className="bg-slate-950/60 p-3 rounded-lg border border-slate-800 text-center">
-                    <span className="text-xs font-black text-emerald-400 font-mono block">35% ROI Salarial</span>
-                    <span className="text-[10px] text-slate-400 block mt-1">Ratio du CA facturé par rapport au coût de paie total de l'agent.</span>
+                    <span className="text-xs font-black text-purple-400 font-mono block">25% Productivité</span>
+                    <span className="text-[10px] text-slate-400 block mt-1">Exécution horaire ajustée des retards enregistrés.</span>
                   </div>
                   <div className="bg-slate-950/60 p-3 rounded-lg border border-slate-800 text-center">
-                    <span className="text-xs font-black text-purple-400 font-mono block">25% KPIs Métiers</span>
-                    <span className="text-[10px] text-slate-400 block mt-1">Taux d'exécution des tâches opérationnelles du profil de poste.</span>
+                    <span className="text-xs font-black text-emerald-400 font-mono block">25% Rentabilité (ROI)</span>
+                    <span className="text-[10px] text-slate-400 block mt-1">Revenus attribués rapportés au coût d&apos;emploi total.</span>
+                  </div>
+                  <div className="bg-slate-950/60 p-3 rounded-lg border border-slate-800 text-center">
+                    <span className="text-xs font-black text-amber-400 font-mono block">25% Conformité</span>
+                    <span className="text-[10px] text-slate-400 block mt-1">Discipline de pointage (pénalités retards & absences).</span>
                   </div>
                 </div>
               </div>
@@ -1710,26 +1761,22 @@ export const WorkforceIntelligenceFramework: React.FC = () => {
               <div className="space-y-2">
                 <span className="font-bold text-amber-300 font-mono uppercase text-[10px] tracking-wider block flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  2. Gestion des Collaborateurs Non Travaillés (0 heure)
+                  2. Gestion des Collaborateurs Sans Activité
                 </span>
                 <p>
-                  Auparavant, inclure des agents n'ayant effectué aucune heure (0h) sur la période distordait la fiabilité du classement et faussait les pro-ratas statistiques.
+                  Les agents n&apos;ayant aucune heure pointée, aucune paie décaissée ni aucun revenu attribué sur la période reçoivent le statut <span className="text-amber-400 font-mono">Inactif</span> et la note <span className="text-slate-300 font-mono">N/D</span>.
                 </p>
                 <ul className="list-disc list-inside space-y-1 text-slate-400 pl-1">
-                  <li><strong className="text-slate-200">Statut Inactif (0h) :</strong> Les agents avec 0h travaillées reçoivent le statut <span className="text-amber-400 font-mono">Inactif 0h</span> et ne polluent pas le top ranking.</li>
-                  <li><strong className="text-slate-200">Filtre Excel Actifs Uniquement :</strong> Vous pouvez filtrer le tableau en un clic pour masquer les inactifs et isoler la performance brute de l'équipe opérationnelle.</li>
+                  <li><strong className="text-slate-200">Filtre Actifs Uniquement :</strong> Isole automatiquement les collaborateurs disposant de données réelles sur la période sélectionnée.</li>
                 </ul>
               </div>
 
               <div className="space-y-2">
                 <span className="font-bold text-emerald-300 font-mono uppercase text-[10px] tracking-wider block">
-                  3. Synchronisation Dynamique Firestore & Ratios selon les Périodes
+                  3. Synchronisation Directe SSOT &amp; Période ExecutiveFilter
                 </span>
                 <p>
-                  Chaque changement de période (<strong className="text-slate-200">Quinzaine, Mois, Trimestre, Année</strong>) applique un facteur d'échelle dynamique (<span className="text-emerald-400 font-mono">0.5x, 1.0x, 3.0x, 12.0x</span>) sur la masse salariale (<strong className="text-slate-200">Payroll Total</strong>) et les heures requises.
-                </p>
-                <p className="text-slate-400">
-                  Toutes les transactions, contrats et feuilles de présence sont synchronisés directement en temps réel avec la base de données Firestore (SSOT).
+                  Toutes les heures pointées, fiches de paie (salaires bruts et charges patronales) et transactions proviennent directement de la période sélectionnée dans les filtres globaux BI sans multiplicateur synthétique.
                 </p>
               </div>
             </div>

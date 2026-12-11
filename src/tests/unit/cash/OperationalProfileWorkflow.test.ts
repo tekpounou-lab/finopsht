@@ -1,4 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   TransactionMappingEngine,
   DEFAULT_SYSTEM_TRANSACTION_TYPES
@@ -8,6 +10,7 @@ import {
   normalizeOperationalProfile,
   validateRoleOperationalProfileCompatibility
 } from "../../../domains/rbac/operationalProfilePolicy";
+import { TransactionTypeEditorDialog } from "../../../components/cash/TransactionTypeEditorDialog";
 
 describe("RH-PROFILE-01: Canonical Step 4 Operational Profile Workflow & Strict EMPLOYEE/TELLER Separation", () => {
   describe("1. Profile Resolution from Explicit Profile and Role (fail-closed)", () => {
@@ -275,6 +278,140 @@ describe("RH-PROFILE-01: Canonical Step 4 Operational Profile Workflow & Strict 
 
       const invalidCredit = TransactionMappingEngine.validateSalesAndServicesRule("Sales", "1111", "1111");
       expect(invalidCredit.isValid).toBe(false);
+    });
+
+    it("recognizes 10xx cash accounts (1010/1020) in calculateFlowBehavior", () => {
+      expect(TransactionMappingEngine.calculateFlowBehavior("1010", "4010").behavior).toBe(1);
+      expect(TransactionMappingEngine.calculateFlowBehavior("6010", "1020").behavior).toBe(-1);
+      expect(TransactionMappingEngine.calculateFlowBehavior("1020", "1010").behavior).toBe(0);
+    });
+  });
+
+  describe("6. Automatic Unique Code Generation, Category Presets & Non-Accountant Safety", () => {
+    it("generates unique norm-compliant codes per category and never collides with existing or reserved codes", () => {
+      expect(TransactionMappingEngine.generateNextUniqueCode("Sales", ["3001", "3002"]).code).toBe("3003");
+      expect(TransactionMappingEngine.generateNextUniqueCode("Services", ["3101"]).code).toBe("3102");
+      expect(TransactionMappingEngine.generateNextUniqueCode("Operating Expenses", ["6001"]).code).toBe("6002");
+      expect(TransactionMappingEngine.generateNextUniqueCode("Money Transfer", [], "IN").code).toBe("4003");
+      expect(TransactionMappingEngine.generateNextUniqueCode("Money Transfer", [], "OUT").code).toBe("2002");
+
+      // Internal Transfers skips reserved 1910 & 1920
+      const internalCodes = ["1901", "1902", "1903", "1904", "1905", "1906", "1907", "1908", "1909"];
+      expect(TransactionMappingEngine.generateNextUniqueCode("Internal Transfers", internalCodes).code).toBe("1911");
+
+      // Clearing skips reserved 2910
+      const clearingCodes = ["2901", "2902", "2903", "2904", "2905", "2906", "2907", "2908", "2909"];
+      expect(TransactionMappingEngine.generateNextUniqueCode("Clearing", clearingCodes).code).toBe("2911");
+    });
+
+    it("auto-configures accounts, behavior, and compatible RH profiles from category and tenant COA", () => {
+      const coa = [
+        { code: "1010", name: "Caisse HTG Guichet", type: "POSTING" },
+        { code: "1020", name: "Caisse USD Guichet", type: "POSTING" },
+        { code: "4010", name: "Ventes de Marchandises HTG", type: "POSTING" },
+        { code: "4020", name: "Ventes de Marchandises USD", type: "POSTING" },
+        { code: "6010", name: "Charges d'Exploitation", type: "POSTING" }
+      ];
+
+      const salesUsd = TransactionMappingEngine.getCategoryPreset({
+        category: "Sales",
+        currency: "USD",
+        chartAccounts: coa
+      });
+      expect(salesUsd.behavior).toBe(1);
+      expect(salesUsd.debitCode).toBe("1020");
+      expect(salesUsd.creditCode).toBe("4020");
+      expect(salesUsd.allowedProfiles).toEqual(["vendeur", "polyvalent"]);
+
+      const opex = TransactionMappingEngine.getCategoryPreset({
+        category: "Operating Expenses",
+        currency: "HTG",
+        chartAccounts: coa
+      });
+      expect(opex.behavior).toBe(-1);
+      expect(opex.debitCode).toBe("6010");
+      expect(opex.creditCode).toBe("1010");
+      expect(opex.allowedProfiles).toEqual(["teller"]);
+
+      const transferOut = TransactionMappingEngine.getCategoryPreset({
+        category: "Money Transfer",
+        currency: "HTG",
+        direction: "OUT",
+        chartAccounts: coa
+      });
+      expect(transferOut.behavior).toBe(-1);
+      expect(transferOut.creditCode).toBe("1010");
+      expect(transferOut.allowedProfiles).toEqual(["teller"]);
+    });
+
+    it("enforces comprehensive accounting rules across all categories", () => {
+      // Blocks duplicate and reserved codes
+      expect(
+        TransactionMappingEngine.validateTransactionTypeRule({
+          code: "3001",
+          category: "Sales",
+          debitCode: "1010",
+          creditCode: "4010",
+          existingCodes: ["3001"]
+        }).isValid
+      ).toBe(false);
+
+      expect(
+        TransactionMappingEngine.validateTransactionTypeRule({
+          code: "1910",
+          category: "Internal Transfers",
+          debitCode: "1910",
+          creditCode: "1010"
+        }).isValid
+      ).toBe(false);
+
+      // Blocks identical debit/credit accounts
+      expect(
+        TransactionMappingEngine.validateTransactionTypeRule({
+          code: "3002",
+          category: "Sales",
+          debitCode: "1010",
+          creditCode: "1010"
+        }).isValid
+      ).toBe(false);
+
+      // Blocks reversed/invalid Operating Expenses (debiting cash + crediting revenue!)
+      expect(
+        TransactionMappingEngine.validateTransactionTypeRule({
+          code: "6002",
+          category: "Operating Expenses",
+          debitCode: "1010",
+          creditCode: "4010"
+        }).isValid
+      ).toBe(false);
+
+      // Allows valid Operating Expenses
+      expect(
+        TransactionMappingEngine.validateTransactionTypeRule({
+          code: "6002",
+          category: "Operating Expenses",
+          debitCode: "6010",
+          creditCode: "1010"
+        }).isValid
+      ).toBe(true);
+    });
+
+    it("renders TransactionTypeEditorDialog in guided non-accountant mode with automatic compliance summary", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(TransactionTypeEditorDialog, {
+          isOpen: true,
+          onClose: vi.fn(),
+          businessId: "biz_test",
+          currentRole: "OWNER",
+          existingTypes: [],
+          onSaved: vi.fn()
+        })
+      );
+      expect(html).toContain("Code Unique Automatique");
+      expect(html).toContain("Conforme aux normes comptables");
+      expect(html).toContain("Personnaliser les comptes (Avancé)");
+      // Advanced manual inputs are collapsed by default to prevent false manipulation
+      expect(html).not.toContain("Réglage Manuel Débit / Crédit (Plan Comptable)");
     });
   });
 });

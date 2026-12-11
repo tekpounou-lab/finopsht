@@ -19,10 +19,9 @@ import { FeatureResolver } from "../FeatureResolver";
 import { DepartmentRepository, BranchRepository } from "../../repositories/organization";
 import { OrganizationIntegrityService } from "../../domains/organization/services/OrganizationIntegrityService";
 
-const RESERVED_SYSTEM_ROLES = new Set(["SUPER_ADMIN", "SYSTEM", "OWNER", "OWNER_ADMIN"]);
 const SETTINGS_WRITE_ROLES = new Set(["SUPER_ADMIN", "OWNER", "OWNER_ADMIN", "ADMIN", "MANAGER"]);
-const OWNER_ONLY_SETTINGS_KEYS = ["roleModuleMatrix", "permissionMatrix", "customRoles", "approvalPolicies", "payrollPolicies", "payrollTaxes"];
-const SUPER_ADMIN_ONLY_SETTINGS_KEYS = ["features", "featureFlags", "entitlements", "subscription", "plan", "tier"];
+const OWNER_ONLY_SETTINGS_KEYS = ["roleModuleMatrix", "permissionMatrix", "approvalPolicies", "payrollPolicies", "payrollTaxes"];
+const SUPER_ADMIN_ONLY_SETTINGS_KEYS = ["features", "featureFlags", "entitlements", "subscription", "plan", "tier", "customRoles"];
 
 export function sanitizeSettingsPayloadForActor(data: any, actorRole?: string): any {
   const role = String(actorRole || "").toUpperCase();
@@ -58,12 +57,6 @@ export function sanitizeSettingsPayloadForActor(data: any, actorRole?: string): 
     delete cleanPermMatrix.SUPER_ADMIN;
     delete cleanPermMatrix.SYSTEM;
     sanitized.permissionMatrix = cleanPermMatrix;
-  }
-
-  if (Array.isArray(sanitized.customRoles)) {
-    sanitized.customRoles = sanitized.customRoles.filter(
-      (cr: any) => !RESERVED_SYSTEM_ROLES.has(String(cr?.id || cr || "").toUpperCase())
-    );
   }
 
   return sanitized;
@@ -185,6 +178,10 @@ export class BusinessAdministrationRepository {
   }
 
   static async saveRole(businessId: string, role: any): Promise<void> {
+    const userRole = PermissionService.getRole();
+    if (userRole !== "SUPER_ADMIN") {
+      throw new Error("Action réservée au Super Admin : Seul le Super Admin peut créer ou modifier des rôles.");
+    }
     const id = role.id || role.code || doc(collection(db, "roles")).id;
     await setDoc(doc(db, "roles", id), {
       ...role,

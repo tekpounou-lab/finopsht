@@ -118,12 +118,14 @@ export const SmartKPICard: React.FC<SmartKPICardProps> = ({
 
         {/* Change stats */}
         <div className="flex items-center gap-1.5 mt-1">
-          {isPositive && typeof percentage === "number" ? (
+          {currentValue === null || currentValue === undefined || percentage === null || percentage === undefined ? (
+            <span className="text-xs font-bold text-slate-500 font-mono">—</span>
+          ) : isPositive ? (
             <span className="flex items-center text-xs font-bold text-emerald-400 font-mono">
               <TrendingUp className="w-3 h-3 mr-0.5 shrink-0" />
               +{percentage.toFixed(1)}%
             </span>
-          ) : isNegative && typeof percentage === "number" ? (
+          ) : isNegative ? (
             <span className="flex items-center text-xs font-bold text-rose-400 font-mono">
               <TrendingDown className="w-3 h-3 mr-0.5 shrink-0" />
               {percentage.toFixed(1)}%
@@ -138,37 +140,39 @@ export const SmartKPICard: React.FC<SmartKPICardProps> = ({
       </div>
 
       {/* Target & Achievement & Forecast */}
-      <div className="grid grid-cols-2 gap-3 pt-3 pb-2 border-t border-slate-800/60 text-[10px] font-sans">
-        {targetValue !== undefined && targetValue !== null && (
-          <div className="flex flex-col gap-0.5">
-            <span className="text-slate-500 uppercase tracking-wider font-semibold flex items-center gap-1">
-              <Target className="w-2.5 h-2.5 text-slate-400" /> Target
-            </span>
-            <span className="text-slate-300 font-bold font-mono">
-              {targetValue.toLocaleString()} {unit}
-            </span>
-            {achievementPct !== undefined && (
-              <span className={`font-semibold ${achievementPct >= 100 ? "text-emerald-400" : "text-amber-400"}`}>
-                {achievementPct}% achieved
+      {((targetValue !== undefined && targetValue !== null) || (forecastValue !== undefined && forecastValue !== null)) && (
+        <div className="grid grid-cols-2 gap-3 pt-3 pb-2 border-t border-slate-800/60 text-[10px] font-sans">
+          {targetValue !== undefined && targetValue !== null && (
+            <div className="flex flex-col gap-0.5">
+              <span className="text-slate-500 uppercase tracking-wider font-semibold flex items-center gap-1">
+                <Target className="w-2.5 h-2.5 text-slate-400" /> Target
               </span>
-            )}
-          </div>
-        )}
+              <span className="text-slate-300 font-bold font-mono">
+                {targetValue.toLocaleString()} {unit}
+              </span>
+              {achievementPct !== undefined && (
+                <span className={`font-semibold ${achievementPct >= 100 ? "text-emerald-400" : "text-amber-400"}`}>
+                  {achievementPct}% achieved
+                </span>
+              )}
+            </div>
+          )}
 
-        {forecastValue !== undefined && forecastValue !== null && (
-          <div className="flex flex-col gap-0.5">
-            <span className="text-slate-500 uppercase tracking-wider font-semibold flex items-center gap-1">
-              <Activity className="w-2.5 h-2.5 text-slate-400" /> Forecast
-            </span>
-            <span className="text-slate-300 font-bold font-mono">
-              {Math.round(forecastValue).toLocaleString()} {unit}
-            </span>
-            <span className="text-[9px] text-slate-500 font-mono">
-              Conf: {confidenceScore}%
-            </span>
-          </div>
-        )}
-      </div>
+          {forecastValue !== undefined && forecastValue !== null && (
+            <div className="flex flex-col gap-0.5">
+              <span className="text-slate-500 uppercase tracking-wider font-semibold flex items-center gap-1">
+                <Activity className="w-2.5 h-2.5 text-slate-400" /> Forecast
+              </span>
+              <span className="text-slate-300 font-bold font-mono">
+                {Math.round(forecastValue).toLocaleString()} {unit}
+              </span>
+              <span className="text-[9px] text-slate-500 font-mono">
+                Conf: {confidenceScore}%
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Sparkline Visual / Micro-Chart */}
       {sparklineData && sparklineData.length > 0 && (

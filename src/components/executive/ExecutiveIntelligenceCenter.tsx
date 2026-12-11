@@ -1,7 +1,7 @@
 import React, { useMemo } from "react";
-import { useAnalytics } from "../../domains/analytics/context/AnalyticsContext";
+import { useOptionalAnalytics } from "../../domains/analytics/context/AnalyticsContext";
 import { useExecutiveFilters } from "../../domains/analytics/context/ExecutiveFilterContext";
-import { useBusinessContext } from "../../contexts/BusinessContext";
+import { useOptionalBusinessContext } from "../../contexts/BusinessContext";
 import { SmartKPICard } from "../../domains/analytics/components/SmartKPICard";
 import { ExecutiveActionsChecklist } from "./ExecutiveActionsChecklist";
 import { ExecutiveAlertCenter } from "./ExecutiveAlertCenter";
@@ -18,15 +18,39 @@ import { SafeChartContainer } from "../ui/SafeChartContainer";
 import { RefreshCw } from "lucide-react";
 import { TaxPolicyEngine } from "../../services/payroll/TaxPolicyEngine";
 import { NormalizedAmountResolver } from "../../domains/analytics/utils/NormalizedAmountResolver";
+import { AnalyticsSnapshot } from "../../domains/analytics/types";
+import { Employee } from "../../types";
 
 export interface ExecutiveIntelligenceCenterProps {
   usdToHtgRate?: number;
+  snapshotOverride?: AnalyticsSnapshot | null;
+  employeesOverride?: Employee[];
+  accountingBasisOverride?: "CASH" | "ACCRUAL";
+  cashSnapshot?: any;
+  accrualSnapshot?: any;
+  isLoadingOverride?: boolean;
 }
 
-export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterProps> = ({ usdToHtgRate }) => {
-  const { snapshot, employees, loading } = useAnalytics();
+export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterProps> = ({
+  usdToHtgRate,
+  snapshotOverride,
+  employeesOverride,
+  accountingBasisOverride,
+  cashSnapshot,
+  accrualSnapshot,
+  isLoadingOverride,
+}) => {
+  const analyticsCtx = useOptionalAnalytics();
   const { filters } = useExecutiveFilters();
-  const { businessSettings, branches, business: currentBusiness } = useBusinessContext();
+  const businessCtx = useOptionalBusinessContext();
+
+  const businessSettings = businessCtx?.businessSettings;
+  const branches = businessCtx?.branches || [];
+  const currentBusiness = businessCtx?.business || null;
+
+  const snapshot = snapshotOverride !== undefined ? snapshotOverride : (analyticsCtx?.snapshot ?? null);
+  const employees = employeesOverride !== undefined ? employeesOverride : (analyticsCtx?.employees ?? []);
+  const loading = isLoadingOverride !== undefined ? isLoadingOverride : (analyticsCtx?.loading ?? false);
 
   const requestedCurrency = filters.currency || "HTG";
   const canConvertUsd =
@@ -35,7 +59,8 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
     Number.isFinite(usdToHtgRate) &&
     usdToHtgRate > 0;
   const activeCurrency = canConvertUsd ? "USD" : "HTG";
-  const accountingBasis: "CASH" | "ACCRUAL" = filters.accountingBasis || filters.accountingMode || "CASH";
+  const accountingBasis: "CASH" | "ACCRUAL" =
+    accountingBasisOverride || filters.accountingBasis || filters.accountingMode || "CASH";
   const isCashBasis = accountingBasis === "CASH";
 
   const toDisplay = (val: number | null | undefined): number | null | undefined => {
@@ -75,6 +100,13 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
       payrollCost: convertKpi(snapshot.payrollCost),
       advanceExposure: convertKpi(snapshot.advanceExposure),
       commissionsPaid: convertKpi(snapshot.commissionsPaid),
+      forecast: snapshot.forecast
+        ? {
+            forecast7Days: toDisplay(snapshot.forecast.forecast7Days) ?? 0,
+            forecast15Days: toDisplay(snapshot.forecast.forecast15Days) ?? 0,
+            forecast30Days: toDisplay(snapshot.forecast.forecast30Days) ?? 0,
+          }
+        : undefined,
       branchPerformance: (snapshot.branchPerformance || []).map((b) => ({
         ...b,
         revenue: toDisplay(b.revenue) ?? 0,
@@ -118,34 +150,132 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
 
   const activeSnapshot = displaySnapshot;
 
-  const effectiveRevenue = useMemo(() => {
-    if (activeSnapshot?.revenue?.currentValue !== undefined) {
-      return activeSnapshot.revenue.currentValue;
-    }
-    return null;
-  }, [activeSnapshot?.revenue?.currentValue]);
+  const expensesMetric = activeSnapshot?.totalExpenses || activeSnapshot?.expenses || activeSnapshot?.operationalExpenses;
+  const netResultMetric = isCashBasis ? activeSnapshot?.netCashFlow : activeSnapshot?.profit;
 
-  const effectiveExpenses = useMemo(() => {
-    const snapVal = (activeSnapshot?.totalExpenses || activeSnapshot?.expenses || activeSnapshot?.operationalExpenses)?.currentValue;
-    if (snapVal !== undefined) {
-      return snapVal;
-    }
-    return null;
-  }, [activeSnapshot?.totalExpenses, activeSnapshot?.expenses, activeSnapshot?.operationalExpenses]);
+  const resolveCanonicalCard = (
+    overrideRawHtg: number | null | undefined,
+    baseMetric?: any
+  ) => {
+    const baseCurrent = baseMetric?.currentValue ?? null;
+    const currentValue =
+      overrideRawHtg !== undefined && overrideRawHtg !== null
+        ? (toDisplay(overrideRawHtg) ?? null)
+        : baseCurrent;
+    const previousValue: number | null = baseMetric?.previousValue ?? null;
 
-  const effectiveProfit = useMemo(() => {
-    if (activeSnapshot?.profit?.currentValue !== undefined) {
-      return activeSnapshot.profit.currentValue;
+    if (currentValue === null) {
+      return {
+        currentValue: null,
+        previousValue,
+        difference: null,
+        percentage: null,
+        trend: "STABLE" as const,
+        direction: "NEUTRAL" as const,
+        state: baseMetric?.state || ("NO_DATA" as const),
+      };
     }
-    return null;
-  }, [activeSnapshot?.profit?.currentValue]);
 
-  const effectiveAttendanceRate = useMemo(() => {
-    if (activeSnapshot?.attendanceRate?.currentValue !== undefined) {
-      return activeSnapshot.attendanceRate.currentValue;
+    const useBaseComparison =
+      baseMetric &&
+      typeof baseCurrent === "number" &&
+      Math.abs(currentValue - baseCurrent) < 0.01;
+
+    if (useBaseComparison) {
+      return {
+        currentValue,
+        previousValue,
+        difference: baseMetric.difference ?? null,
+        percentage: baseMetric.differencePercentage ?? null,
+        trend: baseMetric.trend || ("STABLE" as const),
+        direction: baseMetric.direction || ("NEUTRAL" as const),
+        state: baseMetric.state || (currentValue === 0 ? "VALID_ZERO" : "VALID_VALUE"),
+      };
     }
-    return null;
-  }, [activeSnapshot?.attendanceRate?.currentValue]);
+
+    const difference =
+      previousValue !== null ? Number((currentValue - previousValue).toFixed(2)) : null;
+    const percentage =
+      previousValue !== null
+        ? previousValue !== 0
+          ? Number((((currentValue - previousValue) / Math.abs(previousValue)) * 100).toFixed(1))
+          : currentValue !== 0
+            ? (currentValue > 0 ? 100 : -100)
+            : 0
+        : null;
+    const trend =
+      difference === null || Math.abs(difference) <= 0.01
+        ? ("STABLE" as const)
+        : difference > 0
+          ? ("UP" as const)
+          : ("DOWN" as const);
+    const direction =
+      trend === "UP" ? ("UP" as const) : trend === "DOWN" ? ("DOWN" as const) : ("NEUTRAL" as const);
+
+    return {
+      currentValue,
+      previousValue,
+      difference,
+      percentage,
+      trend,
+      direction,
+      state: currentValue === 0 ? ("VALID_ZERO" as const) : ("VALID_VALUE" as const),
+    };
+  };
+
+  const revenueCard = useMemo(() => {
+    const canonicalRaw = isCashBasis
+      ? cashSnapshot?.cashIn?.total
+      : accrualSnapshot?.revenueRecognized;
+    return resolveCanonicalCard(canonicalRaw, activeSnapshot?.revenue);
+  }, [isCashBasis, cashSnapshot?.cashIn?.total, accrualSnapshot?.revenueRecognized, activeSnapshot?.revenue, canConvertUsd, usdToHtgRate]);
+
+  const expensesCard = useMemo(() => {
+    const canonicalRaw = isCashBasis
+      ? cashSnapshot?.cashOut?.total
+      : accrualSnapshot?.expensesAccrued !== undefined
+        ? (accrualSnapshot.expensesAccrued || 0) + (accrualSnapshot.payrollAccrued?.total || 0)
+        : undefined;
+    return resolveCanonicalCard(canonicalRaw, expensesMetric);
+  }, [isCashBasis, cashSnapshot?.cashOut?.total, accrualSnapshot?.expensesAccrued, accrualSnapshot?.payrollAccrued?.total, expensesMetric, canConvertUsd, usdToHtgRate]);
+
+  const netResultCard = useMemo(() => {
+    // DEF-9B-02: In Cash basis, "Résultat de Trésorerie" strictly binds to canonical netCashFlow (never profit)
+    const canonicalRaw = isCashBasis
+      ? cashSnapshot?.netCashFlow
+      : accrualSnapshot?.netIncome;
+    return resolveCanonicalCard(canonicalRaw, netResultMetric);
+  }, [isCashBasis, cashSnapshot?.netCashFlow, accrualSnapshot?.netIncome, netResultMetric, canConvertUsd, usdToHtgRate]);
+
+  const effectiveRevenue = revenueCard.currentValue;
+  const effectiveExpenses = expensesCard.currentValue;
+  const effectiveNetResult = netResultCard.currentValue;
+  const effectiveAttendanceRate = activeSnapshot?.attendanceRate?.currentValue ?? null;
+
+  const revenueSparkline = useMemo(
+    () => (activeSnapshot?.historicalTrends || []).map((t) => ({ value: t.gross })),
+    [activeSnapshot?.historicalTrends]
+  );
+  const expensesSparkline = useMemo(
+    () => (activeSnapshot?.historicalTrends || []).map((t) => ({ value: Math.max(0, Number((t.gross - t.net).toFixed(2))) })),
+    [activeSnapshot?.historicalTrends]
+  );
+  const netSparkline = useMemo(
+    () => (activeSnapshot?.historicalTrends || []).map((t) => ({ value: t.net })),
+    [activeSnapshot?.historicalTrends]
+  );
+  const attendanceSparkline = useMemo(() => {
+    const pts = (activeSnapshot?.historicalTrends || []).map((t) => ({ value: t.hours || 0 }));
+    return pts.some((p) => p.value > 0) ? pts : [];
+  }, [activeSnapshot?.historicalTrends]);
+
+  const expenseStatus: "Healthy" | "Warning" | "Critical" = useMemo(() => {
+    if (effectiveExpenses === null) return "Warning";
+    if (effectiveRevenue !== null && effectiveRevenue > 0 && effectiveExpenses > effectiveRevenue) return "Critical";
+    if (effectiveRevenue !== null && effectiveRevenue > 0 && effectiveExpenses > effectiveRevenue * 0.85) return "Warning";
+    if (effectiveRevenue === 0 && effectiveExpenses > 0) return "Critical";
+    return "Healthy";
+  }, [effectiveExpenses, effectiveRevenue]);
 
   React.useEffect(() => {
     if (activeSnapshot) {
@@ -154,15 +284,15 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
         period: activeSnapshot.period,
         accountingBasis,
         customRange: activeSnapshot.customRange,
-        revenue: activeSnapshot.revenue.currentValue,
-        expenses: activeSnapshot.expenses.currentValue,
-        profit: activeSnapshot.profit.currentValue,
+        revenue: effectiveRevenue,
+        expenses: effectiveExpenses,
+        netResult: effectiveNetResult,
         payrollCost: activeSnapshot.payrollCost.currentValue,
-        attendanceRate: activeSnapshot.attendanceRate.currentValue,
+        attendanceRate: effectiveAttendanceRate,
         activeStaff: activeSnapshot.activeStaff.currentValue,
       });
     }
-  }, [activeSnapshot, accountingBasis]);
+  }, [activeSnapshot, accountingBasis, effectiveRevenue, effectiveExpenses, effectiveNetResult, effectiveAttendanceRate]);
 
   const isSocialTaxEnabled = useMemo(() => {
     return TaxPolicyEngine.isSocialTaxEnabled({ ...businessSettings, ...currentBusiness?.settings });
@@ -177,8 +307,6 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
     );
   }
 
-  const expensesMetric = activeSnapshot?.totalExpenses || activeSnapshot?.expenses || activeSnapshot?.operationalExpenses;
-
   return (
     <div className="space-y-6 bg-slate-950/40 p-6 rounded-2xl border border-slate-800/80 shadow-2xl backdrop-blur-sm" id="executive-intelligence-center">
       {/* HEADER KPI GRID */}
@@ -186,36 +314,43 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <SmartKPICard
             title={isCashBasis ? "Encaissements (Cash)" : "Chiffre d'Affaires Brut"}
-            currentValue={effectiveRevenue}
-            previousValue={activeSnapshot.revenue.previousValue}
-            difference={activeSnapshot.revenue.difference}
-            percentage={activeSnapshot.revenue.differencePercentage}
-            trend={activeSnapshot.revenue.trend}
-            direction={activeSnapshot.revenue.direction}
+            currentValue={revenueCard.currentValue}
+            previousValue={revenueCard.previousValue}
+            difference={revenueCard.difference}
+            percentage={revenueCard.percentage}
+            trend={revenueCard.trend}
+            direction={revenueCard.direction}
             unit={activeCurrency}
+            state={revenueCard.state}
+            sparklineData={revenueSparkline}
             status={effectiveRevenue !== null && effectiveRevenue > 0 ? "Healthy" : "Warning"}
           />
           <SmartKPICard
             title={isCashBasis ? "Décaissements Totaux" : "Dépenses Totales"}
-            currentValue={effectiveExpenses}
-            previousValue={expensesMetric?.previousValue ?? null}
-            difference={expensesMetric?.difference ?? null}
-            percentage={expensesMetric?.differencePercentage ?? null}
-            trend={expensesMetric?.trend || "STABLE"}
-            direction={expensesMetric?.direction || "NEUTRAL"}
+            currentValue={expensesCard.currentValue}
+            previousValue={expensesCard.previousValue}
+            difference={expensesCard.difference}
+            percentage={expensesCard.percentage}
+            trend={expensesCard.trend}
+            direction={expensesCard.direction}
             unit={activeCurrency}
-            status={effectiveExpenses !== null && effectiveExpenses > 0 ? "Healthy" : "Warning"}
+            state={expensesCard.state}
+            sparklineData={expensesSparkline}
+            status={expenseStatus}
           />
           <SmartKPICard
             title={isCashBasis ? "Résultat de Trésorerie" : "Bénéfice Net"}
-            currentValue={effectiveProfit}
-            previousValue={activeSnapshot.profit.previousValue}
-            difference={activeSnapshot.profit.difference}
-            percentage={activeSnapshot.profit.differencePercentage}
-            trend={activeSnapshot.profit.trend}
-            direction={activeSnapshot.profit.direction}
+            currentValue={netResultCard.currentValue}
+            previousValue={netResultCard.previousValue}
+            difference={netResultCard.difference}
+            percentage={netResultCard.percentage}
+            trend={netResultCard.trend}
+            direction={netResultCard.direction}
             unit={activeCurrency}
-            status={effectiveProfit !== null && effectiveProfit >= 0 ? "Healthy" : "Critical"}
+            state={netResultCard.state}
+            forecastValue={activeSnapshot.forecast?.forecast7Days ?? null}
+            sparklineData={netSparkline}
+            status={effectiveNetResult === null ? "Warning" : effectiveNetResult >= 0 ? "Healthy" : "Critical"}
           />
           <SmartKPICard
             title="Taux d'Assiduité"
@@ -226,6 +361,8 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
             trend={activeSnapshot.attendanceRate.trend}
             direction={activeSnapshot.attendanceRate.direction}
             unit="%"
+            state={activeSnapshot.attendanceRate.state}
+            sparklineData={attendanceSparkline}
             status={effectiveAttendanceRate !== null && effectiveAttendanceRate >= 75 ? "Healthy" : "Warning"}
           />
         </div>

@@ -459,6 +459,446 @@ export class TransactionMappingEngine {
   }
 
   /**
+   * Comprehensive accounting & uniqueness validation across all transaction type categories.
+   */
+  public static validateTransactionTypeRule(params: {
+    code: string;
+    category: string;
+    debitCode: string;
+    creditCode: string;
+    existingCodes?: string[];
+    isEditing?: boolean;
+    originalCode?: string;
+    isProtected?: boolean;
+  }): { isValid: boolean; error?: string } {
+    const code = (params.code || "").trim();
+    const debitCode = (params.debitCode || "").trim();
+    const creditCode = (params.creditCode || "").trim();
+    const category = params.category || "Other";
+
+    if (!code) {
+      return { isValid: false, error: "Le code unique est requis." };
+    }
+
+    if (!/^\d{4,6}$/.test(code)) {
+      return {
+        isValid: false,
+        error: "Le code comptable doit être composé de 4 à 6 chiffres (norme plan comptable)."
+      };
+    }
+
+    if (!params.isProtected && (code === "1910" || code === "2910")) {
+      return {
+        isValid: false,
+        error: `Le code [${code}] est réservé par le système (Transit / Clearing).`
+      };
+    }
+
+    const existingSet = new Set((params.existingCodes || []).map((c) => String(c || "").trim()));
+    if ((!params.isEditing || code !== params.originalCode) && existingSet.has(code)) {
+      return {
+        isValid: false,
+        error: `Le code [${code}] est déjà utilisé par un autre type de transaction.`
+      };
+    }
+
+    if (!/^\d{4,8}$/.test(debitCode) || !/^\d{4,8}$/.test(creditCode)) {
+      return {
+        isValid: false,
+        error: "Les comptes Débit et Crédit doivent être des codes comptables numériques valides (4 à 8 chiffres)."
+      };
+    }
+
+    if (!params.isProtected && debitCode === creditCode) {
+      return {
+        isValid: false,
+        error: "Le compte débité et le compte crédité doivent être distincts pour respecter la partie double."
+      };
+    }
+
+    if (category === "Sales" || category === "Services") {
+      return this.validateSalesAndServicesRule(category, debitCode, creditCode);
+    }
+
+    if (category === "Operating Expenses") {
+      const isDebitExpense =
+        debitCode.startsWith("5") || debitCode.startsWith("6") || debitCode.startsWith("7");
+      const isCreditAssetOrPayable = creditCode.startsWith("1") || creditCode.startsWith("2");
+      if (!isDebitExpense) {
+        return {
+          isValid: false,
+          error: `Pour une Dépense d'Exploitation, le compte débité (${debitCode}) doit être un compte de charges ou achats (Classe 5, 6 ou 7).`
+        };
+      }
+      if (!isCreditAssetOrPayable) {
+        return {
+          isValid: false,
+          error: `Pour une Dépense d'Exploitation, le compte crédité (${creditCode}) doit être un compte de trésorerie ou fournisseur (Classe 1 ou 2).`
+        };
+      }
+      return { isValid: true };
+    }
+
+    if (category === "Money Transfer" || category === "Mobile Transfer") {
+      const flow = this.calculateFlowBehavior(debitCode, creditCode);
+      if (flow.behavior === 0) {
+        return {
+          isValid: false,
+          error: `Une opération de ${category} doit impérativement impacter un compte de caisse/trésorerie (10xx ou 11xx) d'un seul côté (Entrée +1 ou Sortie -1).`
+        };
+      }
+      return { isValid: true };
+    }
+
+    if (category === "Currency Exchange") {
+      const isDebitTreasury = debitCode.startsWith("10") || debitCode.startsWith("11") || debitCode.startsWith("19");
+      const isCreditTreasury = creditCode.startsWith("10") || creditCode.startsWith("11") || creditCode.startsWith("19");
+      if (!isDebitTreasury || !isCreditTreasury) {
+        return {
+          isValid: false,
+          error: "Le change de devises doit relier deux comptes de trésorerie / caisse distincts (10xx / 11xx)."
+        };
+      }
+      return { isValid: true };
+    }
+
+    if (category === "Internal Transfers") {
+      const hasTransit = debitCode.startsWith("19") || creditCode.startsWith("19");
+      const hasCash =
+        debitCode.startsWith("10") ||
+        debitCode.startsWith("11") ||
+        creditCode.startsWith("10") ||
+        creditCode.startsWith("11");
+      if (!hasTransit || !hasCash) {
+        return {
+          isValid: false,
+          error: "Un Virement Interne doit relier un compte de transit (19xx) et un compte de caisse/banque (10xx/11xx)."
+        };
+      }
+      return { isValid: true };
+    }
+
+    if (category === "Clearing") {
+      const hasClearing = debitCode.startsWith("29") || creditCode.startsWith("29");
+      if (!hasClearing) {
+        return {
+          isValid: false,
+          error: "Une opération de Clearing / Régularisation doit impliquer un compte de compensation (29xx)."
+        };
+      }
+      return { isValid: true };
+    }
+
+    return { isValid: true };
+  }
+
+  /**
+   * Generates the next unique, norm-compliant numeric code for a transaction category.
+   */
+  public static generateNextUniqueCode(
+    category: string,
+    existingCodes: string[] = [],
+    direction: "IN" | "OUT" | "NEUTRAL" = "IN"
+  ): { code: string; rangeLabel: string } {
+    const taken = new Set<string>([
+      ...existingCodes.map((c) => String(c || "").trim()),
+      ...DEFAULT_SYSTEM_TRANSACTION_TYPES.map((d) => d.code),
+      "1910",
+      "1920",
+      "2910"
+    ]);
+
+    const ranges: Record<string, { start: number; end: number; label: string }> = {
+      Sales: { start: 3001, end: 3099, label: "Plage 30xx — Ventes" },
+      Services: { start: 3101, end: 3199, label: "Plage 31xx — Prestations de Services" },
+      "Money Transfer":
+        direction === "OUT"
+          ? { start: 2001, end: 2899, label: "Plage 20xx — Décaissements & Retraits" }
+          : { start: 4001, end: 4999, label: "Plage 40xx — Transferts & Encaissements" },
+      "Mobile Transfer": { start: 5001, end: 5999, label: "Plage 50xx — Transferts & Crédits Mobiles" },
+      "Operating Expenses": { start: 6001, end: 6999, label: "Plage 60xx — Charges d'Exploitation" },
+      "Currency Exchange": { start: 80001, end: 80999, label: "Plage 800xx — Change de Devises" },
+      "Internal Transfers": { start: 1901, end: 1999, label: "Plage 19xx — Virements Internes" },
+      Clearing: { start: 2901, end: 2999, label: "Plage 29xx — Compensation / Clearing" },
+      Other:
+        direction === "OUT"
+          ? { start: 9501, end: 9999, label: "Plage 95xx — Autres Sorties" }
+          : { start: 9001, end: 9499, label: "Plage 90xx — Autres Opérations" }
+    };
+
+    const spec = ranges[category] || ranges.Other;
+    for (let num = spec.start; num <= spec.end; num++) {
+      const candidate = String(num);
+      if (!taken.has(candidate)) {
+        return { code: candidate, rangeLabel: spec.label };
+      }
+    }
+
+    const fallback = `${spec.start}${Math.floor(10 + Math.random() * 89)}`;
+    return { code: fallback, rangeLabel: spec.label };
+  }
+
+  /**
+   * Resolves automatic accounting preset (accounts, cash behavior, allowed RH profiles)
+   * for any category, currency, and direction, respecting the tenant Chart of Accounts when present.
+   */
+  public static getCategoryPreset(params: {
+    category: string;
+    currency?: "HTG" | "USD" | "ALL";
+    direction?: "IN" | "OUT" | "NEUTRAL";
+    chartAccounts?: Array<{ code: string; name: string; type?: string; currency?: string }>;
+  }): {
+    direction: "IN" | "OUT" | "NEUTRAL";
+    supportsDirectionToggle: boolean;
+    behavior: FlowBehavior;
+    debitCode: string;
+    debitName: string;
+    creditCode: string;
+    creditName: string;
+    allowedProfiles: OperationalProfile[];
+    availableProfiles: OperationalProfile[];
+    explanation: string;
+  } {
+    const { category, currency = "ALL", chartAccounts = [] } = params;
+    const postingAccounts = chartAccounts.filter((a) => !a.type || a.type === "POSTING");
+
+    const pickAccount = (preferredCodes: string[], fallbackCode: string, fallbackName: string) => {
+      for (const code of preferredCodes) {
+        const hit = postingAccounts.find((a) => a.code === code);
+        if (hit) return { code: hit.code, name: hit.name };
+      }
+      return { code: fallbackCode, name: fallbackName };
+    };
+
+    const cashAccount =
+      currency === "USD"
+        ? pickAccount(["1020", "1121"], "1121", "Caisse Physique Monnaie Étrangère (USD)")
+        : pickAccount(["1010", "1111"], "1111", "Caisse Physique Monnaie Nationale (HTG)");
+
+    const secondaryCashAccount =
+      currency === "USD"
+        ? pickAccount(["1010", "1111"], "1111", "Caisse Physique Monnaie Nationale (HTG)")
+        : pickAccount(["1020", "1121"], "1121", "Caisse Physique Monnaie Étrangère (USD)");
+
+    switch (category) {
+      case "Sales": {
+        const revAcc =
+          currency === "USD"
+            ? pickAccount(["4020", "4010", "4000"], "4000", "Produits de Ventes de Marchandises")
+            : pickAccount(["4010", "4000"], "4000", "Produits de Ventes de Marchandises");
+        return {
+          direction: "IN",
+          supportsDirectionToggle: false,
+          behavior: 1,
+          debitCode: cashAccount.code,
+          debitName: cashAccount.name,
+          creditCode: revAcc.code,
+          creditName: revAcc.name,
+          allowedProfiles: ["vendeur", "polyvalent"],
+          availableProfiles: ["vendeur", "polyvalent"],
+          explanation: "Vente encaissée : la caisse est débitée (+1) et le compte de ventes est crédité automatiquement."
+        };
+      }
+
+      case "Services": {
+        const svcAcc = pickAccount(["4100", "4010", "4000"], "4100", "Produits des Prestations de Services");
+        return {
+          direction: "IN",
+          supportsDirectionToggle: false,
+          behavior: 1,
+          debitCode: cashAccount.code,
+          debitName: cashAccount.name,
+          creditCode: svcAcc.code,
+          creditName: svcAcc.name,
+          allowedProfiles: ["polyvalent"],
+          availableProfiles: ["polyvalent"],
+          explanation: "Prestation de service : la caisse est débitée (+1) et le compte de services est crédité automatiquement."
+        };
+      }
+
+      case "Money Transfer": {
+        const dir = params.direction === "OUT" ? "OUT" : "IN";
+        const transferAcc = pickAccount(
+          ["2400", "1210", "1200"],
+          "2400",
+          "Compte d'Attente Transferts à Payer"
+        );
+        if (dir === "OUT") {
+          return {
+            direction: "OUT",
+            supportsDirectionToggle: true,
+            behavior: -1,
+            debitCode: transferAcc.code,
+            debitName: transferAcc.name,
+            creditCode: cashAccount.code,
+            creditName: cashAccount.name,
+            allowedProfiles: ["teller"],
+            availableProfiles: ["teller"],
+            explanation: "Décaissement / paiement client : le compte d'attente est débité et la caisse diminue (-1)."
+          };
+        }
+        return {
+          direction: "IN",
+          supportsDirectionToggle: true,
+          behavior: 1,
+          debitCode: cashAccount.code,
+          debitName: cashAccount.name,
+          creditCode: transferAcc.code,
+          creditName: transferAcc.name,
+          allowedProfiles: ["teller"],
+          availableProfiles: ["teller"],
+          explanation: "Réception de fonds : la caisse augmente (+1) et le compte d'attente transferts est crédité."
+        };
+      }
+
+      case "Mobile Transfer": {
+        const dir = params.direction === "OUT" ? "OUT" : "IN";
+        const mobAcc =
+          dir === "OUT"
+            ? pickAccount(["2400", "1210", "1200"], "2400", "Compte d'Attente Transferts à Payer")
+            : pickAccount(["4200", "2400", "4010"], "4200", "Produits de Ventes de Crédits Mobiles");
+        if (dir === "OUT") {
+          return {
+            direction: "OUT",
+            supportsDirectionToggle: true,
+            behavior: -1,
+            debitCode: mobAcc.code,
+            debitName: mobAcc.name,
+            creditCode: cashAccount.code,
+            creditName: cashAccount.name,
+            allowedProfiles: ["teller"],
+            availableProfiles: ["teller"],
+            explanation: "Retrait Mobile Money : le compte de contrepartie est débité et la caisse diminue (-1)."
+          };
+        }
+        return {
+          direction: "IN",
+          supportsDirectionToggle: true,
+          behavior: 1,
+          debitCode: cashAccount.code,
+          debitName: cashAccount.name,
+          creditCode: mobAcc.code,
+          creditName: mobAcc.name,
+          allowedProfiles: ["teller"],
+          availableProfiles: ["teller"],
+          explanation: "Vente / Dépôt Mobile Money : la caisse augmente (+1) et le compte mobile est crédité."
+        };
+      }
+
+      case "Currency Exchange": {
+        return {
+          direction: "NEUTRAL",
+          supportsDirectionToggle: false,
+          behavior: 0,
+          debitCode: secondaryCashAccount.code,
+          debitName: secondaryCashAccount.name,
+          creditCode: cashAccount.code,
+          creditName: cashAccount.name,
+          allowedProfiles: ["teller"],
+          availableProfiles: ["teller"],
+          explanation: "Change bidevise : mouvement simultané entre la caisse devise reçue (Débit) et la caisse devise remise (Crédit)."
+        };
+      }
+
+      case "Operating Expenses": {
+        const expAcc = pickAccount(["6010", "6020", "6500"], "6010", "Charges d'Exploitation et Fournitures");
+        return {
+          direction: "OUT",
+          supportsDirectionToggle: false,
+          behavior: -1,
+          debitCode: expAcc.code,
+          debitName: expAcc.name,
+          creditCode: cashAccount.code,
+          creditName: cashAccount.name,
+          allowedProfiles: ["teller"],
+          availableProfiles: ["teller"],
+          explanation: "Dépense payée en caisse : le compte de charges (Classe 6) est débité et la caisse diminue (-1)."
+        };
+      }
+
+      case "Internal Transfers": {
+        const transitAcc = pickAccount(["1910"], "1910", "Compte de Virement Interne de Fonds");
+        return {
+          direction: "NEUTRAL",
+          supportsDirectionToggle: false,
+          behavior: 0,
+          debitCode: transitAcc.code,
+          debitName: transitAcc.name,
+          creditCode: cashAccount.code,
+          creditName: cashAccount.name,
+          allowedProfiles: ["teller"],
+          availableProfiles: ["teller"],
+          explanation: "Virement interne : passage par le compte de transit 1910 sans perte ni gain comptable."
+        };
+      }
+
+      case "Clearing": {
+        const clearingAcc = pickAccount(["2910"], "2910", "Compte d'Attente Écarts de Caisse");
+        return {
+          direction: "NEUTRAL",
+          supportsDirectionToggle: false,
+          behavior: 0,
+          debitCode: clearingAcc.code,
+          debitName: clearingAcc.name,
+          creditCode: cashAccount.code,
+          creditName: cashAccount.name,
+          allowedProfiles: [],
+          availableProfiles: ["teller"],
+          explanation: "Régularisation / Clearing via le compte de compensation 2910 (réservé à la direction/supervision)."
+        };
+      }
+
+      default: {
+        const dir = params.direction || "IN";
+        if (dir === "OUT") {
+          const outCounter = pickAccount(["6020", "6010", "2010"], "6020", "Frais Généraux et Services Extérieurs");
+          return {
+            direction: "OUT",
+            supportsDirectionToggle: true,
+            behavior: -1,
+            debitCode: outCounter.code,
+            debitName: outCounter.name,
+            creditCode: cashAccount.code,
+            creditName: cashAccount.name,
+            allowedProfiles: ["teller"],
+            availableProfiles: ["teller"],
+            explanation: "Sortie diverse : le compte de contrepartie est débité et la caisse diminue (-1)."
+          };
+        }
+        if (dir === "NEUTRAL") {
+          const clearingAcc = pickAccount(["2910"], "2910", "Compte d'Attente Écarts de Caisse");
+          const clientAcc = pickAccount(["1210", "1200"], "1200", "Comptes de Dépôt / Créances Clients");
+          return {
+            direction: "NEUTRAL",
+            supportsDirectionToggle: true,
+            behavior: 0,
+            debitCode: clientAcc.code,
+            debitName: clientAcc.name,
+            creditCode: clearingAcc.code,
+            creditName: clearingAcc.name,
+            allowedProfiles: ["teller"],
+            availableProfiles: ["teller"],
+            explanation: "Opération comptable neutre : aucun mouvement direct sur les espèces en caisse (0)."
+          };
+        }
+        const inCounter = pickAccount(["1210", "1200", "4010"], "1200", "Comptes de Dépôt / Créances Clients");
+        return {
+          direction: "IN",
+          supportsDirectionToggle: true,
+          behavior: 1,
+          debitCode: cashAccount.code,
+          debitName: cashAccount.name,
+          creditCode: inCounter.code,
+          creditName: inCounter.name,
+          allowedProfiles: ["teller"],
+          availableProfiles: ["teller"],
+          explanation: "Entrée diverse : la caisse est débitée (+1) et le compte de contrepartie est crédité."
+        };
+      }
+    }
+  }
+
+  /**
    * Dynamic Cash Account Substitution:
    * When an operation touches physical cash (class 11xx), the engine injects
    * the exact account code for the till currency (1111 for HTG, 1121 for USD)
@@ -511,8 +951,10 @@ export class TransactionMappingEngine {
     debitCode: string,
     creditCode: string
   ): { behavior: FlowBehavior; label: string } {
-    const touchesCashDebit = debitCode.startsWith("11") || debitCode === "1000" || debitCode === "1001";
-    const touchesCashCredit = creditCode.startsWith("11") || creditCode === "1000" || creditCode === "1001";
+    const d = (debitCode || "").trim();
+    const c = (creditCode || "").trim();
+    const touchesCashDebit = d.startsWith("10") || d.startsWith("11");
+    const touchesCashCredit = c.startsWith("10") || c.startsWith("11");
 
     if (touchesCashDebit && !touchesCashCredit) {
       return { behavior: 1, label: "Entrée en caisse (+1)" };
@@ -534,92 +976,161 @@ export class TransactionMappingEngine {
     const code = accountCode.trim();
     const nameLower = accountName.toLowerCase().trim();
 
-    if (code.startsWith("4") || nameLower.includes("vente") || nameLower.includes("marchandise")) {
+    if (
+      nameLower.includes("moncash") ||
+      nameLower.includes("natcash") ||
+      nameLower.includes("digicel") ||
+      nameLower.includes("natcom") ||
+      nameLower.includes("recharge") ||
+      nameLower.includes("top-up") ||
+      nameLower.includes("mobile")
+    ) {
+      const isOut =
+        nameLower.includes("retrait") || nameLower.includes("paiement") || nameLower.includes("décaissement");
       return {
-        recommendedCode: "3001",
-        recommendedName: "Vente de Marchandises",
-        recommendedCategory: "Sales",
-        recommendedBehavior: 1,
-        suggestedDebitCode: "1111",
-        suggestedDebitName: "Caisse Physique (Trésorerie)",
-        suggestedCreditCode: code,
-        suggestedCreditName: accountName,
-        confidence: 0.95,
-        reasoning: "Compte de produit/vente détecté (Classe 4). Recommandation: Débit Caisse (1111) / Crédit Ventes."
+        recommendedCode: "5001",
+        recommendedName: accountName || "Recharge / Mobile Money",
+        recommendedCategory: "Mobile Transfer",
+        recommendedBehavior: isOut ? -1 : 1,
+        suggestedDebitCode: isOut ? "2400" : "1111",
+        suggestedDebitName: isOut ? "Compte d'Attente Transferts à Payer" : "Caisse Physique (Trésorerie)",
+        suggestedCreditCode: isOut ? "1111" : "4200",
+        suggestedCreditName: isOut ? "Caisse Physique (Trésorerie)" : "Produits de Ventes de Crédits Mobiles",
+        confidence: 0.93,
+        reasoning: "Opération mobile money / recharge détectée automatiquement."
       };
     }
 
-    if (nameLower.includes("service") || nameLower.includes("prestation") || nameLower.includes("honoraires")) {
+    if (
+      code.startsWith("5") ||
+      code.startsWith("6") ||
+      nameLower.includes("charge") ||
+      nameLower.includes("fourniture") ||
+      nameLower.includes("loyer") ||
+      nameLower.includes("dépense") ||
+      nameLower.includes("depense") ||
+      nameLower.includes("électricité") ||
+      nameLower.includes("electricite") ||
+      nameLower.includes("carburant") ||
+      nameLower.includes("achat") ||
+      nameLower.includes("frais") ||
+      nameLower.includes("salaire")
+    ) {
+      const expenseCode = code.startsWith("5") || code.startsWith("6") ? code : "6010";
+      return {
+        recommendedCode: "6001",
+        recommendedName: accountName || "Dépense d'Exploitation Courante",
+        recommendedCategory: "Operating Expenses",
+        recommendedBehavior: -1,
+        suggestedDebitCode: expenseCode,
+        suggestedDebitName: code.startsWith("5") || code.startsWith("6") ? accountName : "Charges d'Exploitation et Fournitures",
+        suggestedCreditCode: "1111",
+        suggestedCreditName: "Caisse Physique (Trésorerie)",
+        confidence: 0.92,
+        reasoning: "Dépense / charge d'exploitation détectée : Débit Charges (Classe 6) / Crédit Caisse (-1)."
+      };
+    }
+
+    if (
+      nameLower.includes("service") ||
+      nameLower.includes("prestation") ||
+      nameLower.includes("honoraires") ||
+      nameLower.includes("coiffure") ||
+      nameLower.includes("consultation") ||
+      nameLower.includes("réparation") ||
+      nameLower.includes("reparation")
+    ) {
       return {
         recommendedCode: "3101",
-        recommendedName: "Prestation de Service",
+        recommendedName: accountName || "Prestation de Service",
         recommendedCategory: "Services",
         recommendedBehavior: 1,
         suggestedDebitCode: "1111",
         suggestedDebitName: "Caisse Physique (Trésorerie)",
         suggestedCreditCode: code.startsWith("4") ? code : "4100",
-        suggestedCreditName: accountName,
+        suggestedCreditName: "Produits des Prestations de Services",
         confidence: 0.9,
-        reasoning: "Intitulé relatif aux prestations de services. Recommandation: Débit Caisse / Crédit Produits de Services."
+        reasoning: "Prestation de service détectée : Débit Caisse / Crédit Produits de Services (+1)."
       };
     }
 
-    if (code.startsWith("6") || nameLower.includes("charge") || nameLower.includes("fourniture") || nameLower.includes("loyer") || nameLower.includes("dépense")) {
-      return {
-        recommendedCode: "6001",
-        recommendedName: "Dépense d'Exploitation Courante",
-        recommendedCategory: "Operating Expenses",
-        recommendedBehavior: -1,
-        suggestedDebitCode: code,
-        suggestedDebitName: accountName,
-        suggestedCreditCode: "1111",
-        suggestedCreditName: "Caisse Physique (Trésorerie)",
-        confidence: 0.92,
-        reasoning: "Compte de charges d'exploitation (Classe 6). Recommandation: Débit Charges / Crédit Caisse."
-      };
-    }
-
-    if (nameLower.includes("transfert") || nameLower.includes("envoi") || nameLower.includes("réception")) {
-      return {
-        recommendedCode: "4001",
-        recommendedName: "Envoi Transfert d'Argent",
-        recommendedCategory: "Money Transfer",
-        recommendedBehavior: 1,
-        suggestedDebitCode: "1111",
-        suggestedDebitName: "Caisse Physique (Trésorerie)",
-        suggestedCreditCode: "2400",
-        suggestedCreditName: "Compte d'Attente Transferts à Payer",
-        confidence: 0.85,
-        reasoning: "Mot clé de transfert détecté. Recommandation: Débit Caisse / Crédit Compte d'attente transferts."
-      };
-    }
-
-    if (nameLower.includes("devise") || nameLower.includes("usd") || nameLower.includes("change")) {
+    if (nameLower.includes("devise") || nameLower.includes("usd") || nameLower.includes("change") || nameLower.includes("taux")) {
       return {
         recommendedCode: "80001",
-        recommendedName: "Achat / Change de Devises",
+        recommendedName: accountName || "Achat / Change de Devises",
         recommendedCategory: "Currency Exchange",
-        recommendedBehavior: 1,
+        recommendedBehavior: 0,
         suggestedDebitCode: "1121",
         suggestedDebitName: "Caisse Devise Étrangère (USD)",
         suggestedCreditCode: "1111",
         suggestedCreditName: "Caisse Monnaie Nationale (HTG)",
         confidence: 0.88,
-        reasoning: "Opération de change/devise détectée. Recommandation: Débit Caisse USD (1121) / Crédit Caisse HTG (1111)."
+        reasoning: "Opération de change détectée : Débit Caisse USD / Crédit Caisse HTG."
+      };
+    }
+
+    if (
+      nameLower.includes("transfert") ||
+      nameLower.includes("envoi") ||
+      nameLower.includes("réception") ||
+      nameLower.includes("retrait") ||
+      nameLower.includes("dépôt") ||
+      nameLower.includes("depot") ||
+      nameLower.includes("western") ||
+      nameLower.includes("moneygram")
+    ) {
+      const isOut =
+        nameLower.includes("retrait") || nameLower.includes("paiement") || nameLower.includes("sortie");
+      return {
+        recommendedCode: isOut ? "2001" : "4001",
+        recommendedName: accountName || (isOut ? "Paiement Transfert d'Argent" : "Envoi Transfert d'Argent"),
+        recommendedCategory: "Money Transfer",
+        recommendedBehavior: isOut ? -1 : 1,
+        suggestedDebitCode: isOut ? "2400" : "1111",
+        suggestedDebitName: isOut ? "Compte d'Attente Transferts à Payer" : "Caisse Physique (Trésorerie)",
+        suggestedCreditCode: isOut ? "1111" : "2400",
+        suggestedCreditName: isOut ? "Caisse Physique (Trésorerie)" : "Compte d'Attente Transferts à Payer",
+        confidence: 0.87,
+        reasoning: isOut
+          ? "Décaissement / retrait détecté : Débit Compte d'attente / Crédit Caisse (-1)."
+          : "Encaissement / transfert détecté : Débit Caisse / Crédit Compte d'attente (+1)."
+      };
+    }
+
+    if (
+      code.startsWith("4") ||
+      nameLower.includes("vente") ||
+      nameLower.includes("marchandise") ||
+      nameLower.includes("produit") ||
+      nameLower.includes("article") ||
+      nameLower.includes("facture client")
+    ) {
+      const salesCode = code.startsWith("4") ? code : "4000";
+      return {
+        recommendedCode: "3001",
+        recommendedName: accountName || "Vente de Marchandises",
+        recommendedCategory: "Sales",
+        recommendedBehavior: 1,
+        suggestedDebitCode: "1111",
+        suggestedDebitName: "Caisse Physique (Trésorerie)",
+        suggestedCreditCode: salesCode,
+        suggestedCreditName: code.startsWith("4") ? accountName : "Produits de Ventes de Marchandises",
+        confidence: 0.95,
+        reasoning: "Vente / produit détecté : Débit Caisse / Crédit Ventes (+1)."
       };
     }
 
     return {
-      recommendedCode: "1001",
-      recommendedName: "Transaction Générale Caisse",
+      recommendedCode: "9001",
+      recommendedName: accountName || "Opération Générale Caisse",
       recommendedCategory: "Other",
       recommendedBehavior: 1,
       suggestedDebitCode: "1111",
       suggestedDebitName: "Caisse Physique (Trésorerie)",
-      suggestedCreditCode: code || "1200",
-      suggestedCreditName: accountName || "Compte Général",
+      suggestedCreditCode: code.startsWith("1") || code.startsWith("2") || code.startsWith("4") ? code : "1200",
+      suggestedCreditName: "Comptes de Dépôt / Créances Clients",
       confidence: 0.5,
-      reasoning: "Type générique recommandé. Modifiez les comptes si nécessaire."
+      reasoning: "Opération générale : Débit Caisse / Crédit Contrepartie."
     };
   }
 }

@@ -1,4 +1,4 @@
-import { collection, query, where, getDocs, doc, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
+import { collection, query, where, getDoc, getDocs, doc, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { TransactionTypeItem } from "../types/transactionTypes";
 import { DEFAULT_SYSTEM_TRANSACTION_TYPES, TransactionMappingEngine } from "../services/cash/transactionMappingEngine";
@@ -118,52 +118,82 @@ export const TransactionTypeRepository = {
       );
     }
 
-    const { code, business_id } = typeData;
+    const code = String(typeData.code || "").trim();
+    const name = String(typeData.name || "").trim();
+    const business_id = typeData.business_id;
+    const category = typeData.category || "Other";
+
+    if (!name) {
+      throw new Error("L'intitulé opérationnel est requis.");
+    }
 
     // Protection of system-reserved codes
     const isProtectedCode = ["1910", "2910"].includes(code);
-    if (isProtectedCode) {
+    if (isProtectedCode && !typeData.isProtected) {
       throw new Error(
         `Le code [${code}] est un compte système réservé (Transfert Interne / Clearing). Modification ou écrasement interdit.`
       );
     }
 
-    // Validate Sales & Services accounting rule
-    if (typeData.category === "Sales" || typeData.category === "Services") {
-      const validation = TransactionMappingEngine.validateSalesAndServicesRule(
-        typeData.category,
-        typeData.debit_account_code || "1111",
-        typeData.credit_account_code || "4000"
-      );
-      if (!validation.isValid) {
-        throw new Error(validation.error);
+    const debitCode = (typeData.debit_account_code || "1111").trim();
+    const creditCode = (typeData.credit_account_code || "4000").trim();
+
+    // Enforce comprehensive double-entry & category accounting rules
+    const validation = TransactionMappingEngine.validateTransactionTypeRule({
+      code,
+      category,
+      debitCode,
+      creditCode,
+      isEditing: Boolean(typeData.id),
+      originalCode: code,
+      isProtected: Boolean(typeData.isProtected)
+    });
+    if (!validation.isValid) {
+      throw new Error(validation.error);
+    }
+
+    const docId = typeData.id || `tt_${business_id}_${code}`;
+
+    // Prevent silent overwrite of an existing transaction type on creation
+    if (!typeData.id && business_id) {
+      try {
+        const existingSnap = await getDoc(doc(db, "transaction_types", docId));
+        if (existingSnap.exists()) {
+          throw new Error(
+            `Le code [${code}] existe déjà pour cette entreprise. Veuillez utiliser un code unique.`
+          );
+        }
+      } catch (checkErr: any) {
+        if (checkErr?.message?.includes("existe déjà")) {
+          throw checkErr;
+        }
       }
     }
 
     // Verify posting eligibility against Chart of Accounts
-    if (business_id && typeData.debit_account_code) {
-      const debitCheck = await ChartOfAccountsRepository.isAccountEligibleForPosting(business_id, typeData.debit_account_code);
+    if (business_id && debitCode) {
+      const debitCheck = await ChartOfAccountsRepository.isAccountEligibleForPosting(business_id, debitCode);
       if (!debitCheck.isEligible && debitCheck.error) {
         console.warn(`[TransactionTypeRepository] Debit account warning: ${debitCheck.error}`);
       }
     }
-    if (business_id && typeData.credit_account_code) {
-      const creditCheck = await ChartOfAccountsRepository.isAccountEligibleForPosting(business_id, typeData.credit_account_code);
+    if (business_id && creditCode) {
+      const creditCheck = await ChartOfAccountsRepository.isAccountEligibleForPosting(business_id, creditCode);
       if (!creditCheck.isEligible && creditCheck.error) {
         console.warn(`[TransactionTypeRepository] Credit account warning: ${creditCheck.error}`);
       }
     }
 
-    const docId = typeData.id || `tt_${business_id}_${code}`;
     const now = new Date().toISOString();
+    const computedBehavior = TransactionMappingEngine.calculateFlowBehavior(debitCode, creditCode).behavior;
 
     const fullItem: TransactionTypeItem = {
       id: docId,
       business_id,
-      code: typeData.code,
-      name: typeData.name,
-      category: typeData.category || "Other",
-      behavior: typeData.behavior !== undefined ? typeData.behavior : 1,
+      code,
+      name,
+      category,
+      behavior: typeData.behavior !== undefined ? typeData.behavior : computedBehavior,
       currency: typeData.currency || "ALL",
       allowedProfiles: sanitizeAllowedProfilesForCategory(
         typeData.category || "Other",

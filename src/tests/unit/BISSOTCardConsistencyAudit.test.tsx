@@ -2,7 +2,7 @@ import React from "react";
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AccrualBasisEngine } from "../../domains/analytics/services/AccrualBasisEngine";
-import { AnalyticsEngine } from "../../domains/analytics/services/AnalyticsEngine";
+import { AnalyticsEngine, resolveEmployeeContractualHours } from "../../domains/analytics/services/AnalyticsEngine";
 import { ExecutiveRecommendationEngine } from "../../domains/analytics/services/ExecutiveRecommendationEngine";
 import { ExecutiveAlertEngine } from "../../domains/analytics/services/ExecutiveAlertEngine";
 import { ExecutiveScoreEngine } from "../../domains/analytics/services/ExecutiveScoreEngine";
@@ -14,7 +14,11 @@ import { ExecutivePayroll } from "../../components/executive/ExecutivePayroll";
 import { ExecutiveStaffLeaderboard } from "../../components/executive/ExecutiveStaffLeaderboard";
 import { ExecutiveAIAdvisor } from "../../components/executive/ExecutiveAIAdvisor";
 import { ExecutiveAttendance } from "../../components/executive/ExecutiveAttendance";
+import { ExecutiveIntelligenceCenter } from "../../components/executive/ExecutiveIntelligenceCenter";
 import { ReconciliationBridge } from "../../components/analytics/ReconciliationBridge";
+import { WorkforceProfitabilityDashboard } from "../../domains/analytics/components/WorkforceProfitabilityDashboard";
+import { WorkforceIntelligenceFramework } from "../../domains/analytics/components/WorkforceIntelligenceFramework";
+import { I18nContext } from "../../i18n";
 import { AnalyticsSnapshot, KPIComparison } from "../../domains/analytics/types";
 import { LedgerTransaction, PayrollRecord, Employee, Branch, Department, PayrollCycle } from "../../types";
 
@@ -483,5 +487,512 @@ describe("BI & Executive SSOT Card Consistency Audit", () => {
       const scores = ExecutiveScoreEngine.calculateScorecards(snapshot, "USD");
       expect(scores.find((s) => s.name === "Cash Flow Security")?.explanation).toContain("15,000 USD");
     });
+
+    it("extracts real worked hours from Smart Attendance objects/minutes and matches employee firebase_uid in AnalyticsEngine", () => {
+      const emps: Employee[] = [
+        {
+          id: "emp_qr_1",
+          firebase_uid: "uid_qr_1",
+          business_id: BIZ_ID,
+          name: "Claire Teller",
+          status: "ACTIVE",
+          role: "EMPLOYEE",
+          dailyHours: 8,
+          workingDaysPerWeek: 5,
+        } as any,
+      ];
+      const smartLogs: any[] = [
+        {
+          id: "att_1",
+          business_id: BIZ_ID,
+          employeeUid: "uid_qr_1",
+          status: "COMPLETED",
+          checkIn: { timestamp: "2026-08-03T08:00:00.000Z", deviceDate: "2026-08-03" },
+          checkOut: { timestamp: "2026-08-03T16:00:00.000Z", deviceDate: "2026-08-03" },
+        },
+        {
+          id: "att_2",
+          business_id: BIZ_ID,
+          employeeId: "emp_qr_1",
+          date: "2026-08-04",
+          status: "PRESENT",
+          worked_minutes: 420, // 7 hours
+        },
+        {
+          id: "att_3_absent",
+          business_id: BIZ_ID,
+          employeeId: "emp_qr_1",
+          date: "2026-08-05",
+          status: "ABSENT",
+        },
+      ];
+
+      const snap = AnalyticsEngine.generateSnapshot({
+        period: "CUSTOM",
+        customRange: { startDate: "2026-08-03", endDate: "2026-08-07" }, // 5 working days = 40h expected
+        employees: emps,
+        transactions: [],
+        attendanceLogs: smartLogs,
+        payrollRecords: [],
+        branches: [],
+        departments: [],
+        businessId: BIZ_ID,
+      });
+
+      // 8h + 7h = 15h / 40h expected = 37.5%; 2 present days / 5 working days = 40%
+      expect(snap.attendanceRate.currentValue).toBe(37.5);
+      expect(snap.attendanceFrequency.currentValue).toBe(40);
+      // Average hours per present shift: (8 + 7) / 2 = 7.5h (not diluted by ABSENT log)
+      expect(snap.avgHoursWorked.currentValue).toBe(7.5);
+    });
+
+    it("binds ExecutiveIntelligenceCenter top 4 KPI cards to canonical Cash/Accrual SSOT and fixes status & null delta display", () => {
+      const baseSnap = buildBaseSnapshot({
+        attendanceRate: makeKpi(null as number | null, null as number | null),
+        historicalTrends: [
+          { key: "2026-08-01", label: "01 Aug", gross: 50000, net: 10000, staff: 4, scans: 4, hours: 32 },
+          { key: "2026-08-15", label: "15 Aug", gross: 75000, net: -15000, staff: 4, scans: 4, hours: 30 },
+        ],
+      });
+
+      const cashHtml = renderToStaticMarkup(
+        <ExecutiveFilterProvider>
+          <AnalyticsFilterProvider>
+            <ExecutiveIntelligenceCenter
+              snapshotOverride={baseSnap}
+              accountingBasisOverride="CASH"
+              cashSnapshot={{
+                cashIn: { total: 125000 },
+                cashOut: { total: 165000 },
+                netCashFlow: -40000,
+              }}
+            />
+          </AnalyticsFilterProvider>
+        </ExecutiveFilterProvider>
+      );
+
+      expect(cashHtml).toContain("Encaissements (Cash)");
+      expect(cashHtml).toContain("125,000");
+      expect(cashHtml).toContain("Décaissements Totaux");
+      expect(cashHtml).toContain("165,000");
+      expect(cashHtml).toContain("Résultat de Trésorerie");
+      expect(cashHtml).toContain("-40,000");
+      // Outflows > inflows => Critical status on expenses (no longer inverted Healthy)
+      expect(cashHtml).toContain("CRITICAL");
+      // Null attendance rate must display em-dash instead of misleading 0.0%
+      expect(cashHtml).toContain("Taux d&#x27;Assiduité");
+      expect(cashHtml).toContain("—");
+
+      const accrualHtml = renderToStaticMarkup(
+        <ExecutiveFilterProvider>
+          <AnalyticsFilterProvider>
+            <ExecutiveIntelligenceCenter
+              snapshotOverride={baseSnap}
+              accountingBasisOverride="ACCRUAL"
+              accrualSnapshot={{
+                revenueRecognized: 210000,
+                expensesAccrued: 40000,
+                payrollAccrued: { total: 60000 },
+                netIncome: 110000,
+              }}
+            />
+          </AnalyticsFilterProvider>
+        </ExecutiveFilterProvider>
+      );
+
+      expect(accrualHtml).toContain("Chiffre d&#x27;Affaires Brut");
+      expect(accrualHtml).toContain("210,000");
+      expect(accrualHtml).toContain("Dépenses Totales");
+      expect(accrualHtml).toContain("100,000");
+      expect(accrualHtml).toContain("Bénéfice Net");
+      expect(accrualHtml).toContain("110,000");
+    });
+
+    it("renders BIExecutiveKpis Card 6 with honest incomplete-config state when contractual schedule is missing", () => {
+      const incompleteSnap = buildBaseSnapshot({
+        incompleteConfigCount: 3,
+        attendanceRate: makeKpi(null as number | null, null as number | null),
+        attendanceFrequency: makeKpi(null as number | null, null as number | null),
+      });
+
+      const htmlNoHours = renderToStaticMarkup(
+        <ExecutiveFilterProvider>
+          <AnalyticsFilterProvider>
+            <BIExecutiveKpis
+              tbi={{
+                netMargin: "Marge nette",
+                payrollMass: "Masse salariale",
+                activeStaff: "Effectif actif",
+                attendanceRate: "Taux de Présence",
+                avgWorkHours: "Moy. Heures Trav.",
+                incompleteConfig: "Config. horaire incomplète",
+              }}
+              totalRevenue={100000}
+              totalExpenses={60000}
+              netProfit={40000}
+              profitMarginPercentage={40}
+              isSocialTaxEnabled={true}
+              activeEmployeesCount={3}
+              attendanceAggregates={{
+                attendanceRate: null,
+                attendanceFrequency: null,
+                latenessRate: 0,
+                absenceRate: 0,
+                avgHours: 0,
+                overrides: 0,
+              }}
+              totalAdvancesPending={0}
+              biSnapshot={incompleteSnap}
+              handleSaveSnapshot={() => {}}
+              accountingBasis="CASH"
+            />
+          </AnalyticsFilterProvider>
+        </ExecutiveFilterProvider>
+      );
+
+      expect(htmlNoHours).toContain("Config. horaire incomplète");
+
+      const htmlWithRealHours = renderToStaticMarkup(
+        <ExecutiveFilterProvider>
+          <AnalyticsFilterProvider>
+            <BIExecutiveKpis
+              tbi={{
+                netMargin: "Marge nette",
+                payrollMass: "Masse salariale",
+                activeStaff: "Effectif actif",
+                attendanceRate: "Taux de Présence",
+                avgWorkHours: "Moy. Heures Trav.",
+                incompleteConfig: "Config. horaire incomplète",
+              }}
+              totalRevenue={100000}
+              totalExpenses={60000}
+              netProfit={40000}
+              profitMarginPercentage={40}
+              isSocialTaxEnabled={true}
+              activeEmployeesCount={3}
+              attendanceAggregates={{
+                attendanceRate: null,
+                attendanceFrequency: null,
+                latenessRate: 0,
+                absenceRate: 0,
+                avgHours: 7.5,
+                overrides: 1,
+              }}
+              totalAdvancesPending={0}
+              biSnapshot={incompleteSnap}
+              handleSaveSnapshot={() => {}}
+              accountingBasis="CASH"
+            />
+          </AnalyticsFilterProvider>
+        </ExecutiveFilterProvider>
+      );
+
+      expect(htmlWithRealHours).toContain("7.5 hrs");
+      expect(htmlWithRealHours).toContain("Config. horaire incomplète");
+    });
+
+    it("resolves tenant attendanceRules when employee docs lack dailyHours/weeklyHours and computes real Card 6 attendance KPIs even on unbounded date ranges", () => {
+      const finopsEmp: Employee = {
+        id: "emp_real_1",
+        firebase_uid: "uid_real_1",
+        business_id: BIZ_ID,
+        name: "Jean Teller",
+        status: "ACTIVE",
+        role: "EMPLOYEE",
+      } as any;
+
+      // Without businessSettings/attendanceRules -> strict Zero-Fallback INCOMPLETE_CONFIG preserved
+      const noSettingsRes = resolveEmployeeContractualHours(finopsEmp);
+      expect(noSettingsRes.isIncompleteConfig).toBe(true);
+      expect(noSettingsRes.dailyHours).toBeNull();
+      expect(noSettingsRes.resolutionSource).toBe("INCOMPLETE_CONFIG");
+
+      // With Firestore attendance_rules -> resolves TENANT_ATTENDANCE_RULES
+      const tenantSettings = {
+        standardHoursPerDay: 8,
+        workingDays: [1, 2, 3, 4, 5],
+        attendanceRules: {
+          standardHoursPerDay: 8,
+          workingDays: [1, 2, 3, 4, 5],
+        },
+      };
+      const rulesRes = resolveEmployeeContractualHours(finopsEmp, undefined, tenantSettings);
+      expect(rulesRes.isIncompleteConfig).toBe(false);
+      expect(rulesRes.dailyHours).toBe(8);
+      expect(rulesRes.workingDaysPerWeek).toBe(5);
+      expect(rulesRes.resolutionSource).toBe("TENANT_ATTENDANCE_RULES");
+
+      // Mon 2026-08-03 -> Fri 2026-08-07 (5 working days = 40h expected)
+      const logs: any[] = [
+        {
+          id: "log_1",
+          business_id: BIZ_ID,
+          employeeUid: "uid_real_1",
+          date: "2026-08-03",
+          checkIn: "08:00",
+          checkOut: "16:00",
+          realHours: 8,
+          status: "NORMAL",
+        },
+        {
+          id: "log_2",
+          business_id: BIZ_ID,
+          employeeId: "emp_real_1",
+          date: "2026-08-04",
+          checkIn: "08:00",
+          checkOut: "16:00",
+          realHours: 8,
+          status: "NORMAL",
+        },
+        {
+          id: "log_3",
+          business_id: BIZ_ID,
+          employeeId: "emp_real_1",
+          date: "2026-08-07",
+          checkIn: "08:00",
+          checkOut: "12:00",
+          realHours: 4,
+          status: "NORMAL",
+        },
+      ];
+
+      // 1) Explicit range (5 working days -> 40h expected; 20h worked = 50%; 3/5 days = 60%; avg 20/3 = 6.7h)
+      const explicitSnap = AnalyticsEngine.generateSnapshot({
+        period: "CUSTOM",
+        customRange: { startDate: "2026-08-03", endDate: "2026-08-07" },
+        employees: [finopsEmp],
+        transactions: [],
+        attendanceLogs: logs,
+        payrollRecords: [],
+        branches: [],
+        departments: [],
+        businessId: BIZ_ID,
+        businessSettings: tenantSettings,
+      });
+
+      expect(explicitSnap.incompleteConfigCount).toBe(0);
+      expect(explicitSnap.attendanceRate.currentValue).toBe(50);
+      expect(explicitSnap.attendanceFrequency.currentValue).toBe(60);
+      expect(explicitSnap.avgHoursWorked.currentValue).toBe(6.7);
+
+      // 2) Unbounded range ("Toutes les dates") -> uses effectiveAttendanceRange (2026-08-03..2026-08-07)
+      const unboundedSnap = AnalyticsEngine.generateSnapshot({
+        period: "CUSTOM",
+        customRange: { startDate: "", endDate: "" },
+        employees: [finopsEmp],
+        transactions: [],
+        attendanceLogs: logs,
+        payrollRecords: [],
+        branches: [],
+        departments: [],
+        businessId: BIZ_ID,
+        businessSettings: tenantSettings,
+      });
+
+      expect(unboundedSnap.incompleteConfigCount).toBe(0);
+      expect(unboundedSnap.attendanceRate.currentValue).toBe(50);
+      expect(unboundedSnap.attendanceFrequency.currentValue).toBe(60);
+      expect(unboundedSnap.avgHoursWorked.currentValue).toBe(6.7);
+    });
+
+    it("computes accurate real-data columns in WorkforceProfitabilityEngine and renders clean scorecard columns without +- or fake zeros", () => {
+      const depts: Department[] = [
+        { id: "dept_sales", business_id: BIZ_ID, name: "Ventes Commerciales", branchId: "br_main" } as any,
+      ];
+      const branches: Branch[] = [
+        { id: "br_main", business_id: BIZ_ID, name: "Siège Principal", code: "HQ" } as any,
+      ];
+      const emps: Employee[] = [
+        {
+          id: "emp_perf_1",
+          firebase_uid: "uid_perf_1",
+          business_id: BIZ_ID,
+          name: "Marc Commerce",
+          role: "CASHIER",
+          status: "ACTIVE",
+          departmentId: "dept_sales",
+          branchId: "br_main",
+        } as any,
+        {
+          id: "emp_perf_2",
+          firebase_uid: "uid_perf_2",
+          business_id: BIZ_ID,
+          name: "Paul Support",
+          role: "EMPLOYEE",
+          status: "ACTIVE",
+          departmentId: "dept_sales",
+          branchId: "br_main",
+        } as any,
+      ];
+      const tenantSettings = {
+        standardHoursPerDay: 8,
+        workingDays: [1, 2, 3, 4, 5],
+        socialTaxEnabled: true,
+        attendanceRules: {
+          standardHoursPerDay: 8,
+          workingDays: [1, 2, 3, 4, 5],
+        },
+      };
+
+      // Marc worked 24h out of 40h expected (Mon-Fri 2026-08-03..07) with Smart Attendance uid + minutes
+      // Paul has 0 attendance and 0 cost (should show N/D for ROI, Attendance? No, attendance has expectedHours=40 -> 0%, 0h; Rev/Heure -> N/D)
+      const logs: any[] = [
+        {
+          id: "att_m1",
+          business_id: BIZ_ID,
+          employeeUid: "uid_perf_1",
+          date: "2026-08-03",
+          status: "COMPLETED",
+          worked_minutes: 480, // 8h
+        },
+        {
+          id: "att_m2",
+          business_id: BIZ_ID,
+          employeeUid: "uid_perf_1",
+          date: "2026-08-04",
+          status: "LATE",
+          checkIn: { timestamp: "2026-08-04T09:00:00.000Z" },
+          checkOut: { timestamp: "2026-08-04T17:00:00.000Z" }, // 8h
+        },
+        {
+          id: "att_m3",
+          business_id: BIZ_ID,
+          employeeId: "emp_perf_1",
+          date: "2026-08-05",
+          status: "PRESENT",
+          realHours: 8, // 8h -> total 24h / 40h = 60%
+        },
+      ];
+
+      // Cash-disbursed payroll for Marc: 20,000 HTG gross + 2,000 employer contributions = 22,000 HTG
+      // Unpaid/void payroll for Paul should be excluded in CASH mode
+      const payrolls: any[] = [
+        {
+          id: "pay_m1",
+          business_id: BIZ_ID,
+          employeeId: "emp_perf_1",
+          status: "PAID",
+          paidAt: "2026-08-06",
+          period_start: "2026-08-03",
+          period_end: "2026-08-07",
+          gross_salary_cents: 2000000,
+          employer_contributions_cents: 200000,
+          currency: "HTG",
+        },
+        {
+          id: "pay_p_void",
+          business_id: BIZ_ID,
+          employeeId: "emp_perf_2",
+          status: "CANCELLED",
+          paidAt: "2026-08-06",
+          gross_salary_cents: 1500000,
+          currency: "HTG",
+        },
+      ];
+
+      // Marc generated 11,000 HTG revenue (negative margin -11,000 HTG, ROI -50%)
+      const txs: any[] = [
+        {
+          id: "tx_m1",
+          business_id: BIZ_ID,
+          employeeUid: "uid_perf_1",
+          type: "INCOME",
+          status: "POSTED",
+          date: "2026-08-04",
+          amount: 11000,
+          currency: "HTG",
+        },
+        {
+          id: "tx_m_void",
+          business_id: BIZ_ID,
+          employeeUid: "uid_perf_1",
+          type: "INCOME",
+          status: "VOID",
+          date: "2026-08-04",
+          amount: 99000,
+          currency: "HTG",
+        },
+      ];
+
+      const snap = AnalyticsEngine.generateSnapshot({
+        period: "CUSTOM",
+        customRange: { startDate: "2026-08-03", endDate: "2026-08-07" },
+        employees: emps,
+        transactions: txs,
+        attendanceLogs: logs,
+        payrollRecords: payrolls,
+        branches,
+        departments: depts,
+        businessId: BIZ_ID,
+        businessSettings: tenantSettings,
+        accountingMode: "CASH",
+      });
+
+      const marc = snap.workforceProfitability?.employees.find((e) => e.employeeId === "emp_perf_1");
+      const paul = snap.workforceProfitability?.employees.find((e) => e.employeeId === "emp_perf_2");
+      expect(marc).toBeDefined();
+      expect(paul).toBeDefined();
+      expect(marc!.attendance.workedHours).toBe(24);
+      expect(marc!.attendance.expectedHours).toBe(40);
+      expect(marc!.attendance.attendanceRate).toBe(60);
+      expect(marc!.financial.totalEmploymentCost).toBe(22000);
+      expect(marc!.profitability.employeeRevenue).toBe(11000);
+      expect(marc!.profitability.employeeGrossMargin).toBe(-11000);
+      expect(marc!.profitability.roi).toBe(-50);
+      // 11,000 / 24h = 458 HTG/h
+      expect(marc!.efficiency.revenuePerHour).toBe(458);
+
+      // Paul had CANCELLED payroll & 0 hours
+      expect(paul!.financial.totalEmploymentCost).toBe(0);
+      expect(paul!.attendance.workedHours).toBe(0);
+
+      // Render dashboard table with HTG snapshot and verify clean formatting (no "+-", N/D for zero-cost/zero-hour)
+      const htgHtml = renderToStaticMarkup(
+        <ExecutiveFilterProvider>
+          <WorkforceProfitabilityDashboard
+            initialTab="employee"
+            snapshotOverride={snap}
+            usdToHtgRate={130}
+          />
+        </ExecutiveFilterProvider>
+      );
+
+      expect(htgHtml).not.toContain("+-");
+      expect(htgHtml).toContain("Marc Commerce");
+      expect(htgHtml).toContain("Ventes Commerciales");
+      expect(htgHtml).toContain("22,000");
+      expect(htgHtml).toContain("11,000");
+      expect(htgHtml).toContain("-11,000");
+      expect(htgHtml).toContain("-50%");
+      expect(htgHtml).toContain("60%");
+      expect(htgHtml).toContain("24h • 1 R / 0 A");
+      expect(htgHtml).toContain("458/h");
+      expect(htgHtml).toContain("N/D");
+
+      // Render WorkforceIntelligenceFramework Leaderboard (analytics sub-tab) and verify real SSOT columns
+      const frameworkHtml = renderToStaticMarkup(
+        <I18nContext.Provider value={{ language: "fr", setLanguage: () => {}, t: {} as any }}>
+          <ExecutiveFilterProvider>
+            <WorkforceIntelligenceFramework
+              initialSubTab="analytics"
+              snapshotOverride={snap}
+              usdToHtgRate={130}
+            />
+          </ExecutiveFilterProvider>
+        </I18nContext.Provider>
+      );
+
+      expect(frameworkHtml).toContain("Classement Automatique des Collaborateurs");
+      expect(frameworkHtml).toContain("2026-08-03 → 2026-08-07");
+      expect(frameworkHtml).toContain("Marc Commerce");
+      expect(frameworkHtml).toContain("CASHIER");
+      expect(frameworkHtml).toContain("Ventes Commerciales");
+      expect(frameworkHtml).toContain("24h");
+      expect(frameworkHtml).toContain("60% / 40h");
+      expect(frameworkHtml).toContain("22,000 HTG");
+      expect(frameworkHtml).toContain("Brut 20,000 HTG + Chg 2,000 HTG");
+      expect(frameworkHtml).toContain("/ 100");
+    });
   });
 });
+

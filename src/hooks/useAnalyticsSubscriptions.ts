@@ -1,6 +1,6 @@
 // src/hooks/useAnalyticsSubscriptions.ts
 import { useState, useEffect, useMemo } from "react";
-import { collection, limit, orderBy } from "firebase/firestore";
+import { collection, limit } from "firebase/firestore";
 import { db } from "../lib/firebase";
 import { tenantQuery } from "../services/firestore/realtimeManager";
 import { FirestoreRealtimeManager } from "../services/firestore/FirestoreRealtimeManager";
@@ -101,28 +101,32 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
 
     console.debug(`[useAnalyticsSubscriptions] Initializing subscriptions for businessId: ${businessId}`);
 
-    // 1. Employees query with bound and order
-    const qEmp = tenantQuery(collection(db, "employees"), businessId, orderBy("name"), limit(200));
+    // 1. Employees query (avoid unindexed composite orderBy; sort in memory)
+    const qEmp = tenantQuery(collection(db, "employees"), businessId, limit(500));
     const unsubEmp = FirestoreRealtimeManager.registerListener(
       `employees:${businessId}`,
       "employees",
       qEmp,
       (data) => {
-        console.debug(`[useAnalyticsSubscriptions] Loaded ${data.length} employees`);
-        setEmployees(data as Employee[]);
+        const sorted = [...(data as Employee[])].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+        console.debug(`[useAnalyticsSubscriptions] Loaded ${sorted.length} employees`);
+        setEmployees(sorted);
         setLoadingStates((prev) => ({ ...prev, emp: false }));
       }
     );
 
-    // 2. Transactions query with bound and order
-    const qTx = tenantQuery(collection(db, "ledger_transactions"), businessId, orderBy("date", "desc"), limit(300));
+    // 2. Transactions query (aligned with useLedgerTransactions limit; sort in memory to prevent index failures)
+    const qTx = tenantQuery(collection(db, "ledger_transactions"), businessId, limit(3000));
     const unsubTx = FirestoreRealtimeManager.registerListener(
       `transactions:${businessId}`,
       "transactions",
       qTx,
       (data) => {
-        console.debug(`[useAnalyticsSubscriptions] Loaded ${data.length} transactions`);
-        setTransactions(data as LedgerTransaction[]);
+        const sorted = [...(data as LedgerTransaction[])].sort((a, b) =>
+          String(b.date || (b as any).transaction_date || "").localeCompare(String(a.date || (a as any).transaction_date || ""))
+        );
+        console.debug(`[useAnalyticsSubscriptions] Loaded ${sorted.length} transactions`);
+        setTransactions(sorted);
         setLoadingStates((prev) => ({ ...prev, tx: false }));
       }
     );
@@ -133,11 +137,24 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
 
     const updateCombinedAttendance = () => {
       const combinedMap = new Map<string, AttendanceRecord>();
-      logsDataArr.forEach((item) => {
-        if (item.id) combinedMap.set(item.id, item);
-      });
       recordsDataArr.forEach((item) => {
         if (item.id) combinedMap.set(item.id, item);
+      });
+      logsDataArr.forEach((item) => {
+        if (!item.id) return;
+        const existing = combinedMap.get(item.id);
+        if (!existing) {
+          combinedMap.set(item.id, item);
+        } else {
+          combinedMap.set(item.id, {
+            ...existing,
+            ...item,
+            checkIn: item.checkIn || existing.checkIn,
+            checkOut: item.checkOut || existing.checkOut,
+            realHours: item.realHours || existing.realHours || 0,
+            status: item.checkOut ? (item.status || existing.status) : existing.status,
+          });
+        }
       });
       const merged = Array.from(combinedMap.values());
       console.debug(`[useAnalyticsSubscriptions] Combined ${merged.length} attendance records`);
@@ -145,7 +162,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       setLoadingStates((prev) => ({ ...prev, att: false }));
     };
 
-    const qAttLogs = tenantQuery(collection(db, "attendance_logs"), businessId, limit(500));
+    const qAttLogs = tenantQuery(collection(db, "attendance_logs"), businessId, limit(3000));
     const unsubAttLogs = FirestoreRealtimeManager.registerListener(
       `attendance_logs:${businessId}`,
       "attendance_logs",
@@ -156,7 +173,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       }
     );
 
-    const qAttRecords = tenantQuery(collection(db, "attendance_records"), businessId, limit(500));
+    const qAttRecords = tenantQuery(collection(db, "attendance_records"), businessId, limit(3000));
     const unsubAttRecords = FirestoreRealtimeManager.registerListener(
       `attendance_records:${businessId}`,
       "attendance_records",
@@ -168,7 +185,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
     );
 
     // 4. Payroll Records query
-    const qPay = tenantQuery(collection(db, "payroll_records"), businessId, limit(200));
+    const qPay = tenantQuery(collection(db, "payroll_records"), businessId, limit(1000));
     const unsubPay = FirestoreRealtimeManager.registerListener(
       `payroll_records:${businessId}`,
       "payroll_records",
@@ -181,7 +198,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
     );
 
     // 4b. Payroll Cycles query
-    const qCycle = tenantQuery(collection(db, "payroll_cycles"), businessId, limit(50));
+    const qCycle = tenantQuery(collection(db, "payroll_cycles"), businessId, limit(100));
     const unsubCycle = FirestoreRealtimeManager.registerListener(
       `payroll_cycles:${businessId}`,
       "payroll_cycles",
@@ -193,20 +210,21 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       }
     );
 
-    // 5. Departments query
-    const qDept = tenantQuery(collection(db, "departments"), businessId, orderBy("name"), limit(50));
+    // 5. Departments query (avoid unindexed composite orderBy; sort in memory)
+    const qDept = tenantQuery(collection(db, "departments"), businessId, limit(200));
     const unsubDept = FirestoreRealtimeManager.registerListener(
       `departments:${businessId}`,
       "departments",
       qDept,
       (data) => {
-        setDepartments(data as Department[]);
+        const sorted = [...(data as Department[])].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+        setDepartments(sorted);
         setLoadingStates((prev) => ({ ...prev, dept: false }));
       }
     );
 
     // 6. Branches query
-    const qBranch = tenantQuery(collection(db, "branches"), businessId, limit(50));
+    const qBranch = tenantQuery(collection(db, "branches"), businessId, limit(100));
     const unsubBranch = FirestoreRealtimeManager.registerListener(
       `branches:${businessId}`,
       "branches",
@@ -218,7 +236,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
     );
 
     // 7. Employee Department Activity query
-    const qAct = tenantQuery(collection(db, "employee_department_activity"), businessId, limit(200));
+    const qAct = tenantQuery(collection(db, "employee_department_activity"), businessId, limit(500));
     const unsubAct = FirestoreRealtimeManager.registerListener(
       `employee_department_activity:${businessId}`,
       "employee_department_activity",
@@ -230,7 +248,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
     );
 
     // 8. Employee Contracts query
-    const qCont = tenantQuery(collection(db, "employee_contracts"), businessId, limit(200));
+    const qCont = tenantQuery(collection(db, "employee_contracts"), businessId, limit(500));
     const unsubCont = FirestoreRealtimeManager.registerListener(
       `employee_contracts:${businessId}`,
       "employee_contracts",
