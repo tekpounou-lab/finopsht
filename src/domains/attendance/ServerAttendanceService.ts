@@ -37,6 +37,7 @@ export interface ServerAttendanceCheckInInput {
   badgeId?: string;
   qrSignature?: string;
   badgePayload?: string | Record<string, unknown> | null;
+  qrPayloadHash?: string;
   overrideTimestamp?: string | Date;
 }
 
@@ -58,6 +59,7 @@ export interface ServerAttendanceCheckOutInput {
   badgeId?: string;
   qrSignature?: string;
   badgePayload?: string | Record<string, unknown> | null;
+  qrPayloadHash?: string;
   overrideTimestamp?: string | Date;
 }
 
@@ -300,14 +302,56 @@ export const ServerAttendanceService = {
       ? reqUser.business_id.trim()
       : null;
     const docBiz = extractCanonicalBusinessId(userData);
-    const empBiz = extractCanonicalBusinessId(empData);
+    let empBiz = extractCanonicalBusinessId(empData);
 
-    // Reject tenant conflicts across trusted sources
-    if (tokenBiz && docBiz && tokenBiz !== docBiz) {
+    // Reject tenant conflicts across trusted sources (SUPER_ADMIN may intentionally target another tenant via x-business-id)
+    if (!reqUser.isSuperAdmin && tokenBiz && docBiz && tokenBiz !== docBiz) {
       throw new FinopsException(
         "CROSS_TENANT_ATTENDANCE_DENIED",
         "Actor token business_id conflicts with user profile business_id."
       );
+    }
+
+    const preliminaryActorBiz = tokenBiz || docBiz || empBiz || null;
+
+    // Verified-email self-binding fallback (same tenant, no conflicting firebase_uid/uid/userId)
+    if (!empData && reqUser.emailVerified === true && typeof reqUser.email === "string" && reqUser.email.trim() && preliminaryActorBiz) {
+      const trimmedEmail = reqUser.email.trim();
+      const normalizedEmail = trimmedEmail.toLowerCase();
+      try {
+        let byEmailSnap = await adminDb
+          .collection("employees")
+          .where("email", "==", trimmedEmail)
+          .limit(5)
+          .get();
+        if (byEmailSnap.empty && normalizedEmail !== trimmedEmail) {
+          byEmailSnap = await adminDb
+            .collection("employees")
+            .where("email", "==", normalizedEmail)
+            .limit(5)
+            .get();
+        }
+        const candidateDocs = byEmailSnap.empty
+          ? []
+          : byEmailSnap.docs.map((d) => toRecordData(d)).filter((d): d is Record<string, any> => Boolean(d));
+        const safeMatch = candidateDocs.find((cand) => {
+          const candBiz = extractCanonicalBusinessId(cand);
+          if (!candBiz || candBiz !== preliminaryActorBiz) return false;
+          const candEmail = typeof cand.email === "string" ? cand.email.trim().toLowerCase() : "";
+          if (candEmail !== normalizedEmail) return false;
+          const boundUids = [cand.firebase_uid, cand.uid, cand.userId]
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => v.trim());
+          // Never bind to an employee record explicitly linked to a different UID
+          return boundUids.length === 0 || boundUids.includes(uid);
+        });
+        if (safeMatch) {
+          empData = safeMatch;
+          empBiz = extractCanonicalBusinessId(empData);
+        }
+      } catch {
+        // Fallback index tolerance
+      }
     }
 
     const canonicalActorBiz = tokenBiz || docBiz || empBiz || null;
@@ -479,23 +523,55 @@ export const ServerAttendanceService = {
       badgeId?: string;
       qrSignature?: string;
       badgePayload?: string | Record<string, unknown> | null;
+      qrPayloadHash?: string;
     }
   ): Promise<void> {
     const normalizedMethod = String(params.method || "QR").trim().toUpperCase();
     const isBadgeMethod = normalizedMethod === "QR" || normalizedMethod === "NFC";
     const hasBadgeData = Boolean(
-      params.badgeId || params.qrSignature || params.badgePayload
+      params.badgeId || params.qrSignature || params.badgePayload || params.qrPayloadHash
     );
 
     // GAP-ATT-07: QR and NFC methods MUST NEVER skip cryptographic verification when badge fields are omitted
     if (!isBadgeMethod && !hasBadgeData) return;
 
     let parsedPayload: Record<string, unknown> | null = null;
+    let rawPayloadString = "";
+    let decodedPayloadString = "";
     if (typeof params.badgePayload === "string" && params.badgePayload.trim()) {
+      const trimmedPayload = params.badgePayload.trim();
+      rawPayloadString = trimmedPayload;
+      let rawToParse = trimmedPayload;
+      if (rawToParse.startsWith("ey") && rawToParse.length > 20) {
+        try {
+          rawToParse = Buffer.from(rawToParse, "base64").toString("utf8");
+          decodedPayloadString = rawToParse.trim();
+        } catch {
+          // Keep original string for downstream validation
+        }
+      }
       try {
-        parsedPayload = JSON.parse(params.badgePayload);
-      } catch {
-        throw new FinopsException("FORGED_BADGE_PAYLOAD", "Malformed badge QR payload.");
+        const jsonVal = JSON.parse(rawToParse);
+        if (!jsonVal || typeof jsonVal !== "object" || Array.isArray(jsonVal)) {
+          throw new FinopsException("FORGED_BADGE_PAYLOAD", "Malformed badge QR payload.");
+        }
+        parsedPayload = jsonVal as Record<string, unknown>;
+      } catch (parseErr) {
+        if (parseErr instanceof FinopsException) throw parseErr;
+        if (trimmedPayload.includes("::")) {
+          const parts = trimmedPayload.split("::");
+          if ((parts[0] === "FINOPS" || parts[0] === "BADGE") && parts.length >= 4) {
+            parsedPayload = {
+              employee_id: (parts[1] || "").trim(),
+              business_id: (parts[2] || "").trim(),
+              signature: (parts[3] || "").trim()
+            };
+          } else {
+            throw new FinopsException("FORGED_BADGE_PAYLOAD", "Malformed badge QR payload.");
+          }
+        } else {
+          throw new FinopsException("FORGED_BADGE_PAYLOAD", "Malformed badge QR payload.");
+        }
       }
     } else if (params.badgePayload && typeof params.badgePayload === "object") {
       parsedPayload = params.badgePayload;
@@ -527,6 +603,13 @@ export const ServerAttendanceService = {
       );
     }
 
+    const payloadBadgeId =
+      typeof parsedPayload?.badge_id === "string"
+        ? parsedPayload.badge_id.trim()
+        : typeof parsedPayload?.badgeId === "string"
+          ? parsedPayload.badgeId.trim()
+          : "";
+
     const providedSig =
       (typeof params.qrSignature === "string" && params.qrSignature.trim()) ||
       (typeof parsedPayload?.signature === "string" && parsedPayload.signature.trim()) ||
@@ -539,6 +622,13 @@ export const ServerAttendanceService = {
       );
     }
 
+    const matchesBadgeSignature = (doc: Record<string, any> | null, sig: string): boolean => {
+      if (!doc || !sig) return false;
+      const storedSig = typeof doc.signature === "string" ? doc.signature.trim() : "";
+      const storedHash = typeof doc.tokenHash === "string" ? doc.tokenHash.trim() : "";
+      return (storedSig !== "" && storedSig === sig) || (storedHash !== "" && storedHash === sig);
+    };
+
     // Check for ambiguous duplicate ACTIVE badges across employee_badges
     const empBadgesSnap = await adminDb
       .collection("employee_badges")
@@ -548,7 +638,7 @@ export const ServerAttendanceService = {
       ? []
       : (empBadgesSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Record<string, any>[]);
     const activeEmpBadges = empBadges.filter(
-      (b) => String(b.status || "").toUpperCase() === "ACTIVE"
+      (b) => String(b.status || "").trim().toUpperCase() === "ACTIVE"
     );
 
     if (activeEmpBadges.length > 1) {
@@ -558,14 +648,55 @@ export const ServerAttendanceService = {
       );
     }
 
+    const requestedBadgeId =
+      typeof params.badgeId === "string" && params.badgeId.trim() ? params.badgeId.trim() : "";
+
     let badgeDoc: Record<string, any> | null = null;
-    if (params.badgeId && typeof params.badgeId === "string" && params.badgeId.trim()) {
-      const snap = await adminDb.collection("employee_badges").doc(params.badgeId.trim()).get();
-      badgeDoc = toRecordData(snap);
-    } else if (activeEmpBadges.length === 1) {
-      badgeDoc = activeEmpBadges[0];
-    } else if (empBadges.length > 0) {
-      badgeDoc = empBadges[0];
+    if (requestedBadgeId) {
+      const snap = await adminDb.collection("employee_badges").doc(requestedBadgeId).get();
+      const paramBadgeDoc = toRecordData(snap);
+      if (paramBadgeDoc) {
+        const paramBiz = extractCanonicalBusinessId(paramBadgeDoc);
+        const paramIsForeign =
+          !paramBiz ||
+          paramBiz !== canonicalBusinessId ||
+          paramBadgeDoc.employeeId !== targetEmployeeId;
+
+        if (paramIsForeign || matchesBadgeSignature(paramBadgeDoc, providedSig)) {
+          badgeDoc = paramBadgeDoc;
+        } else {
+          // Client supplied a stale badgeId that does not match the scanned QR signature.
+          // Resolve the actual badge referenced by the scanned QR (payloadBadgeId or signature match)
+          // so scanning a newly rotated ACTIVE badge succeeds and scanning an old REVOKED badge fails as BADGE_NOT_ACTIVE.
+          if (payloadBadgeId && payloadBadgeId !== requestedBadgeId) {
+            const payloadSnap = await adminDb.collection("employee_badges").doc(payloadBadgeId).get();
+            const payloadBadgeDoc = toRecordData(payloadSnap);
+            if (payloadBadgeDoc && matchesBadgeSignature(payloadBadgeDoc, providedSig)) {
+              badgeDoc = payloadBadgeDoc;
+            }
+          }
+          if (!badgeDoc) {
+            const sigMatchedDoc = empBadges.find((b) => matchesBadgeSignature(b, providedSig));
+            badgeDoc = sigMatchedDoc || paramBadgeDoc;
+          }
+        }
+      }
+    }
+
+    if (!badgeDoc && payloadBadgeId) {
+      const payloadSnap = await adminDb.collection("employee_badges").doc(payloadBadgeId).get();
+      badgeDoc = toRecordData(payloadSnap);
+    }
+
+    if (!badgeDoc) {
+      const sigMatchedDoc = empBadges.find((b) => matchesBadgeSignature(b, providedSig));
+      if (sigMatchedDoc) {
+        badgeDoc = sigMatchedDoc;
+      } else if (activeEmpBadges.length === 1) {
+        badgeDoc = activeEmpBadges[0];
+      } else if (empBadges.length > 0) {
+        badgeDoc = empBadges[0];
+      }
     }
 
     if (!badgeDoc) {
@@ -581,10 +712,11 @@ export const ServerAttendanceService = {
       throw new FinopsException("FORGED_BADGE_PAYLOAD", "Badge does not belong to target employee.");
     }
 
-    if (String(badgeDoc.status || "").toUpperCase() !== "ACTIVE") {
+    const badgeStatus = String(badgeDoc.status || "").trim().toUpperCase();
+    if (badgeStatus !== "ACTIVE") {
       throw new FinopsException(
         "BADGE_NOT_ACTIVE",
-        `Badge cannot be used because status is ${badgeDoc.status || "UNKNOWN"}.`
+        `Badge cannot be used because status is ${badgeStatus || "UNKNOWN"}.`
       );
     }
 
@@ -592,14 +724,77 @@ export const ServerAttendanceService = {
       throw new FinopsException("BADGE_EXPIRED", "Employee badge has expired.");
     }
 
-    const storedSig = typeof badgeDoc.signature === "string" ? badgeDoc.signature.trim() : "";
-    const storedHash = typeof badgeDoc.tokenHash === "string" ? badgeDoc.tokenHash.trim() : "";
-    const sigMatches =
-      (storedSig !== "" && storedSig === providedSig) ||
-      (storedHash !== "" && storedHash === providedSig);
-
-    if (!sigMatches) {
+    if (!matchesBadgeSignature(badgeDoc, providedSig)) {
       throw new FinopsException("INVALID_BADGE_SIGNATURE", "Badge cryptographic signature verification failed.");
+    }
+
+    // Verify SHA-256 qrPayloadHash integrity when persisted on the badge or explicitly supplied
+    const storedQrPayloadHash =
+      typeof badgeDoc.qrPayloadHash === "string" ? badgeDoc.qrPayloadHash.trim().toLowerCase() : "";
+    const providedQrPayloadHash =
+      typeof params.qrPayloadHash === "string" ? params.qrPayloadHash.trim().toLowerCase() : "";
+
+    const safeHashEqual = (a: string, b: string): boolean => {
+      if (!a || !b || a.length !== b.length) return false;
+      return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+    };
+
+    if (storedQrPayloadHash) {
+      if (providedQrPayloadHash && !safeHashEqual(providedQrPayloadHash, storedQrPayloadHash)) {
+        throw new FinopsException(
+          "INVALID_BADGE_HASH",
+          "Badge QR payload hash verification failed."
+        );
+      }
+
+      if (rawPayloadString) {
+        const computedRawHash = crypto
+          .createHash("sha256")
+          .update(rawPayloadString, "utf8")
+          .digest("hex")
+          .toLowerCase();
+        const computedDecodedHash =
+          decodedPayloadString && decodedPayloadString !== rawPayloadString
+            ? crypto
+                .createHash("sha256")
+                .update(decodedPayloadString, "utf8")
+                .digest("hex")
+                .toLowerCase()
+            : "";
+        const hashMatches =
+          safeHashEqual(computedRawHash, storedQrPayloadHash) ||
+          (computedDecodedHash !== "" && safeHashEqual(computedDecodedHash, storedQrPayloadHash));
+        if (!hashMatches) {
+          throw new FinopsException(
+            "INVALID_BADGE_HASH",
+            "Badge QR payload hash verification failed."
+          );
+        }
+      } else if (parsedPayload) {
+        const computedObjHash = crypto
+          .createHash("sha256")
+          .update(JSON.stringify(parsedPayload), "utf8")
+          .digest("hex")
+          .toLowerCase();
+        if (!safeHashEqual(computedObjHash, storedQrPayloadHash)) {
+          throw new FinopsException(
+            "INVALID_BADGE_HASH",
+            "Badge QR payload hash verification failed."
+          );
+        }
+      }
+    } else if (providedQrPayloadHash && rawPayloadString) {
+      const computedRawHash = crypto
+        .createHash("sha256")
+        .update(rawPayloadString, "utf8")
+        .digest("hex")
+        .toLowerCase();
+      if (!safeHashEqual(providedQrPayloadHash, computedRawHash)) {
+        throw new FinopsException(
+          "INVALID_BADGE_HASH",
+          "Badge QR payload hash verification failed."
+        );
+      }
     }
   },
 
@@ -796,7 +991,8 @@ export const ServerAttendanceService = {
       method,
       badgeId: input.badgeId,
       qrSignature: input.qrSignature,
-      badgePayload: input.badgePayload
+      badgePayload: input.badgePayload,
+      qrPayloadHash: input.qrPayloadHash
     });
 
     const localNow = input.overrideTimestamp ? new Date(input.overrideTimestamp) : new Date();
@@ -1197,7 +1393,8 @@ export const ServerAttendanceService = {
       method,
       badgeId: input.badgeId,
       qrSignature: input.qrSignature,
-      badgePayload: input.badgePayload
+      badgePayload: input.badgePayload,
+      qrPayloadHash: input.qrPayloadHash
     });
 
     const localNow = input.overrideTimestamp ? new Date(input.overrideTimestamp) : new Date();

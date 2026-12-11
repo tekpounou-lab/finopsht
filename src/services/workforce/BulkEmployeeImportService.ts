@@ -1033,6 +1033,7 @@ export class BulkEmployeeImportService {
 
       const badgeSig = `HMAC::${btoa(empId + plan.businessId).substring(0, 16).toUpperCase()}`;
       const badgePayload = {
+        badge_id: badgeId,
         employee_id: empId,
         business_id: plan.businessId,
         branch_id: row.branchId,
@@ -1050,6 +1051,7 @@ export class BulkEmployeeImportService {
         departmentId: row.departmentId,
         department_name: row.departmentName,
         role: row.role,
+        status: "PENDING",
         issuedAt: new Date().toISOString(),
         signature: badgeSig,
         qrPayload: JSON.stringify(badgePayload)

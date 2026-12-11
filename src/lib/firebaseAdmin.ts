@@ -313,6 +313,35 @@ export class VercelWifCredential implements Credential {
   }
 }
 
+/**
+ * Converts Fetch Headers (returned by google-auth-library v10+) or plain objects
+ * into an enumerable Record<string, string> required by @grpc/grpc-js (Object.keys)
+ * and google-gax REST fallback ({ ...authHeader }).
+ */
+export function normalizeAuthHeadersToRecord(
+  rawHeaders: Headers | Record<string, string> | Iterable<[string, string]> | null | undefined
+): Record<string, string> {
+  const record: Record<string, string> = {};
+  if (!rawHeaders) {
+    return record;
+  }
+  if (typeof (rawHeaders as Headers).forEach === "function") {
+    (rawHeaders as Headers).forEach((value, key) => {
+      if (key && value !== undefined && value !== null) {
+        record[key] = String(value);
+      }
+    });
+    return record;
+  }
+  for (const [key, value] of Object.entries(rawHeaders as Record<string, unknown>)) {
+    if (key && value !== undefined && value !== null) {
+      record[key] = String(value);
+    }
+  }
+  return record;
+}
+
+
 function inspectVercelWifEnv(env: NodeJS.ProcessEnv): {
   complete: boolean;
   anyProvided: boolean;
@@ -723,16 +752,17 @@ export function getAdminFirestore(): Firestore {
 
   if (cachedResolvedConfig?.credentialSource === "vercel_wif" && cachedResolvedConfig.wifAuthClient) {
     if (!cachedWifFirestore) {
+      const grpcAuthClient = cachedResolvedConfig.wifAuthClient;
       const googleAuth = new GoogleAuth({
         projectId: cachedResolvedConfig.projectId,
-        authClient: cachedResolvedConfig.wifAuthClient,
+        authClient: grpcAuthClient as unknown as BaseExternalAccountClient,
         scopes: VERCEL_WIF_OAUTH_SCOPES
       });
       cachedWifFirestore = new CloudFirestore({
         projectId: cachedResolvedConfig.projectId,
         databaseId: dbId,
         auth: googleAuth,
-        authClient: cachedResolvedConfig.wifAuthClient
+        authClient: grpcAuthClient
       }) as unknown as Firestore;
     }
     return cachedWifFirestore;

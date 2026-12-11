@@ -270,7 +270,11 @@ export async function authenticateIdentityOnly(
         }
         docBranchId = docBranchSnake || docBranchCamel || "";
       }
-    } catch (_dbErr) {
+    } catch (dbErr: any) {
+      const code = dbErr?.code !== undefined ? `code=${dbErr.code} ` : "";
+      console.error(
+        `[AuthMiddleware] Identity-only Firestore verification failed (${code}${String(dbErr?.message || "unknown").slice(0, 200)})`
+      );
       return res.status(503).json({
         error: "AUTH_VERIFICATION_UNAVAILABLE",
         message: "Unable to verify user authorization state against Firestore."
@@ -480,7 +484,11 @@ export async function authenticateToken(
         }
         docBranchId = docBranchSnake || docBranchCamel || "";
       }
-    } catch (_dbErr) {
+    } catch (dbErr: any) {
+      const code = dbErr?.code !== undefined ? `code=${dbErr.code} ` : "";
+      console.error(
+        `[AuthMiddleware] Firestore verification failed (${code}${String(dbErr?.message || "unknown").slice(0, 200)})`
+      );
       return res.status(503).json({
         error: "AUTH_VERIFICATION_UNAVAILABLE",
         message: "Unable to verify user authorization state against Firestore."

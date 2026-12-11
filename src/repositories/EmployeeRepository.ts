@@ -588,33 +588,8 @@ export class EmployeeRepository {
 
     await setDoc(doc(db, "employees", id), newEmp);
 
-    // Auto-provision permanent deterministic badge for QR attendance
-    try {
-      const badgeId = `bdg_${id}`;
-      const badgeSig = `HMAC::${btoa(id + newEmp.business_id).substring(0, 16).toUpperCase()}`;
-      const badgePayload = {
-        employee_id: id,
-        business_id: newEmp.business_id,
-        branch_id: newEmp.branchId || "BRANCH_DEFAULT",
-        department_id: newEmp.departmentId || "DEP_DEFAULT",
-        role: newEmp.role || "EMPLOYEE",
-        signature: badgeSig
-      };
-      const badge = {
-        id: badgeId,
-        employeeId: id,
-        business_id: newEmp.business_id,
-        branchId: newEmp.branchId || "BRANCH_DEFAULT",
-        departmentId: newEmp.departmentId || "DEP_DEFAULT",
-        role: newEmp.role || "EMPLOYEE",
-        issuedAt: new Date().toISOString(),
-        signature: badgeSig,
-        qrPayload: JSON.stringify(badgePayload)
-      };
-      await setDoc(doc(db, "employee_badges", badgeId), badge);
-    } catch (badgeErr) {
-      console.warn("[EmployeeRepository] Auto-badge generation warning:", badgeErr);
-    }
+    // Official cryptographically signed QR badges are issued atomically on the backend
+    // via BadgeAdminService (/api/staff/badges/generate) with explicit ACTIVE status and qrPayloadHash.
 
     EventBus.publish(EventBus.createEvent({
       correlationId: `create_${id}`,

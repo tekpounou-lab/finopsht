@@ -22,15 +22,9 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
   const [isDownloading, setIsDownloading] = useState(false);
   const badgeRef = useRef<HTMLDivElement>(null);
 
-  const badgeSignature = badge?.signature || `HMAC::${btoa(employee.id + employee.business_id).substring(0, 16).toUpperCase()}`;
-  const payloadValue = badge?.qrPayload || JSON.stringify({
-    employee_id: employee.id,
-    business_id: employee.business_id,
-    branch_id: employee.branchId || "BRANCH_DEFAULT",
-    department_id: employee.departmentId || "DEP_DEFAULT",
-    role: employee.role,
-    signature: badgeSignature
-  });
+  const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
+  const badgeSignature = badge?.signature || "";
+  const payloadValue = badge?.qrPayload || "";
 
   const handleDownload = async () => {
     if (!badgeRef.current) return;
@@ -83,7 +77,11 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
           <div>
             <div className="flex items-center gap-2 mb-1">
               <h4 className="text-slate-200 font-bold text-sm uppercase tracking-tight">Badge d'Identité Numérique</h4>
-              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[8px] font-bold animate-pulse">ACTIVE</span>
+              {hasIssuedBadge ? (
+                <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[8px] font-bold animate-pulse">ACTIVE</span>
+              ) : (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[8px] font-bold">NON ÉMIS</span>
+              )}
             </div>
             <p className="text-[10px] font-mono text-slate-500 uppercase tracking-widest">Digital Access Control • SSOT Verified</p>
           </div>
@@ -158,18 +156,26 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                   </div>
 
                   <div className="w-48 h-48 p-2 rounded-3xl border-4 mb-6 flex items-center justify-center shadow-inner relative" style={{ backgroundColor: "#ffffff", borderColor: "#0f172a", borderStyle: "solid" }}>
-                    <QRCodeSVG 
-                      value={payloadValue} 
-                      size={155} 
-                      level="M" 
-                      fgColor="#000000" 
-                      bgColor="#ffffff" 
-                      includeMargin={true}
-                      marginSize={2}
-                    />
-                    <div className="absolute -bottom-2 text-white text-[8px] font-mono px-3 py-1 rounded-full border-2 border-white" style={{ backgroundColor: "#0f172a", borderStyle: "solid", borderColor: "#ffffff" }}>
-                      HMAC:{badgeSignature.substring(6, 12)}
-                    </div>
+                    {hasIssuedBadge ? (
+                      <>
+                        <QRCodeSVG 
+                          value={payloadValue} 
+                          size={155} 
+                          level="M" 
+                          fgColor="#000000" 
+                          bgColor="#ffffff" 
+                          includeMargin={true}
+                          marginSize={2}
+                        />
+                        <div className="absolute -bottom-2 text-white text-[8px] font-mono px-3 py-1 rounded-full border-2 border-white" style={{ backgroundColor: "#0f172a", borderStyle: "solid", borderColor: "#ffffff" }}>
+                          HMAC:{badgeSignature.substring(0, 8) || "SIGNED"}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-center text-xs font-mono font-bold text-amber-700 bg-amber-50 border border-dashed border-amber-300 rounded-2xl p-4">
+                        BADGE NON ÉMIS
+                      </div>
+                    )}
                   </div>
 
                   <div className="text-center space-y-1 mb-8">
@@ -185,7 +191,7 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                   <div className="w-full pt-6 border-t border-slate-100 flex gap-3">
                     <button
                       onClick={handleDownload}
-                      disabled={isDownloading}
+                      disabled={isDownloading || !hasIssuedBadge}
                       className="flex-1 py-3 bg-slate-950 hover:bg-slate-850 text-white rounded-2xl text-xs font-bold font-mono uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer shadow-lg active:scale-95 transition-all disabled:opacity-50"
                     >
                       {isDownloading ? (

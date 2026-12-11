@@ -32,6 +32,26 @@ function extractBusinessId(record: Record<string, any> | null | undefined): stri
   return typeof val === "string" ? val.trim() : "";
 }
 
+const INACTIVE_EMPLOYEE_STATUSES = new Set([
+  "INACTIVE",
+  "SUSPENDED",
+  "TERMINATED",
+  "ARCHIVED",
+  "DISABLED",
+  "REVOKED"
+]);
+
+export function computeQrPayloadHash(qrPayload: string): string {
+  return crypto.createHash("sha256").update(qrPayload.trim(), "utf8").digest("hex");
+}
+
+function isEmployeeInactive(empData: Record<string, any> | null | undefined): boolean {
+  if (!empData) return true;
+  if (empData.active === false || empData.isActive === false) return true;
+  const status = String(empData.status || "").trim().toUpperCase();
+  return Boolean(status && INACTIVE_EMPLOYEE_STATUSES.has(status));
+}
+
 function isBadgeExpired(badge: Record<string, any>): boolean {
   if (!badge?.expiresAt) return false;
   const ts = new Date(badge.expiresAt).getTime();
@@ -42,6 +62,11 @@ export class BadgeAdminService {
   /**
    * Emits or rotates an employee QR/NFC badge inside an atomic Admin SDK transaction.
    * Reuses the exact qrPayload & signature contract validated by useQRScanner and ServerAttendanceService.
+   * Lifecycle:
+   * - Default (`initialStatus = "ACTIVE"`): atomically generates and activates a cryptographically signed badge
+   *   with SHA-256 `qrPayloadHash` and revokes any prior active, pending, or legacy status-less badges.
+   * - Explicit (`initialStatus = "PENDING"`): creates a pending badge that cannot be used for attendance
+   *   until explicitly activated via `activateBadge()` (`PENDING -> ACTIVE -> REVOKED`).
    */
   public static async generateOrGetBadge(params: {
     adminDb: any;
@@ -55,6 +80,9 @@ export class BadgeAdminService {
     const forceRegenerate = Boolean(body?.forceRegenerate);
     const badgeType: "QR" | "NFC" =
       String(body?.type || "QR").trim().toUpperCase() === "NFC" ? "NFC" : "QR";
+    const rawInitialStatus = String(body?.initialStatus || "ACTIVE").trim().toUpperCase();
+    const initialStatus: "PENDING" | "ACTIVE" =
+      rawInitialStatus === "PENDING" ? "PENDING" : "ACTIVE";
 
     if (!employeeId) {
       throw new FinopsException("MISSING_EMPLOYEE_ID", "employeeId is required.");
@@ -77,7 +105,8 @@ export class BadgeAdminService {
         employeeId,
         businessId: targetBusinessId,
         forceRegenerate,
-        type: badgeType
+        type: badgeType,
+        initialStatus
       },
       prepareReads: async (transaction, auth) => {
         if (!BADGE_WRITE_ROLES.has(auth.role)) {
@@ -90,16 +119,18 @@ export class BadgeAdminService {
         const empRef = adminDb.collection("employees").doc(employeeId);
         const empSnap = await transaction.get(empRef);
 
-        const activeBadgesQuery = adminDb
+        // Read ALL badges for this employee in this tenant so legacy status-less and PENDING badges
+        // are deterministically cleaned up / revoked on rotation.
+        const allBadgesQuery = adminDb
           .collection("employee_badges")
           .where("business_id", "==", auth.businessId)
-          .where("employeeId", "==", employeeId)
-          .where("status", "==", "ACTIVE");
-        const activeBadgesSnap = await transaction.get(activeBadgesQuery);
+          .where("employeeId", "==", employeeId);
+        const allBadgesSnap = await transaction.get(allBadgesQuery);
 
         return {
+          empRef,
           empSnap,
-          activeBadgeDocs: activeBadgesSnap?.docs || []
+          allBadgeDocs: allBadgesSnap?.docs || []
         };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
@@ -116,6 +147,13 @@ export class BadgeAdminService {
           throw new FinopsException(
             "TENANT_ISOLATION_VIOLATION",
             "Target employee belongs to a different business."
+          );
+        }
+
+        if (isEmployeeInactive(empData)) {
+          throw new FinopsException(
+            "TARGET_EMPLOYEE_INACTIVE",
+            `Employee '${employeeId}' is inactive and cannot receive a badge.`
           );
         }
 
@@ -136,17 +174,48 @@ export class BadgeAdminService {
           }
         }
 
-        const activeDocs = reads.activeBadgeDocs.filter((d: any) => {
+        const nonRevokedDocs = reads.allBadgeDocs.filter((d: any) => {
           const data = d.data() || {};
-          return String(data.status || "").toUpperCase() === "ACTIVE";
+          return String(data.status || "").trim().toUpperCase() !== "REVOKED";
+        });
+
+        const activeDocs = nonRevokedDocs.filter((d: any) => {
+          const data = d.data() || {};
+          return String(data.status || "").trim().toUpperCase() === "ACTIVE";
         });
 
         // Return existing valid ACTIVE badge if regeneration is not explicitly requested
-        if (!forceRegenerate && activeDocs.length === 1) {
+        // and there are no stale/legacy non-revoked duplicates.
+        if (
+          !forceRegenerate &&
+          initialStatus === "ACTIVE" &&
+          activeDocs.length === 1 &&
+          nonRevokedDocs.length === 1
+        ) {
           const existing = { id: activeDocs[0].id, ...activeDocs[0].data() } as ExtendedEmployeeBadge;
-          if (!isBadgeExpired(existing)) {
+          if (!isBadgeExpired(existing) && existing.signature && existing.qrPayload) {
+            const ensuredHash = existing.qrPayloadHash || computeQrPayloadHash(existing.qrPayload);
+            const normalizedExisting: ExtendedEmployeeBadge = {
+              ...existing,
+              qrPayloadHash: ensuredHash
+            };
+            if (!existing.qrPayloadHash) {
+              const existingRef = adminDb.collection("employee_badges").doc(existing.id);
+              transaction.set(
+                existingRef,
+                { qrPayloadHash: ensuredHash, updatedAt: serverIsoDate },
+                { merge: true }
+              );
+            }
+            if (empData.badgeId !== existing.id || empData.qr_status !== "ACTIVE") {
+              transaction.set(
+                reads.empRef,
+                { badgeId: existing.id, qr_status: "ACTIVE", updatedAt: serverIsoDate },
+                { merge: true }
+              );
+            }
             return {
-              result: { reused: true, badge: existing },
+              result: { reused: true, badge: normalizedExisting },
               audit: {
                 action: "STAFF_BADGE_READ_ACTIVE",
                 referenceId: existing.id,
@@ -158,8 +227,9 @@ export class BadgeAdminService {
           }
         }
 
-        // Atomic revocation of any existing ACTIVE badges (guarantees at most 1 ACTIVE badge)
-        for (const docSnap of activeDocs) {
+        // Atomic revocation of any existing non-revoked badges (ACTIVE, PENDING, or legacy status-less)
+        // Guarantees at most 1 non-revoked badge per employee.
+        for (const docSnap of nonRevokedDocs) {
           const oldRef = adminDb.collection("employee_badges").doc(docSnap.id);
           transaction.set(
             oldRef,
@@ -180,12 +250,15 @@ export class BadgeAdminService {
         const departmentId = String(empData.departmentId || empData.department_id || "DEP_DEFAULT").trim();
 
         const qrPayloadObj = {
+          badge_id: badgeId,
           employee_id: employeeId,
           business_id: auth.businessId,
           branch_id: empBranchId,
           role: empRole,
           signature
         };
+        const qrPayload = JSON.stringify(qrPayloadObj);
+        const qrPayloadHash = computeQrPayloadHash(qrPayload);
 
         const expiresDate = new Date(serverIsoDate);
         expiresDate.setFullYear(expiresDate.getFullYear() + 1);
@@ -199,13 +272,16 @@ export class BadgeAdminService {
           role: empRole,
           issuedAt: serverIsoDate,
           signature,
-          qrPayload: JSON.stringify(qrPayloadObj),
+          qrPayload,
+          qrPayloadHash,
           type: badgeType,
           tokenHash: signature,
-          status: "ACTIVE",
+          status: initialStatus,
           createdAt: serverIsoDate,
           expiresAt: expiresDate.toISOString(),
           generatedBy: auth.uid,
+          activatedAt: initialStatus === "ACTIVE" ? serverIsoDate : null,
+          activatedBy: initialStatus === "ACTIVE" ? auth.uid : null,
           lastUsedAt: null,
           securityVersion: 1,
           ...(body?.hardwareId ? { hardwareId: String(body.hardwareId) } : {}),
@@ -215,18 +291,30 @@ export class BadgeAdminService {
         const newBadgeRef = adminDb.collection("employee_badges").doc(badgeId);
         transaction.set(newBadgeRef, newBadge, { merge: false });
 
+        // Keep employee badge pointer and qr_status consistent in the same atomic transaction
+        transaction.set(
+          reads.empRef,
+          {
+            badgeId,
+            qr_status: initialStatus,
+            updatedAt: serverIsoDate
+          },
+          { merge: true }
+        );
+
         return {
           result: { reused: false, badge: newBadge },
           audit: {
-            action: activeDocs.length > 0 ? "STAFF_BADGE_ROTATED" : "STAFF_BADGE_ISSUED",
+            action: nonRevokedDocs.length > 0 ? "STAFF_BADGE_ROTATED" : "STAFF_BADGE_ISSUED",
             referenceId: badgeId,
             status: "SUCCESS",
-            details: `${activeDocs.length > 0 ? "Rotated" : "Issued"} badge ${badgeId} for employee ${employeeId} (revoked ${activeDocs.length} prior active badge(s))`,
+            details: `${nonRevokedDocs.length > 0 ? "Rotated" : "Issued"} ${initialStatus} badge ${badgeId} for employee ${employeeId} (revoked ${nonRevokedDocs.length} prior badge(s))`,
             metadata: {
               employeeId,
               badgeId,
               branchId: empBranchId,
-              revokedCount: activeDocs.length,
+              status: initialStatus,
+              revokedCount: nonRevokedDocs.length,
               type: badgeType
             }
           }
@@ -237,6 +325,238 @@ export class BadgeAdminService {
     return {
       replayed,
       reused: result.reused,
+      badge: result.badge
+    };
+  }
+
+  /**
+   * Explicitly activates a PENDING employee badge (`PENDING -> ACTIVE`).
+   * Enforces RBAC, tenant/branch scope, active employee status, and rejects REVOKED or EXPIRED badges.
+   */
+  public static async activateBadge(params: {
+    adminDb: any;
+    actor: AuthenticatedUser | undefined;
+    idempotencyKey: string;
+    badgeId: string;
+    body?: Record<string, any>;
+  }): Promise<{ replayed: boolean; activated: boolean; badge: ExtendedEmployeeBadge }> {
+    const { adminDb, actor, idempotencyKey, badgeId, body } = params;
+    const targetBusinessId = String(body?.businessId || body?.business_id || actor?.business_id || "").trim();
+
+    if (!badgeId) {
+      throw new FinopsException("MISSING_BADGE_ID", "badgeId is required.");
+    }
+    if (!targetBusinessId) {
+      throw new FinopsException("MISSING_BUSINESS_ID", "businessId is required.");
+    }
+
+    const { replayed, result } = await FinancialTransactionContext.execute({
+      adminDb,
+      authorization: {
+        actor,
+        operation: "LEDGER_WRITE",
+        targetBusinessId
+      },
+      operationName: "STAFF_BADGE_ACTIVATE",
+      idempotencyKey,
+      requestPayload: {
+        badgeId,
+        businessId: targetBusinessId
+      },
+      prepareReads: async (transaction, auth) => {
+        if (!BADGE_WRITE_ROLES.has(auth.role)) {
+          throw new FinopsException(
+            "FORBIDDEN_ROLE",
+            `Role '${auth.role}' is not authorized to activate employee badges.`
+          );
+        }
+
+        const badgeRef = adminDb.collection("employee_badges").doc(badgeId);
+        const badgeSnap = await transaction.get(badgeRef);
+        if (!badgeSnap?.exists) {
+          return { badgeRef, badgeSnap, empRef: null, empSnap: null, siblingBadgeDocs: [] };
+        }
+
+        const badgeData = badgeSnap.data() || {};
+        const empId = String(badgeData.employeeId || "").trim();
+        let empRef: any = null;
+        let empSnap: any = null;
+        let siblingBadgeDocs: any[] = [];
+
+        if (empId) {
+          empRef = adminDb.collection("employees").doc(empId);
+          empSnap = await transaction.get(empRef);
+          const siblingQuery = adminDb
+            .collection("employee_badges")
+            .where("business_id", "==", auth.businessId)
+            .where("employeeId", "==", empId);
+          const siblingSnap = await transaction.get(siblingQuery);
+          siblingBadgeDocs = siblingSnap?.docs || [];
+        }
+
+        return { badgeRef, badgeSnap, empRef, empSnap, siblingBadgeDocs };
+      },
+      validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
+        if (!reads.badgeSnap?.exists) {
+          throw new FinopsException("BADGE_NOT_FOUND", `Badge '${badgeId}' does not exist.`);
+        }
+
+        const existing = { id: reads.badgeSnap.id, ...reads.badgeSnap.data() } as ExtendedEmployeeBadge;
+        if (extractBusinessId(existing) !== auth.businessId) {
+          throw new FinopsException("TENANT_ISOLATION_VIOLATION", "Badge belongs to another business.");
+        }
+
+        if (!reads.empSnap?.exists) {
+          throw new FinopsException(
+            "TARGET_EMPLOYEE_NOT_FOUND",
+            `Employee '${existing.employeeId}' does not exist.`
+          );
+        }
+
+        const empData = reads.empSnap.data() || {};
+        if (extractBusinessId(empData) !== auth.businessId) {
+          throw new FinopsException(
+            "TENANT_ISOLATION_VIOLATION",
+            "Target employee belongs to a different business."
+          );
+        }
+
+        if (isEmployeeInactive(empData)) {
+          throw new FinopsException(
+            "TARGET_EMPLOYEE_INACTIVE",
+            `Employee '${existing.employeeId}' is inactive and cannot have an active badge.`
+          );
+        }
+
+        const empBranchId = extractBranchId(empData) || existing.branchId || "BRANCH_DEFAULT";
+        const actorBranchId = actor?.branch_id ? String(actor.branch_id).trim() : "";
+        if (auth.role === "MANAGER") {
+          if (!actorBranchId) {
+            throw new FinopsException(
+              "MISSING_BRANCH_SCOPE",
+              "Manager must have an assigned branch to activate employee badges."
+            );
+          }
+          if (empBranchId !== "BRANCH_DEFAULT" && empBranchId !== actorBranchId) {
+            throw new FinopsException(
+              "FORBIDDEN_BRANCH_ACCESS",
+              "Manager cannot activate a badge outside their assigned branch."
+            );
+          }
+        }
+
+        const currentStatus = String(existing.status || "").trim().toUpperCase();
+        if (currentStatus === "REVOKED") {
+          throw new FinopsException(
+            "BADGE_REVOKED_IMMUTABLE",
+            "A revoked badge cannot be reactivated. Issue a new badge instead."
+          );
+        }
+
+        if (isBadgeExpired(existing)) {
+          throw new FinopsException(
+            "BADGE_EXPIRED",
+            "An expired badge cannot be activated. Issue a new badge instead."
+          );
+        }
+
+        if (!existing.signature || !existing.qrPayload) {
+          throw new FinopsException(
+            "BADGE_INVALID_STATE_TRANSITION",
+            "Badge lacks valid cryptographic signature or QR payload and must be regenerated."
+          );
+        }
+
+        const qrPayloadHash = existing.qrPayloadHash || computeQrPayloadHash(existing.qrPayload);
+
+        if (currentStatus === "ACTIVE") {
+          const normalizedExisting: ExtendedEmployeeBadge = {
+            ...existing,
+            qrPayloadHash
+          };
+          return {
+            result: { activated: false, badge: normalizedExisting },
+            audit: {
+              action: "STAFF_BADGE_ACTIVATE_NOOP",
+              referenceId: badgeId,
+              status: "SUCCESS",
+              details: `Badge ${badgeId} for employee ${existing.employeeId} is already ACTIVE`,
+              metadata: { badgeId, employeeId: existing.employeeId }
+            }
+          };
+        }
+
+        if (currentStatus !== "PENDING") {
+          throw new FinopsException(
+            "BADGE_INVALID_STATE_TRANSITION",
+            `Badge '${badgeId}' cannot be activated from status '${currentStatus || "UNKNOWN"}'.`
+          );
+        }
+
+        // Revoke any other non-revoked badges for this employee to guarantee single active badge
+        let revokedSiblings = 0;
+        for (const docSnap of reads.siblingBadgeDocs) {
+          if (docSnap.id === badgeId) continue;
+          const siblingData = docSnap.data() || {};
+          if (String(siblingData.status || "").trim().toUpperCase() === "REVOKED") continue;
+          const siblingRef = adminDb.collection("employee_badges").doc(docSnap.id);
+          transaction.set(
+            siblingRef,
+            {
+              ...siblingData,
+              status: "REVOKED",
+              revokedAt: serverIsoDate,
+              revokedBy: auth.uid,
+              updatedAt: serverIsoDate
+            },
+            { merge: true }
+          );
+          revokedSiblings += 1;
+        }
+
+        const updated: ExtendedEmployeeBadge = {
+          ...existing,
+          status: "ACTIVE",
+          qrPayloadHash,
+          activatedAt: serverIsoDate,
+          activatedBy: auth.uid,
+          updatedAt: serverIsoDate
+        };
+
+        transaction.set(reads.badgeRef, updated, { merge: false });
+        if (reads.empRef) {
+          transaction.set(
+            reads.empRef,
+            {
+              badgeId,
+              qr_status: "ACTIVE",
+              updatedAt: serverIsoDate
+            },
+            { merge: true }
+          );
+        }
+
+        return {
+          result: { activated: true, badge: updated },
+          audit: {
+            action: "STAFF_BADGE_ACTIVATED",
+            referenceId: badgeId,
+            status: "SUCCESS",
+            details: `Activated badge ${badgeId} for employee ${existing.employeeId} (revoked ${revokedSiblings} sibling badge(s))`,
+            metadata: {
+              badgeId,
+              employeeId: existing.employeeId,
+              branchId: empBranchId,
+              revokedSiblings
+            }
+          }
+        };
+      }
+    });
+
+    return {
+      replayed,
+      activated: result.activated,
       badge: result.badge
     };
   }
@@ -349,7 +669,13 @@ export class BadgeAdminService {
         }
         const badgeRef = adminDb.collection("employee_badges").doc(badgeId);
         const badgeSnap = await transaction.get(badgeRef);
-        return { badgeRef, badgeSnap };
+        let empRef: any = null;
+        let empSnap: any = null;
+        if (badgeSnap?.exists && badgeSnap.data()?.employeeId) {
+          empRef = adminDb.collection("employees").doc(String(badgeSnap.data().employeeId));
+          empSnap = await transaction.get(empRef);
+        }
+        return { badgeRef, badgeSnap, empRef, empSnap };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
         if (!reads.badgeSnap?.exists) {
@@ -376,13 +702,23 @@ export class BadgeAdminService {
           ...existing,
           status: "REVOKED",
           ...(body?.reason ? { revocationReason: String(body.reason).trim() } : {}),
+          revokedAt: serverIsoDate,
+          revokedBy: auth.uid,
           updatedAt: serverIsoDate
-        } as ExtendedEmployeeBadge & { revokedAt?: string; revokedBy?: string };
-
-        (updated as any).revokedAt = serverIsoDate;
-        (updated as any).revokedBy = auth.uid;
+        };
 
         transaction.set(reads.badgeRef, updated, { merge: false });
+
+        if (reads.empRef && reads.empSnap?.exists && reads.empSnap.data()?.badgeId === badgeId) {
+          transaction.set(
+            reads.empRef,
+            {
+              qr_status: "REVOKED",
+              updatedAt: serverIsoDate
+            },
+            { merge: true }
+          );
+        }
 
         return {
           result: { badge: updated },

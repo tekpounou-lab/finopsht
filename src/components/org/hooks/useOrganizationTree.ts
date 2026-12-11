@@ -6,6 +6,7 @@ import { checkEmailUniquenessGlobal } from "../../../utils/uniqueness";
 import { db } from "../../../lib/firebase";
 import { doc, updateDoc } from "firebase/firestore";
 import { finopsEventOrchestrator } from "../../../services/finopsEventOrchestrator";
+import { BadgeRepository } from "../../../repositories/BadgeRepository";
 
 export interface TreeNode {
   id: string;
@@ -192,30 +193,27 @@ export function useOrganizationTree({
       const emp = employees.find((e) => e.id === employeeId);
       if (!emp) return;
 
-      const fakeSignature = `HMAC::${btoa(emp.id + emp.business_id).substring(0, 16).toUpperCase()}`;
-      const newBadgeId = "bad_" + emp.id;
-      const newBadge: EmployeeBadge = {
-        id: newBadgeId,
+      const businessId = emp.business_id || currentBusiness?.id || "";
+      if (!businessId) return;
+
+      const issuedBadge = await BadgeRepository.generateBadge({
         employeeId: emp.id,
-        business_id: emp.business_id,
-        branchId: emp.branchId || emp.branch_id || "main",
-        departmentId: emp.departmentId || emp.department_id || "general",
+        businessId,
+        branchId: emp.branchId || emp.branch_id || "BRANCH_DEFAULT",
+        departmentId: emp.departmentId || emp.department_id || "DEP_DEFAULT",
         role: emp.role,
-        qrPayload: JSON.stringify({
-          empId: emp.id,
-          bizId: emp.business_id,
-          name: emp.name,
-          role: emp.role,
-          issueDate: new Date().toISOString(),
-          signature: fakeSignature,
-        }),
-        issuedAt: new Date().toISOString(),
-        signature: fakeSignature,
-      };
+        type: "QR",
+        actor: {
+          id: currentUser?.id || "ADMIN",
+          name: currentUser?.name || "Admin",
+          role: currentRole
+        },
+        forceRegenerate: true
+      });
 
       setEmployeeBadges((prev) => {
-        const filtered = prev.filter((b) => b.employeeId !== employeeId);
-        return [...filtered, newBadge];
+        const filtered = prev.filter((b) => b.employeeId !== employeeId && b.id !== issuedBadge.id);
+        return [...filtered, issuedBadge];
       });
 
       const ev: ERPEvent = {
@@ -223,12 +221,12 @@ export function useOrganizationTree({
         business_id: currentBusiness?.id,
         timestamp: new Date().toISOString(),
         type: "HR_BADGE_ISSUED",
-        payload: { message: `Badge régénéré pour ${emp.name}` },
+        payload: { message: `Badge régénéré et activé pour ${emp.name}` },
         checksum: generateSignature(emp.id),
       };
       onAddEvent(ev);
     },
-    [employees, currentBusiness?.id, currentUser?.name, setEmployeeBadges, onAddEvent]
+    [employees, currentBusiness?.id, currentRole, currentUser?.id, currentUser?.name, setEmployeeBadges, onAddEvent]
   );
 
   return {

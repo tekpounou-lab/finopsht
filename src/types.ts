@@ -805,8 +805,16 @@ export interface EmployeeBadge {
   department_name?: string;
   role: string;
   issuedAt: string;
-  signature: string; // HMAC SHA256 simulation signature
+  signature: string; // Cryptographic badge signature
   qrPayload: string; // JSON payload represented as QR string
+  qrPayloadHash?: string; // SHA-256 hex digest of canonical qrPayload
+  tokenHash?: string;
+  status?: "PENDING" | "ACTIVE" | "SUSPENDED" | "REVOKED";
+  expiresAt?: string;
+  activatedAt?: string | null;
+  activatedBy?: string | null;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
 }
 
 export interface EmployeeContract {

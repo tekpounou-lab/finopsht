@@ -36,6 +36,7 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "ADJUSTMENT_APPROVAL_FORBIDDEN" ||
     code === "MAKER_CHECKER_VIOLATION" ||
     code === "INVALID_BADGE_SIGNATURE" ||
+    code === "INVALID_BADGE_HASH" ||
     code === "FORGED_BADGE_PAYLOAD" ||
     code === "BADGE_NOT_ACTIVE" ||
     code === "BADGE_EXPIRED"
@@ -80,6 +81,9 @@ function mapAttendanceErrorStatus(code: string): number {
 function handleAttendanceRouteError(res: Response, err: unknown): void {
   if (err instanceof FinopsException) {
     const status = mapAttendanceErrorStatus(err.code);
+    if (status === 403) {
+      console.warn(`[AttendanceRoute] 403 ${err.code}: ${err.message}`);
+    }
     res.status(status).json({
       success: false,
       error: err.code,

@@ -459,12 +459,32 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
     String(currentRole || "").toUpperCase()
   );
 
+  const isBadgeStrictlyActive = (badge: any): boolean => {
+    if (!badge) return false;
+    if (String(badge.status || "").trim().toUpperCase() !== "ACTIVE") return false;
+    if (badge.expiresAt) {
+      const ts = new Date(badge.expiresAt).getTime();
+      if (Number.isFinite(ts) && ts < Date.now()) return false;
+    }
+    return Boolean(badge.signature && badge.qrPayload);
+  };
+
   const resolveActiveBadgeForEmployee = (empId: string | undefined): ExtendedEmployeeBadge | null => {
     if (!empId) return null;
     const local = localBadgesByEmployee[empId];
-    if (local && local.status === "ACTIVE") return local;
+    if (isBadgeStrictlyActive(local)) return local;
     const found = employeeBadges?.find(
-      (b) => b.employeeId === empId && String((b as any).status || "ACTIVE").toUpperCase() === "ACTIVE"
+      (b) => b.employeeId === empId && isBadgeStrictlyActive(b)
+    );
+    return (found as ExtendedEmployeeBadge) || null;
+  };
+
+  const resolvePendingBadgeForEmployee = (empId: string | undefined): ExtendedEmployeeBadge | null => {
+    if (!empId) return null;
+    const local = localBadgesByEmployee[empId];
+    if (local && String(local.status || "").trim().toUpperCase() === "PENDING") return local;
+    const found = employeeBadges?.find(
+      (b) => b.employeeId === empId && String((b as any).status || "").trim().toUpperCase() === "PENDING"
     );
     return (found as ExtendedEmployeeBadge) || null;
   };
@@ -490,6 +510,31 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
         },
         forceRegenerate
       });
+      setLocalBadgesByEmployee((prev) => ({ ...prev, [emp.id]: badge }));
+      return badge;
+    } catch {
+      return null;
+    } finally {
+      setIsMutatingBadge(false);
+    }
+  };
+
+  const handleActivateBadge = async (
+    emp: Employee,
+    badgeId: string
+  ): Promise<ExtendedEmployeeBadge | null> => {
+    if (isMutatingBadge || !canManageBadges || !badgeId) return null;
+    setIsMutatingBadge(true);
+    try {
+      const badge = await BadgeRepository.activateBadge(
+        badgeId,
+        {
+          id: currentUser?.id || "actor",
+          name: currentUser?.name || currentUser?.email || "Manager",
+          role: String(currentRole || "OWNER")
+        },
+        currentBusiness?.id || emp.business_id
+      );
       setLocalBadgesByEmployee((prev) => ({ ...prev, [emp.id]: badge }));
       return badge;
     } catch {
@@ -1113,10 +1158,12 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
             branchName={targetBranch?.name || "Siège Principal"}
             departmentName={targetDept?.name || "Non assigné"}
             activeBadge={targetBadge}
+            pendingBadge={resolvePendingBadgeForEmployee(targetEmp?.id)}
             assignedTills={resolveAssignedTillsForEmployee(targetEmp)}
             canManageBadges={canManageBadges}
             isMutatingBadge={isMutatingBadge}
             onGenerateBadge={handleGenerateOrRotateBadge}
+            onActivateBadge={handleActivateBadge}
             payrollRecords={payrollRecords}
             ledgerTransactions={ledgerTransactions}
           />

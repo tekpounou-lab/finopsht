@@ -85,15 +85,9 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
     }
   };
 
-  const badgeSignature = badge?.signature || `HMAC::${btoa(employee.id + employee.business_id).substring(0, 16).toUpperCase()}`;
-  const payloadValue = badge?.qrPayload || JSON.stringify({
-    employee_id: employee.id,
-    business_id: employee.business_id,
-    branch_id: employee.branchId || "BRANCH_DEFAULT",
-    department_id: employee.departmentId || "DEP_DEFAULT",
-    role: employee.role,
-    signature: badgeSignature
-  });
+  const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
+  const badgeSignature = badge?.signature || "";
+  const payloadValue = badge?.qrPayload || "";
 
   return (
     <div className="space-y-6" id="view-badge-section">
@@ -126,18 +120,26 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
         </div>
 
         <div className="w-56 h-56 p-2 rounded-[2rem] border-4 mb-8 flex items-center justify-center relative" style={{ backgroundColor: "#ffffff", borderColor: "#0f172a", borderStyle: "solid" }}>
-          <QRCodeSVG 
-            value={payloadValue} 
-            size={185} 
-            level="M" 
-            fgColor="#000000" 
-            bgColor="#ffffff" 
-            includeMargin={true}
-            marginSize={2}
-          />
-          <div className="absolute -bottom-3 text-white text-[10px] font-mono px-4 py-1.5 rounded-full border-2 border-white" style={{ backgroundColor: "#0f172a", borderStyle: "solid", borderColor: "#ffffff" }}>
-            HMAC:{badgeSignature.substring(6, 12)}
-          </div>
+          {hasIssuedBadge ? (
+            <>
+              <QRCodeSVG 
+                value={payloadValue} 
+                size={185} 
+                level="M" 
+                fgColor="#000000" 
+                bgColor="#ffffff" 
+                includeMargin={true}
+                marginSize={2}
+              />
+              <div className="absolute -bottom-3 text-white text-[10px] font-mono px-4 py-1.5 rounded-full border-2 border-white" style={{ backgroundColor: "#0f172a", borderStyle: "solid", borderColor: "#ffffff" }}>
+                HMAC:{badgeSignature.substring(0, 8) || "SIGNED"}
+              </div>
+            </>
+          ) : (
+            <div className="w-full h-full flex items-center justify-center text-center text-xs font-mono font-bold text-amber-700 bg-amber-50 border border-dashed border-amber-300 rounded-2xl p-4">
+              BADGE NON ÉMIS
+            </div>
+          )}
         </div>
 
         <div className="text-center space-y-2 mb-10">
@@ -182,7 +184,7 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
           )}
           <button
             onClick={handleDownloadPdf}
-            disabled={isDownloading}
+            disabled={isDownloading || !hasIssuedBadge}
             className="px-4 py-2 bg-cyan-500/10 border border-cyan-500/30 hover:border-cyan-400/50 text-cyan-400 text-xs font-mono font-bold rounded-xl transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
           >
             {isDownloading ? (

@@ -224,15 +224,28 @@ export function MyWorkspace({
     );
   }, [resolvedEmployee.id, resolvedEmployee.email, resolvedEmployee.business_id, resolvedEmployee.role]);
 
-  // Single Source of Truth Badge Resolution
+  // Single Source of Truth Badge Resolution — strictly ACTIVE and non-expired
+  const isStrictActiveBadge = (b: any): boolean => {
+    if (!b) return false;
+    if (String(b.status || "").trim().toUpperCase() !== "ACTIVE") return false;
+    if (b.expiresAt) {
+      const ts = new Date(b.expiresAt).getTime();
+      if (Number.isFinite(ts) && ts < Date.now()) return false;
+    }
+    return Boolean(b.signature && b.qrPayload);
+  };
+
   const activeBadge =
-    badge ||
+    (isStrictActiveBadge(badge) ? badge : undefined) ||
     employeeBadges.find(
       (b) =>
-        b.id === resolvedEmployee.badgeId ||
-        b.employeeId === resolvedEmployee.id ||
-        (b as any).employee_id === resolvedEmployee.id ||
-        (resolvedEmployee.email && (b as any).email && (b as any).email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim())
+        isStrictActiveBadge(b) &&
+        (b.id === resolvedEmployee.badgeId ||
+          b.employeeId === resolvedEmployee.id ||
+          (b as any).employee_id === resolvedEmployee.id ||
+          (resolvedEmployee.email &&
+            (b as any).email &&
+            (b as any).email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim()))
     );
 
   // Single Source of Truth Contract Resolution

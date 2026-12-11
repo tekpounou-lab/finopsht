@@ -274,11 +274,17 @@ export function UnifiedAttendanceKioskModal({
     ) => {
       const payloadToProcess = (payloadOverride !== undefined ? payloadOverride : scannedQrString).trim();
       const targetMode = modeOverride || scanMode;
+      const looksLikeStructuredQrPayload =
+        payloadToProcess.startsWith("{") ||
+        (payloadToProcess.startsWith("ey") && payloadToProcess.length > 20) ||
+        payloadToProcess.includes("::");
       const isManualDropdownSelection =
         sourceOverride === "MANUAL_SELECT" ||
-        (sourceOverride === undefined &&
-          !!selectedManualEmp &&
-          (payloadToProcess === selectedManualEmp.id || empSearchQuery.trim() === selectedManualEmp.name));
+        (sourceOverride !== "QR_SCAN" &&
+          !looksLikeStructuredQrPayload &&
+          ((!!selectedManualEmp &&
+            (payloadToProcess === selectedManualEmp.id || empSearchQuery.trim() === selectedManualEmp.name)) ||
+            (empSearchQuery.trim().length > 0 && payloadToProcess === empSearchQuery.trim())));
       const attendanceMethod: "QR" | "MANUAL" = isManualDropdownSelection ? "MANUAL" : "QR";
 
       if (!payloadToProcess) {
@@ -308,6 +314,7 @@ export function UnifiedAttendanceKioskModal({
         let branchId = "";
         let role = "";
         let signature = "";
+        let scannedBadgeId = "";
 
         // 1. Parse JSON, Base64 JSON, or structured delimited payload
         try {
@@ -326,6 +333,7 @@ export function UnifiedAttendanceKioskModal({
             branchId = String(payloadObj.branch_id || payloadObj.branchId || "").trim();
             role = String(payloadObj.role || "").trim();
             signature = String(payloadObj.signature || "").trim();
+            scannedBadgeId = String(payloadObj.badge_id || payloadObj.badgeId || "").trim();
           } else if (typeof payloadObj === "string" || typeof payloadObj === "number") {
             employeeId = String(payloadObj).trim();
           }
@@ -367,15 +375,29 @@ export function UnifiedAttendanceKioskModal({
         }
 
         // 3. Multi-tenant isolation & badge cryptographic verification
-        const activeBadge =
-          employeeBadges.find((b) => b.employeeId === emp.id && (b as any).status === "ACTIVE") ||
-          employeeBadges.find((b) => b.employeeId === emp.id);
+        const empBadgeList = employeeBadges.filter((b) => b.employeeId === emp.id);
+        const activeBadge = isManualDropdownSelection
+          ? undefined
+          : (scannedBadgeId
+              ? empBadgeList.find((b) => b.id === scannedBadgeId)
+              : undefined) ||
+            (signature
+              ? empBadgeList.find(
+                  (b) =>
+                    (typeof b.signature === "string" && b.signature.trim() === signature) ||
+                    (typeof (b as any).tokenHash === "string" && String((b as any).tokenHash).trim() === signature)
+                )
+              : undefined) ||
+            (!scannedBadgeId
+              ? empBadgeList.find((b) => String((b as any).status || "").trim().toUpperCase() === "ACTIVE") ||
+                empBadgeList[0]
+              : undefined);
         const badgeSec = verifyScannedBadgeSecurity({
           emp,
           activeBadge,
-          allEmployeeBadges: employeeBadges,
-          signature,
-          payloadBusinessId: businessId,
+          allEmployeeBadges: isManualDropdownSelection ? undefined : employeeBadges,
+          signature: isManualDropdownSelection ? undefined : signature,
+          payloadBusinessId: isManualDropdownSelection ? undefined : businessId,
           currentBusinessId: current_business_id,
           requireSignature: !isManualDropdownSelection
         });
@@ -505,6 +527,7 @@ export function UnifiedAttendanceKioskModal({
           }
 
           try {
+            const isBadgeScan = attendanceMethod !== "MANUAL";
             const session = await AttendanceRepository.checkIn({
               employeeId: emp.id,
               businessId: authDecision.canonicalBusinessId || emp.business_id || current_business_id,
@@ -517,9 +540,13 @@ export function UnifiedAttendanceKioskModal({
               deviceTime: timeStr,
               deviceTimezone: devMeta.deviceTimezone,
               deviceInfo: devMeta.userAgent,
-              badgeId: activeBadge?.id,
-              qrSignature: signature || undefined,
-              badgePayload: payloadToProcess
+              ...(isBadgeScan
+                ? {
+                    badgeId: scannedBadgeId || activeBadge?.id,
+                    qrSignature: signature || undefined,
+                    badgePayload: payloadToProcess
+                  }
+                : {})
             });
 
             const newRecord: AttendanceRecord = {
@@ -599,6 +626,7 @@ export function UnifiedAttendanceKioskModal({
           }
 
           try {
+            const isBadgeScan = attendanceMethod !== "MANUAL";
             const session = await AttendanceRepository.checkOut({
               sessionId: exists.id,
               employeeId: emp.id,
@@ -610,9 +638,13 @@ export function UnifiedAttendanceKioskModal({
               deviceTime: timeStr,
               deviceTimezone: devMeta.deviceTimezone,
               deviceInfo: devMeta.userAgent,
-              badgeId: activeBadge?.id,
-              qrSignature: signature || undefined,
-              badgePayload: payloadToProcess
+              ...(isBadgeScan
+                ? {
+                    badgeId: scannedBadgeId || activeBadge?.id,
+                    qrSignature: signature || undefined,
+                    badgePayload: payloadToProcess
+                  }
+                : {})
             });
 
             const totalHours = session?.totalMinutes ? Number((session.totalMinutes / 60).toFixed(2)) : 8;

@@ -111,6 +111,7 @@ export interface BadgeVerificationResult {
   reasonCode?:
     | "CROSS_TENANT"
     | "BADGE_REVOKED"
+    | "BADGE_NOT_ACTIVE"
     | "BADGE_EXPIRED"
     | "INVALID_SIGNATURE"
     | "AMBIGUOUS_ACTIVE_BADGES";
@@ -178,12 +179,19 @@ export function verifyScannedBadgeSecurity(params: {
       };
     }
 
-    const badgeStatus = String(activeBadge.status || "").toUpperCase();
+    const badgeStatus = String(activeBadge.status || "").trim().toUpperCase();
     if (badgeStatus === "REVOKED" || badgeStatus === "SUSPENDED") {
       return {
         valid: false,
         reasonCode: "BADGE_REVOKED",
         message: `Badge refusé : statut ${badgeStatus}.`
+      };
+    }
+    if (badgeStatus !== "ACTIVE") {
+      return {
+        valid: false,
+        reasonCode: "BADGE_NOT_ACTIVE",
+        message: `Badge non actif (${badgeStatus || "INCONNU"}). Activez ou régénérez le badge avant le pointage.`
       };
     }
     if (activeBadge.expiresAt && new Date(activeBadge.expiresAt).getTime() < Date.now()) {

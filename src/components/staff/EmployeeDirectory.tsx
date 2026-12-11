@@ -249,10 +249,20 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
   );
 
   const resolveActiveBadge = (empId: string): ExtendedEmployeeBadge | null => {
+    const isStrictActive = (badge: any): boolean => {
+      if (!badge) return false;
+      if (String(badge.status || "").trim().toUpperCase() !== "ACTIVE") return false;
+      if (badge.expiresAt) {
+        const ts = new Date(badge.expiresAt).getTime();
+        if (Number.isFinite(ts) && ts < Date.now()) return false;
+      }
+      return Boolean(badge.signature && badge.qrPayload);
+    };
+
     const local = localBadgesByEmployee[empId];
-    if (local && local.status === "ACTIVE") return local;
+    if (isStrictActive(local)) return local;
     const fromProp = employeeBadges.find(
-      (b) => b.employeeId === empId && String((b as any).status || "ACTIVE").toUpperCase() === "ACTIVE"
+      (b) => b.employeeId === empId && isStrictActive(b)
     ) as ExtendedEmployeeBadge | undefined;
     return fromProp || null;
   };

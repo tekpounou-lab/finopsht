@@ -14,6 +14,7 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
   const isStateChanging = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
 
   const headers: Record<string, string> = {
+    "Accept": "application/json",
     "X-Requested-With": "XMLHttpRequest",
     "X-Client-Session-Id": CSRFService.getSessionId(),
     ...(options?.headers as Record<string, string> || {})
@@ -43,6 +44,7 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
     
     response = await fetch(url, {
       ...options,
+      credentials: options?.credentials ?? "include",
       headers,
       signal: controller.signal
     });
@@ -72,16 +74,62 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
         const parsedErr = JSON.parse(trimmed);
-        throw new Error(parsedErr.error || parsedErr.message || `HTTP ${response.status}`);
+        const errCode = typeof parsedErr?.error === "string" ? parsedErr.error.trim() : "";
+        const errMsg = typeof parsedErr?.message === "string" ? parsedErr.message.trim() : "";
+        const combined =
+          errCode && errMsg && errCode !== errMsg
+            ? `${errCode}: ${errMsg}`
+            : errMsg || errCode || `HTTP ${response.status}`;
+        throw new Error(combined);
       } catch (e: any) {
         if (e.message && !e.message.startsWith("HTTP")) throw e;
+      }
+    }
+    if (trimmed.startsWith("<")) {
+      const lowerHtml = trimmed.toLowerCase();
+      if (response.status === 403 || lowerHtml.includes("<title>403 forbidden</title>")) {
+        throw new Error(
+          `HTTP 403 (${url}) : Requête refusée par le serveur (badge inactif, droits insuffisants ou contrôle de sécurité).`
+        );
+      }
+      if (lowerHtml.includes("<title>starting server...</title>")) {
+        throw new Error(
+          `HTTP ${response.status} (${url}) : Service backend momentanément indisponible ou non authentifié sur Firestore Admin dans cet environnement d'aperçu.`
+        );
       }
     }
     throw new Error(`HTTP ${response.status}: ${trimmed.slice(0, 200)}`);
   }
 
   if (trimmed.startsWith("<")) {
-    throw new Error(`Expected JSON response from ${url}, but received HTML.`);
+    const lowerHtml = trimmed.toLowerCase();
+    let finalPath = "";
+    try {
+      if (response.url) {
+        const parsed = new URL(response.url);
+        finalPath = parsed.pathname;
+      }
+    } catch {
+      finalPath = "";
+    }
+    if (lowerHtml.includes("<title>starting server...</title>")) {
+      throw new Error(
+        `Backend API momentanément indisponible (503 intercepté par le proxy d'aperçu sur ${url}). Dans l'aperçu AI Studio sans identifiants Firebase Admin (WIF Vercel), les routes protégées Admin SDK ne peuvent pas vérifier Firestore ; testez cette route sur l'environnement Vercel configuré avec WIF.`
+      );
+    }
+    const isPreviewCookieRedirect =
+      response.redirected &&
+      (finalPath.includes("__cookie_check") ||
+        finalPath.includes("login") ||
+        finalPath.includes("auth"));
+    if (isPreviewCookieRedirect) {
+      throw new Error(
+        `Session d'aperçu expirée ou redirigée (${url} -> ${finalPath}). Rechargez la page pour réauthentifier la session puis réessayez.`
+      );
+    }
+    throw new Error(
+      `Expected JSON response from ${url}, but received HTML${finalPath ? ` (${finalPath})` : ""}. Vérifiez que l'application est servie avec le backend API (/api/*) et rechargez la page.`
+    );
   }
 
   try {

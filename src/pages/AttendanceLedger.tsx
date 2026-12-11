@@ -379,6 +379,7 @@ export default function AttendanceLedger({
       let branchId = "";
       let role = "";
       let signature = "";
+      let scannedBadgeId = "";
 
       // 1. Attempt JSON, Base64 JSON, or delimited payload parse
       try {
@@ -395,6 +396,7 @@ export default function AttendanceLedger({
           branchId = String(payloadObj.branch_id || payloadObj.branchId || "").trim();
           role = String(payloadObj.role || "").trim();
           signature = String(payloadObj.signature || "").trim();
+          scannedBadgeId = String(payloadObj.badge_id || payloadObj.badgeId || "").trim();
         } else if (typeof payloadObj === "string" || typeof payloadObj === "number") {
           employeeId = String(payloadObj).trim();
         }
@@ -434,8 +436,20 @@ export default function AttendanceLedger({
       }
 
       // Tenant isolation & badge signature security verification
-      const activeBadge = employeeBadges.find((b) => b.employeeId === emp.id && (b as any).status === "ACTIVE")
-        || employeeBadges.find((b) => b.employeeId === emp.id);
+      const empBadgeList = employeeBadges.filter((b) => b.employeeId === emp.id);
+      const activeBadge =
+        (scannedBadgeId ? empBadgeList.find((b) => b.id === scannedBadgeId) : undefined) ||
+        (signature
+          ? empBadgeList.find(
+              (b) =>
+                (typeof b.signature === "string" && b.signature.trim() === signature) ||
+                (typeof (b as any).tokenHash === "string" && String((b as any).tokenHash).trim() === signature)
+            )
+          : undefined) ||
+        (!scannedBadgeId
+          ? empBadgeList.find((b) => String((b as any).status || "").trim().toUpperCase() === "ACTIVE") ||
+            empBadgeList[0]
+          : undefined);
       const badgeSec = verifyScannedBadgeSecurity({
         emp,
         activeBadge,
@@ -556,7 +570,7 @@ export default function AttendanceLedger({
           deviceTime: timeStr,
           deviceTimezone: devMeta.deviceTimezone,
           deviceInfo: devMeta.userAgent,
-          badgeId: activeBadge?.id,
+          badgeId: scannedBadgeId || activeBadge?.id,
           qrSignature: signature || undefined,
           badgePayload: payloadToProcess
         }).then((session) => {
@@ -648,7 +662,7 @@ export default function AttendanceLedger({
           deviceTime: timeStr,
           deviceTimezone: devMeta.deviceTimezone,
           deviceInfo: devMeta.userAgent,
-          badgeId: activeBadge?.id,
+          badgeId: scannedBadgeId || activeBadge?.id,
           qrSignature: signature || undefined,
           badgePayload: payloadToProcess
         }).then((session) => {

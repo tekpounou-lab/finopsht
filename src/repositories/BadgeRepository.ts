@@ -6,10 +6,17 @@ import { EventBus } from "../modules/runtime/EventBus";
 export interface ExtendedEmployeeBadge extends EmployeeBadge {
   type: "QR" | "NFC";
   tokenHash: string;
-  status: "ACTIVE" | "SUSPENDED" | "REVOKED";
+  qrPayloadHash?: string;
+  status: "PENDING" | "ACTIVE" | "SUSPENDED" | "REVOKED";
   createdAt: string;
   expiresAt: string;
   generatedBy: string;
+  activatedAt?: string | null;
+  activatedBy?: string | null;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
+  revocationReason?: string;
+  updatedAt?: string;
   lastUsedAt: string | null;
   securityVersion: number;
   hardwareId?: string;
@@ -38,7 +45,11 @@ export const BadgeRepository = {
         if (!snap.empty) {
           const activeBadge = snap.docs
             .map((d) => ({ id: d.id, ...d.data() } as ExtendedEmployeeBadge))
-            .find((b) => String(b.status || "").toUpperCase() === "ACTIVE");
+            .find((b) => {
+              if (String(b.status || "").toUpperCase() !== "ACTIVE") return false;
+              if (b.expiresAt && new Date(b.expiresAt).getTime() < Date.now()) return false;
+              return true;
+            });
           if (activeBadge) return activeBadge;
         }
       } catch (e) {
@@ -55,7 +66,9 @@ export const BadgeRepository = {
           `/api/staff/badges/employee/${encodeURIComponent(employeeId)}${qs}`,
           {
             method: "GET",
+            credentials: "include",
             headers: {
+              Accept: "application/json",
               Authorization: `Bearer ${token}`
             }
           }
@@ -85,6 +98,7 @@ export const BadgeRepository = {
     type: "QR" | "NFC";
     actor: { id: string; name: string; role: string };
     forceRegenerate?: boolean;
+    initialStatus?: "PENDING" | "ACTIVE";
     hardwareId?: string;
     serialNumber?: string;
   }): Promise<ExtendedEmployeeBadge> {
@@ -98,7 +112,9 @@ export const BadgeRepository = {
 
     const response = await fetch("/api/staff/badges/generate", {
       method: "POST",
+      credentials: "include",
       headers: {
+        Accept: "application/json",
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
         "X-Idempotency-Key": idempotencyKey
@@ -111,6 +127,7 @@ export const BadgeRepository = {
         role: params.role,
         type: params.type,
         forceRegenerate: Boolean(params.forceRegenerate),
+        ...(params.initialStatus ? { initialStatus: params.initialStatus } : {}),
         ...(params.hardwareId ? { hardwareId: params.hardwareId } : {}),
         ...(params.serialNumber ? { serialNumber: params.serialNumber } : {})
       })
@@ -142,6 +159,60 @@ export const BadgeRepository = {
   },
 
   /**
+   * Activates a PENDING badge atomically via the backend API (PENDING -> ACTIVE).
+   * Revoked badges cannot be re-activated.
+   */
+  async activateBadge(
+    badgeId: string,
+    actor: { id: string; name: string; role: string },
+    businessId?: string
+  ): Promise<ExtendedEmployeeBadge> {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour activer un badge.");
+    }
+
+    const token = await currentUser.getIdToken();
+    const response = await fetch(`/api/staff/badges/${encodeURIComponent(badgeId)}/activate`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-Idempotency-Key": `bdg_act_${badgeId}_${Date.now()}`
+      },
+      body: JSON.stringify({
+        ...(businessId ? { businessId } : {})
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.badge) {
+      const err: any = new Error(
+        data?.message || `Échec de l'activation du badge (${response.status})`
+      );
+      err.code = data?.code || "BADGE_ACTIVATION_FAILED";
+      throw err;
+    }
+
+    const activated = data.badge as ExtendedEmployeeBadge;
+    EventBus.publish(
+      EventBus.createEvent({
+        correlationId: `badge_activate_${badgeId}`,
+        actorId: actor.id,
+        businessId: businessId || activated.business_id || "",
+        module: "WORKFORCE",
+        aggregate: "BADGE",
+        type: "BadgeAssigned",
+        payload: activated
+      })
+    );
+
+    return activated;
+  },
+
+  /**
    * Revokes a badge immediately via the backend API.
    */
   async revokeBadge(
@@ -158,7 +229,9 @@ export const BadgeRepository = {
     const token = await currentUser.getIdToken();
     const response = await fetch(`/api/staff/badges/${encodeURIComponent(badgeId)}/revoke`, {
       method: "POST",
+      credentials: "include",
       headers: {
+        Accept: "application/json",
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
         "X-Idempotency-Key": `bdg_rev_${badgeId}_${Date.now()}`

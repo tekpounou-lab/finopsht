@@ -2777,7 +2777,7 @@ export async function createApp() {
     }
   });
 
-  // BADGE-05: Backend-owned Atomic Employee Badge Generation / Rotation / Lookup / Revocation
+  // BADGE-05: Backend-owned Atomic Employee Badge Generation / Activation / Rotation / Lookup / Revocation
   app.post("/api/staff/badges/generate", authenticateToken, async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.generateOrGetBadge({
@@ -2792,12 +2792,49 @@ export async function createApp() {
       });
     } catch (error: any) {
       const code = error?.code || "BADGE_GENERATION_FAILED";
-      const status = code === "TARGET_EMPLOYEE_NOT_FOUND" ? 404 : mapLedgerErrorToStatus(code);
+      const status =
+        code === "TARGET_EMPLOYEE_NOT_FOUND"
+          ? 404
+          : code === "TARGET_EMPLOYEE_INACTIVE"
+            ? 422
+            : mapLedgerErrorToStatus(code);
       return res.status(status).json({
         success: false,
         error: code,
         code,
         message: error?.message || "Failed to generate employee badge."
+      });
+    }
+  });
+
+  app.post("/api/staff/badges/:badgeId/activate", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await BadgeAdminService.activateBadge({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        badgeId: req.params.badgeId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "BADGE_ACTIVATION_FAILED";
+      const status =
+        code === "BADGE_NOT_FOUND" || code === "TARGET_EMPLOYEE_NOT_FOUND"
+          ? 404
+          : code === "BADGE_REVOKED_IMMUTABLE" || code === "BADGE_EXPIRED"
+            ? 409
+            : code === "TARGET_EMPLOYEE_INACTIVE"
+              ? 422
+              : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to activate employee badge."
       });
     }
   });

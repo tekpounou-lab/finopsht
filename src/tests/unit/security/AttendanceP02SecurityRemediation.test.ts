@@ -893,6 +893,119 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
       });
       expect(okQr.status).toBe(200);
     });
+
+    it("4.3 Accepts valid Base64 JSON and FINOPS:: delimited QR payloads while still rejecting forged signatures", async () => {
+      mockAdminStore.set("employee_badges/b_fmt", {
+        id: "b_fmt",
+        employeeId: "emp_alpha_b1",
+        business_id: BIZ_ALPHA,
+        status: "ACTIVE",
+        signature: "SIG_FMT_OK"
+      });
+
+      const base64Payload = Buffer.from(
+        JSON.stringify({ employee_id: "emp_alpha_b1", business_id: BIZ_ALPHA, signature: "SIG_FMT_OK" }),
+        "utf8"
+      ).toString("base64");
+
+      const okB64 = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
+        employeeId: "emp_alpha_b1",
+        method: "QR",
+        badgeId: "b_fmt",
+        badgePayload: base64Payload,
+        deviceDate: "2026-11-24"
+      });
+      expect(okB64.status).toBe(200);
+
+      // FINOPS:: delimited payload with valid signature succeeds on another employee
+      mockAdminStore.set("employee_badges/b_fmt_2", {
+        id: "b_fmt_2",
+        employeeId: "emp_alpha_b2",
+        business_id: BIZ_ALPHA,
+        status: "ACTIVE",
+        signature: "SIG_DELIM_OK"
+      });
+
+      const okDelim = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
+        employeeId: "emp_alpha_b2",
+        method: "QR",
+        badgeId: "b_fmt_2",
+        badgePayload: `FINOPS::emp_alpha_b2::${BIZ_ALPHA}::SIG_DELIM_OK`,
+        deviceDate: "2026-11-24"
+      });
+      expect(okDelim.status).toBe(200);
+
+      // Delimited payload with forged signature still fails with 403
+      const badDelim = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
+        employeeId: "emp_alpha_b2",
+        method: "QR",
+        badgeId: "b_fmt_2",
+        badgePayload: `FINOPS::emp_alpha_b2::${BIZ_ALPHA}::SIG_FORGED`,
+        deviceDate: "2026-11-25"
+      });
+      expect(badDelim.status).toBe(403);
+      expect(badDelim.json.code).toBe("INVALID_BADGE_SIGNATURE");
+    });
+
+    it("4.4 Allows verified-email employee self check-in when employee doc lacks firebase_uid, and denies when bound to another UID", async () => {
+      // Employee doc created with email & business_id, before firebase_uid was stamped
+      mockAdminStore.set("users/uid_email_only", {
+        uid: "uid_email_only",
+        email: "emailonly@finops.test",
+        displayName: "Email Only",
+        role: "EMPLOYEE",
+        status: "ACTIVE",
+        business_id: BIZ_ALPHA,
+        branch_id: "br_1"
+      });
+      mockAdminStore.set("employees/emp_legacy_email", {
+        id: "emp_legacy_email",
+        name: "Email Only",
+        email: "emailonly@finops.test",
+        role: "EMPLOYEE",
+        status: "ACTIVE",
+        active: true,
+        business_id: BIZ_ALPHA,
+        branchId: "br_1"
+      });
+      mockAuthTokens.set("tok_email_only", {
+        uid: "uid_email_only",
+        email: "emailonly@finops.test",
+        email_verified: true,
+        role: "EMPLOYEE",
+        business_id: BIZ_ALPHA,
+        branch_id: "br_1"
+      });
+
+      const okSelf = await postJson("/api/attendance/check-in", "tok_email_only", {
+        employeeId: "emp_legacy_email",
+        businessId: BIZ_ALPHA,
+        method: "MANUAL",
+        deviceDate: "2026-11-24"
+      });
+      expect(okSelf.status).toBe(200);
+
+      // If another employee doc has the same email but is explicitly bound to another firebase_uid, refuse 403
+      mockAdminStore.set("employees/emp_other_bound", {
+        id: "emp_other_bound",
+        firebase_uid: "uid_different_person",
+        name: "Other Bound",
+        email: "emailonly@finops.test",
+        role: "EMPLOYEE",
+        status: "ACTIVE",
+        active: true,
+        business_id: BIZ_ALPHA,
+        branchId: "br_1"
+      });
+      const deniedOther = await postJson("/api/attendance/check-in", "tok_email_only", {
+        employeeId: "emp_other_bound",
+        businessId: BIZ_ALPHA,
+        method: "MANUAL",
+        deviceDate: "2026-11-25"
+      });
+      expect(deniedOther.status).toBe(403);
+      expect(deniedOther.json.code).toBe("SELF_ATTENDANCE_ONLY");
+    });
   });
 
   // =========================================================================

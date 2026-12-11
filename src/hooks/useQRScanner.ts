@@ -135,6 +135,7 @@ export function useQRScanner({
         let branchId = "";
         let role = "";
         let signature = "";
+        let scannedBadgeId = "";
 
         // 1. Attempt JSON, Base64 JSON, or delimited payload parse
         try {
@@ -151,6 +152,7 @@ export function useQRScanner({
             branchId = String(payloadObj.branch_id || payloadObj.branchId || "").trim();
             role = String(payloadObj.role || "").trim();
             signature = String(payloadObj.signature || "").trim();
+            scannedBadgeId = String(payloadObj.badge_id || payloadObj.badgeId || "").trim();
           } else if (typeof payloadObj === "string" || typeof payloadObj === "number") {
             employeeId = String(payloadObj).trim();
           }
@@ -190,9 +192,20 @@ export function useQRScanner({
           return;
         }
 
+        const empBadgeList = employeeBadges.filter((b) => b.employeeId === emp.id);
         const activeBadge =
-          employeeBadges.find((b) => b.employeeId === emp.id && (b as any).status === "ACTIVE") ||
-          employeeBadges.find((b) => b.employeeId === emp.id);
+          (scannedBadgeId ? empBadgeList.find((b) => b.id === scannedBadgeId) : undefined) ||
+          (signature
+            ? empBadgeList.find(
+                (b) =>
+                  (typeof b.signature === "string" && b.signature.trim() === signature) ||
+                  (typeof (b as any).tokenHash === "string" && String((b as any).tokenHash).trim() === signature)
+              )
+            : undefined) ||
+          (!scannedBadgeId
+            ? empBadgeList.find((b) => String((b as any).status || "").trim().toUpperCase() === "ACTIVE") ||
+              empBadgeList[0]
+            : undefined);
         const badgeSec = verifyScannedBadgeSecurity({
           emp,
           activeBadge,
@@ -318,7 +331,7 @@ export function useQRScanner({
               actorName: authenticatedActor.displayName,
               actorRole: String(authDecision.canonicalRole || authenticatedActor.role || ""),
               deviceId: devMeta.deviceId,
-              badgeId: activeBadge?.id,
+              badgeId: scannedBadgeId || activeBadge?.id,
               qrSignature: signature || undefined,
               badgePayload: payloadToProcess,
               idempotencyKey: `offline_${newRecord.id}`,
@@ -369,7 +382,7 @@ export function useQRScanner({
                 deviceTime: timeStr,
                 deviceTimezone: devMeta.deviceTimezone,
                 deviceInfo: devMeta.userAgent,
-                badgeId: activeBadge?.id,
+                badgeId: scannedBadgeId || activeBadge?.id,
                 qrSignature: signature || undefined,
                 badgePayload: payloadToProcess
               });
@@ -485,7 +498,7 @@ export function useQRScanner({
               actorName: authenticatedActor.displayName,
               actorRole: String(authDecision.canonicalRole || authenticatedActor.role || ""),
               deviceId: devMeta.deviceId,
-              badgeId: activeBadge?.id,
+              badgeId: scannedBadgeId || activeBadge?.id,
               qrSignature: signature || undefined,
               badgePayload: payloadToProcess,
               idempotencyKey: `offline_${record.id}_out`,
@@ -536,7 +549,7 @@ export function useQRScanner({
                 deviceTime: timeStr,
                 deviceTimezone: devMeta.deviceTimezone,
                 deviceInfo: devMeta.userAgent,
-                badgeId: activeBadge?.id,
+                badgeId: scannedBadgeId || activeBadge?.id,
                 qrSignature: signature || undefined,
                 badgePayload: payloadToProcess
               });

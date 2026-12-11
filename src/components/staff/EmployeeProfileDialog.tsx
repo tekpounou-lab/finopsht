@@ -17,10 +17,12 @@ export interface EmployeeProfileDialogProps {
   branchName?: string;
   departmentName?: string;
   activeBadge?: ExtendedEmployeeBadge | EmployeeBadge | null;
+  pendingBadge?: ExtendedEmployeeBadge | EmployeeBadge | null;
   assignedTills?: CashTill[];
   canManageBadges?: boolean;
   isMutatingBadge?: boolean;
   onGenerateBadge?: (employee: Employee, forceRegenerate?: boolean) => Promise<ExtendedEmployeeBadge | null>;
+  onActivateBadge?: (employee: Employee, badgeId: string) => Promise<ExtendedEmployeeBadge | null>;
   payrollRecords?: any[];
   ledgerTransactions?: any[];
 }
@@ -33,10 +35,12 @@ export default function EmployeeProfileDialog({
   branchName,
   departmentName,
   activeBadge,
+  pendingBadge,
   assignedTills = [],
   canManageBadges = false,
   isMutatingBadge = false,
   onGenerateBadge,
+  onActivateBadge,
   payrollRecords,
   ledgerTransactions
 }: EmployeeProfileDialogProps) {
@@ -59,12 +63,8 @@ export default function EmployeeProfileDialog({
     }
   };
 
-  const qrValue = JSON.stringify({
-    id: employee.id,
-    b: employee.business_id,
-    v: "1.0",
-    hash: btoa(`emp_${employee.id}_${Date.now()}`).substring(0, 16)
-  });
+  const activeBadgeStatus = String((activeBadge as any)?.status || "").trim().toUpperCase();
+  const isBadgeStrictlyActive = Boolean(activeBadge && activeBadgeStatus === "ACTIVE" && activeBadge.qrPayload);
 
   return createPortal(
     <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" id="employee-profile-dialog">
@@ -97,7 +97,7 @@ export default function EmployeeProfileDialog({
           
           <div className="z-10 flex flex-col items-center gap-2 p-3 bg-white rounded-2xl shadow-xl border-4 border-slate-900 group transition-transform hover:scale-105">
              <div className="w-16 h-16 bg-white flex items-center justify-center rounded-xl overflow-hidden p-1">
-               {activeBadge?.qrPayload ? (
+               {isBadgeStrictlyActive && activeBadge?.qrPayload ? (
                  <QRCodeSVG
                    value={activeBadge.qrPayload}
                    size={56}
@@ -111,7 +111,7 @@ export default function EmployeeProfileDialog({
                )}
              </div>
              <span className="text-[7px] font-mono font-black tracking-[0.2em] text-slate-600 bg-slate-100 px-2 py-0.5 rounded-full uppercase">
-               {activeBadge ? "BADGE ACTIF" : "AUCUN BADGE"}
+               {isBadgeStrictlyActive ? "BADGE ACTIF" : pendingBadge ? "EN ATTENTE" : "AUCUN BADGE"}
              </span>
           </div>
         </div>
@@ -181,10 +181,10 @@ export default function EmployeeProfileDialog({
               <div className="text-[10px] uppercase tracking-widest font-black text-slate-400">
                 Badge d'Accès & Pointage QR
               </div>
-              {activeBadge ? (
+              {isBadgeStrictlyActive && activeBadge ? (
                 <>
                   <div className="font-mono text-cyan-300 font-bold">
-                    ID : {activeBadge.id} · Statut : {(activeBadge as any).status || "ACTIVE"}
+                    ID : {activeBadge.id} · Statut : {activeBadgeStatus}
                   </div>
                   <div className="text-[11px] font-mono text-slate-400">
                     Émis le : {String(activeBadge.issuedAt || "").slice(0, 10) || "N/A"}
@@ -193,6 +193,10 @@ export default function EmployeeProfileDialog({
                       : ""}
                   </div>
                 </>
+              ) : pendingBadge ? (
+                <div className="text-amber-300 font-semibold">
+                  Badge en attente d&apos;activation ({pendingBadge.id} · Statut : PENDING). Activez-le ou régénérez-le pour autoriser le pointage QR.
+                </div>
               ) : (
                 <div className="text-amber-300 font-semibold">
                   Aucun badge actif enregistré pour cet employé.
@@ -201,7 +205,7 @@ export default function EmployeeProfileDialog({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {activeBadge ? (
+              {isBadgeStrictlyActive && activeBadge ? (
                 <>
                   <button
                     type="button"
@@ -224,23 +228,35 @@ export default function EmployeeProfileDialog({
                   )}
                 </>
               ) : (
-                canManageBadges &&
-                onGenerateBadge && (
-                  <button
-                    type="button"
-                    disabled={isMutatingBadge}
-                    onClick={() => onGenerateBadge(employee, false)}
-                    className="px-3 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    {isMutatingBadge ? "Génération..." : "Générer le Badge"}
-                  </button>
-                )
+                <>
+                  {canManageBadges && pendingBadge && onActivateBadge && (
+                    <button
+                      type="button"
+                      disabled={isMutatingBadge}
+                      onClick={() => onActivateBadge(employee, pendingBadge.id)}
+                      className="px-3 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {isMutatingBadge ? "Activation..." : "Activer le Badge"}
+                    </button>
+                  )}
+                  {canManageBadges && onGenerateBadge && (
+                    <button
+                      type="button"
+                      disabled={isMutatingBadge}
+                      onClick={() => onGenerateBadge(employee, Boolean(pendingBadge))}
+                      className="px-3 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {isMutatingBadge ? "Génération..." : "Générer le Badge"}
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>
 
-          {activeBadge && (
+          {isBadgeStrictlyActive && activeBadge && (
             <EmployeeBadgePreviewDialog
               isOpen={showBadgePreview}
               onClose={() => setShowBadgePreview(false)}
@@ -251,7 +267,7 @@ export default function EmployeeProfileDialog({
               badgeToken={activeBadge.id}
               signature={activeBadge.signature}
               qrPayload={activeBadge.qrPayload}
-              status={(activeBadge as any).status || "ACTIVE"}
+              status={activeBadgeStatus}
               expiresAt={(activeBadge as any).expiresAt}
               canRegenerate={canManageBadges}
               isRegenerating={isMutatingBadge}
