@@ -998,7 +998,7 @@ describe("PHASE D3 — TRANSACTIONAL TILL CLOSURE, PENDING TRANSFERS & VARIANCE 
     expect(body1.session.status).toBe("CLOSED_DISCREPANCY");
     expect(body1.session.variance_type).toBe("OVERAGE");
     expect(body1.varianceLedgerTx.debit_account_code).toBe("1010");
-    expect(body1.varianceLedgerTx.credit_account_code).toBe("2910");
+    expect(body1.varianceLedgerTx.credit_account_code).toBe("1910");
     expect(body1.varianceLedgerTx.amount_cents).toBe(20_000);
 
     const afterFirstCloseSnapshot = captureFullStoreSnapshot();

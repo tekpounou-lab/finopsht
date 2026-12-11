@@ -1,0 +1,884 @@
+# FINOPS ERP — TILL MANAGEMENT V2
+# Implémentation, sécurisation et harmonisation complète des caisses, coffres et opérations Teller
+
+## 1. MISSION
+
+Faire évoluer et fiabiliser le module Till Management de FINOPS ERP à partir de l'audit technique et fonctionnel fourni.
+
+Le but est d'obtenir un système de gestion des espèces cohérent, sécurisé, traçable et opérationnel, respectant les principes prudentiels d'une institution financière.
+
+Le périmètre comprend :
+
+- Caisses guichet (`teller_till`).
+- Coffres de succursale (`branch_safe`).
+- Coffres centraux (`main_safe`).
+- Affectations des caisses.
+- Demandes d'ouverture et de réouverture.
+- Approbations hiérarchiques.
+- Opérations de caisse.
+- Transferts internes de liquidités.
+- Réservations de fonds.
+- Clôtures et rapprochements physiques.
+- Comptabilisation des écarts.
+- Soldes calculés depuis le Grand Livre.
+- Relevés et exports.
+- Notifications et audit forensic.
+- Permissions, RLS et sécurité backend.
+- Interfaces Owner, Manager, Head Teller et Teller.
+
+**Consigne principale : ne pas reconstruire un module qui existe déjà. Auditer les implémentations actuelles, conserver les mécanismes fiables, corriger les incohérences et unifier les parcours concurrents.**
+
+Le résultat doit être une seule architecture métier cohérente, sans fonctions obsolètes encore accessibles ni chemins alternatifs permettant de contourner les contrôles.
+
+---
+
+# 2. GATE INITIAL — ENVIRONNEMENT ET BASE DE DONNÉES
+
+Avant toute modification :
+
+1. Identifier le dépôt et la branche Git actifs.
+2. Identifier le véritable backend et le fournisseur de base de données utilisé par l'application.
+3. Vérifier la connexion à la base Supabase mentionnée dans l'audit.
+4. Confirmer le projet, le schéma et l'environnement réellement ciblés.
+5. Lire les définitions actuellement déployées :
+   - Tables.
+   - Colonnes.
+   - Fonctions SQL.
+   - Fonctions SECURITY DEFINER.
+   - Droits EXECUTE.
+   - Politiques RLS.
+   - Index.
+   - Contraintes.
+   - Déclencheurs.
+   - Relations et clés étrangères.
+6. Comparer les définitions de la base avec les migrations présentes dans le dépôt.
+
+Ne pas supposer que les constats de l'audit sont encore tous exacts.
+
+L'état réel de la base connectée constitue la référence pour préparer les corrections.
+
+Si l'application utilise plusieurs services de données, identifier précisément les responsabilités de chacun. Ne pas migrer arbitrairement les données ou remplacer Firebase par Supabase, ou inversement.
+
+**Interdiction de modifier les données opérationnelles existantes pendant le diagnostic.**
+
+Les modifications structurelles seront préparées sous forme de migrations versionnées et révisables.
+
+---
+
+# 3. ARCHITECTURE MÉTIER CIBLE
+
+## 3.1 Types de contenants
+
+Conserver les trois types :
+
+| Type | Fonction |
+|---|---|
+| `teller_till` | Caisse individuelle d'un caissier |
+| `branch_safe` | Coffre de réserve d'une succursale |
+| `main_safe` | Coffre central institutionnel |
+
+Chaque contenant appartient obligatoirement à une entreprise et possède une devise unique.
+
+Les attributs essentiels doivent rester cohérents :
+
+- `business_id`
+- `branch_id`
+- `till_number`
+- `currency`
+- `status`
+- `assigned_user_id` ou champ d'affectation existant
+- `created_at`
+- `updated_at`
+
+Utiliser les noms réellement définis dans le schéma existant et éviter de créer des colonnes redondantes.
+
+## 3.2 États des contenants
+
+Conserver les états métier compatibles avec le schéma :
+
+- `active`
+- `closed`
+- `suspended`
+- `pending_closure`
+
+Distinguer le statut du contenant de celui d'une demande d'ouverture, de clôture ou de réouverture.
+
+Une caisse ne doit pas être activée par une simple modification administrative du statut si une procédure d'approbation est requise.
+
+Une nouvelle caisse peut conserver son comportement de création actuel, mais aucune activation opérationnelle ne doit être autorisée sans satisfaire les contrôles d'affectation et d'ouverture.
+
+## 3.3 Séparation des responsabilités
+
+Les trois notions suivantes doivent être indépendantes :
+
+1. Rôle institutionnel.
+2. Profil opérationnel.
+3. Affectation réelle à un contenant.
+
+Matrice cible :
+
+| Rôle | Responsabilité |
+|---|---|
+| OWNER | Supervision institutionnelle, configuration et approbations autorisées |
+| MANAGER | Gestion et approbation dans son périmètre |
+| MASTER_HEAD_TELLER | Supervision et initiation autorisées, sans approbation des transferts internes |
+| HEAD_TELLER | Supervision opérationnelle de sa succursale et approbations autorisées |
+| SENIOR_TELLER | Exploitation de ses caisses assignées |
+| JUNIOR_TELLER | Exploitation de ses caisses assignées |
+| ACCOUNTANT | Consultation comptable en lecture seule pour les opérations de caisse |
+| AUDITOR | Consultation et audit en lecture seule |
+| SUPER_ADMIN | Administration de la plateforme, distincte du rôle OWNER |
+
+Règles impératives :
+
+- Un OWNER peut voir les caisses de son entreprise sans être leur opérateur.
+- Un Teller exploite uniquement ses caisses assignées.
+- Un Head Teller ne dépasse jamais son périmètre de succursale.
+- MASTER_HEAD_TELLER ne peut jamais approuver un transfert interne.
+- ACCOUNTANT et AUDITOR ne peuvent pas effectuer d'opérations physiques de caisse.
+- Un profil opérationnel inconnu doit entraîner un refus par défaut.
+
+Ne pas attribuer automatiquement `teller` à un OWNER ou à un MANAGER.
+
+---
+
+# 4. SÉCURISATION DES FONCTIONS SQL ET DES AUTORISATIONS
+
+Cette partie est prioritaire.
+
+## 4.1 get_till_balance
+
+Corriger la fonction SECURITY DEFINER.
+
+Elle doit vérifier :
+- Authentification effective.
+- Appartenance à l'entreprise du contenant.
+- Autorisation de consultation selon le rôle et le périmètre.
+- Succursale autorisée lorsque nécessaire.
+- Existence réelle du contenant.
+
+Un utilisateur d'une autre entreprise ne doit jamais obtenir le solde d'une caisse, même en appelant directement la fonction SQL.
+
+Vérifier également :
+- `search_path` sécurisé.
+- Droits EXECUTE.
+- Absence d'exposition à `anon`.
+- Protection contre les appels directs hors contexte autorisé.
+
+Conserver le calcul comptable existant lorsque celui-ci est correct.
+
+## 4.2 submit_till_closure
+
+Renforcer les contrôles avant toute lecture sensible ou modification :
+
+- Identité authentifiée.
+- Appartenance à l'entreprise.
+- Affectation ou permission de clôture.
+- Succursale autorisée.
+- Caisse existante.
+- Caisse active.
+- Absence de clôture déjà en cours.
+- Absence de demande concurrente incompatible.
+
+Verrouiller la caisse pendant la transaction.
+
+## 4.3 approve_till_opening
+
+Corriger les autorisations pour que :
+
+- Un rôle absent entraîne un refus explicite.
+- Aucun test SQL avec NULL ne permette de passer implicitement une autorisation.
+- L'approbateur soit distinct du demandeur.
+- Le Head Teller soit limité à sa succursale.
+- La demande existe et n'est pas expirée.
+- La demande soit toujours en attente.
+- Le rôle soit actif et autorisé.
+
+## 4.4 create_transfer_request
+
+Renforcer les validations :
+
+- La caisse source appartient au `business_id` transmis.
+- Le contenant destination appartient à la même entreprise, sauf flux inter-entités explicitement autorisé.
+- Les devises sont compatibles.
+- Les types de contenants autorisent le mouvement.
+- Les statuts autorisent le mouvement.
+- L'initiateur possède la permission requise.
+- Le Head Teller respecte son périmètre de succursale.
+- Les fonds disponibles sont suffisants.
+- Aucun montant ne peut être réservé deux fois.
+
+## 4.5 Politiques RLS
+
+Auditer et corriger les politiques de :
+
+- `tills`
+- `daily_closures`
+- `till_requests`
+- `transfer_requests`
+- `ledger_entries`
+
+Les filtres frontend ne sont jamais considérés comme des protections de sécurité.
+
+La politique RLS doit appliquer les restrictions d'entreprise, de succursale et de rôle nécessaires.
+
+Préserver les accès de consultation institutionnelle autorisés pour OWNER et MANAGER sans transformer cette visibilité en permission d'opération.
+
+---
+
+# 5. INTERDIRE LES MODIFICATIONS DIRECTES QUI CONTOURNENT LES WORKFLOWS
+
+Les transitions sensibles doivent passer par des fonctions serveur contrôlées.
+
+Auditer les politiques INSERT, UPDATE et DELETE sur :
+
+- `tills`
+- `daily_closures`
+- `till_requests`
+- `transfer_requests`
+
+En particulier :
+
+- Un auteur ne doit pas modifier directement son dossier pour s'approuver lui-même.
+- Un utilisateur ne doit pas modifier directement `approved_by`, `approved_at` ou les champs équivalents.
+- Une caisse ne doit pas passer directement de CLOSED à ACTIVE en contournant le workflow.
+- Une clôture approuvée ne doit pas être modifiable silencieusement.
+- Une demande ne doit pas être supprimée pour effacer son historique.
+
+Réserver les transitions critiques aux fonctions SQL sécurisées ou aux services backend autorisés.
+
+Préserver les accès de lecture légitimes.
+
+Toute opération sensible doit produire une piste d'audit cohérente.
+
+---
+
+# 6. AFFECTATIONS ET UNICITÉ DES CAISSES
+
+Corriger `assign_till`.
+
+Exigences :
+
+1. L'utilisateur destinataire doit être un membre actif de l'entreprise.
+2. Il doit être un employé valide.
+3. Son profil opérationnel doit être compatible avec une caisse guichet.
+4. La succursale doit être valide.
+5. Le Head Teller ne peut affecter que dans son périmètre autorisé.
+6. Le OWNER et le MANAGER conservent les droits prévus par le RBAC.
+7. L'affectation doit être atomique.
+8. Une notification doit être créée uniquement après confirmation de l'affectation.
+
+Créer une contrainte d'unicité adaptée empêchant un Teller d'avoir plusieurs caisses guichet actives dans la même devise.
+
+La contrainte doit tenir compte :
+- De l'entreprise.
+- De l'utilisateur.
+- De la devise.
+- Du statut actif.
+- Des affectations annulées ou historiques.
+
+Ne pas créer une contrainte globale qui empêcherait plusieurs caisses légitimes dans des entreprises différentes.
+
+Protéger les affectations concurrentes par verrouillage ou contrainte atomique.
+
+Avant d'ajouter un index unique, vérifier les données existantes. Si des conflits sont découverts, préparer un rapport et une procédure de résolution contrôlée sans supprimer ni réaffecter automatiquement des caisses.
+
+---
+
+# 7. UNIFIER LE CYCLE DE VIE DES CAISSES
+
+Il doit exister un parcours canonique pour chaque opération.
+
+## 7.1 Ouverture
+
+Unifier :
+
+- `request_till_opening`
+- `approve_till_opening`
+- Les parcours frontend d'ouverture immédiate.
+
+Supprimer les références aux colonnes obsolètes `till_type` et `assigned_at` si elles ne font plus partie du schéma réel.
+
+Ne pas remplacer les champs obsolètes par de nouvelles colonnes sans justification métier.
+
+Workflow :
+
+`REQUESTED → APPROVED → ACTIVE`
+
+L'ouverture doit vérifier l'affectation, la devise, le statut, les permissions et l'absence de conflit.
+
+Les règles d'auto-approbation doivent être explicites et cohérentes avec la séparation des pouvoirs.
+
+Ne jamais autoriser un utilisateur à approuver sa propre demande.
+
+## 7.2 Réouverture
+
+Unifier `request_till_reopening` et les écrans correspondants.
+
+Supprimer l'auto-approbation de réouverture si elle contredit la règle Maker-Checker retenue.
+
+Exiger :
+- Demande formelle.
+- Motif.
+- Identité de l'initiateur.
+- Approbateur autorisé distinct.
+- Historique.
+- Vérification de l'état actuel.
+
+## 7.3 Clôture
+
+Unifier les chemins actuellement utilisés par :
+
+- `submit_till_closure`
+- `close_till_manual`
+- `close_till_with_validation`
+- `useClosures`
+- `useTillRequests`
+- Gestion administrative des caisses.
+
+Il ne doit plus exister plusieurs chemins permettant de fermer une caisse avec des contrôles différents.
+
+La fermeture administrative directe doit être remplacée par le workflow contrôlé.
+
+Retirer les anciennes procédures incompatibles après avoir vérifié qu'aucun écran, hook ou appel backend ne les utilise encore.
+
+---
+
+# 8. FIABILISER LE CALCUL DES SOLDES
+
+Principe fondamental :
+
+**Le Grand Livre reste la source de vérité du solde courant.**
+
+Conserver `get_till_balance` ou le mécanisme comptable équivalent.
+
+Formule générale :
+
+`Solde = somme des débits - somme des crédits`
+
+La table `tills` peut conserver `closing_balance` comme valeur historique ou de rapprochement, mais cette valeur ne doit jamais remplacer le solde courant calculé depuis le GL.
+
+Distinguer :
+
+- `ledger_balance`
+- `pending_reserved`
+- `available_balance`
+- `closing_balance`
+
+Le disponible doit être calculé selon les conventions comptables du projet, en tenant compte des réservations sortantes encore en attente.
+
+Corriger les erreurs de calcul suivantes :
+
+- Solde limité aux mouvements filtrés par source.
+- Solde d'ouverture tronqué.
+- Erreur de calcul remplacée silencieusement par zéro.
+- Divergence entre solde de session et solde cumulé.
+- Écritures non prises en compte dans les contrôles d'équilibre.
+
+Si le solde ne peut pas être calculé, l'interface doit afficher une erreur d'indisponibilité, jamais un zéro fictif.
+
+---
+
+# 9. CLÔTURE PHYSIQUE ET REMISE AU COFFRE
+
+Unifier `approve_till_closure`.
+
+## 9.1 Comptage
+
+Le comptage physique doit être saisi indépendamment du solde attendu.
+
+Ne pas préremplir le comptage physique avec le solde théorique.
+
+Afficher séparément :
+- Solde théorique GL.
+- Comptage physique déclaré.
+- Écart.
+- Devise.
+- Seuil de tolérance.
+- Montant à remettre au coffre.
+
+## 9.2 Calcul des écarts
+
+Formule :
+
+`Écart = Comptage physique - Solde théorique`
+
+Un écart nul ou toléré peut suivre le parcours normal.
+
+Un écart supérieur au seuil doit passer par `pending_closure` et nécessiter l'arbitrage autorisé.
+
+## 9.3 Comptabilisation
+
+Les comptes comptables doivent être obligatoires lorsque le type d'écart l'exige :
+
+- Compte 1910 : excédent de caisse.
+- Compte 2910 : manque de caisse.
+
+Ne jamais clôturer une caisse en sautant silencieusement les écritures d'écart parce qu'un compte comptable manque.
+
+La transaction doit être entièrement annulée si les écritures nécessaires ne peuvent pas être créées.
+
+Vérifier l'équilibre des écritures par groupe comptable, y compris lorsque les écritures utilisent `batch_id` au lieu de `transaction_id`.
+
+## 9.4 Coffre de destination
+
+Supprimer la sélection arbitraire par préfixe `SAFE%` et `LIMIT 1`.
+
+Utiliser une relation déterministe avec le coffre de destination configuré.
+
+Vérifier :
+- Même entreprise.
+- Même succursale lorsque requis.
+- Même devise.
+- Statut opérationnel valide.
+- Permissions de réception.
+
+## 9.5 Après approbation
+
+La remise au coffre et la clôture doivent être atomiques.
+
+Vérifier la désaffectation de la caisse conformément au cycle métier.
+
+Le résultat de l'approbation doit retourner tous les montants nécessaires à l'interface, notamment `transferred_amount` si attendu.
+
+---
+
+# 10. TRANSFERTS ET MAKER-CHECKER
+
+Prendre en charge :
+
+- STT : Safe-to-Till.
+- TTS : Till-to-Safe.
+- STS : Safe-to-Safe.
+
+Garantir :
+
+- Source et destination valides.
+- Même entreprise pour les transferts internes.
+- Compatibilité des devises.
+- Compatibilité des types.
+- Disponibilité des fonds.
+- Réservation dynamique.
+- Initiateur distinct de l'approbateur.
+- Vérification des droits selon la succursale.
+- Protection contre les doubles validations.
+- Historique complet.
+- Écritures comptables atomiques.
+
+Corriger `approve_transfer` en utilisant un verrouillage transactionnel adapté, notamment `SELECT ... FOR UPDATE` lorsque pertinent.
+
+Deux approbations simultanées ne doivent jamais valider deux fois le même transfert.
+
+MASTER_HEAD_TELLER ne doit jamais approuver les transferts internes.
+
+Un transfert en attente doit réduire le montant disponible sans créer de mouvement comptable définitif prématuré.
+
+---
+
+# 11. RAPPORTS, RELEVÉS ET INTERFACES
+
+## 11.1 Pagination
+
+Corriger les requêtes de :
+
+- `useTillStatement`
+- `TillStatement`
+- Comparaison de périodes.
+- Historique des mouvements.
+
+Les relevés de plus de 1 000 lignes doivent rester complets.
+
+Utiliser une pagination fiable, avec un ordre déterministe et un curseur si nécessaire.
+
+Le solde d'ouverture et le solde de clôture doivent être calculés indépendamment du filtre de présentation.
+
+## 11.2 Filtrage
+
+Un filtre par source ne doit pas recalculer un solde comptable partiel présenté comme solde réel.
+
+Distinguer :
+- Filtre d'affichage.
+- Solde comptable complet.
+- Mouvements sélectionnés.
+
+Éviter les classifications fondées exclusivement sur des descriptions textuelles lorsque des codes de transaction structurés existent.
+
+## 11.3 Rafraîchissement temps réel
+
+Corriger les abonnements qui utilisent `event: '*'` lorsque les suppressions ne respectent pas les mêmes restrictions que INSERT/UPDATE.
+
+Les changements doivent être actualisés sans exposer des données d'autres entreprises.
+
+## 11.4 Dates et devises
+
+Utiliser le fuseau horaire `America/Port-au-Prince` pour les opérations journalières.
+
+Unifier les dates entre :
+- Écrans.
+- API.
+- Clôtures.
+- Écritures GL.
+- Relevés.
+- Exports.
+
+Les seuils d'écart doivent être correctement définis par devise.
+
+Ne jamais afficher un seuil HTG comme s'il s'appliquait directement à une caisse USD.
+
+---
+
+# 12. FRONTEND ET COHÉRENCE DES RÔLES
+
+Auditer et corriger les interfaces :
+
+- Tills.tsx
+- CashConsole
+- ConnectedPersonnel
+- EmployeeProfileDialog
+- Tableaux Teller, Junior Teller et Senior Teller.
+- TillRequestsApprovalPanel
+- CloseTillModal
+- TillStatement
+- Formulaires de transferts.
+- Hooks de gestion des caisses et clôtures.
+
+Les écrans doivent présenter les mêmes permissions que le backend.
+
+Le frontend ne doit jamais accorder un droit que le backend refuse.
+
+Corriger également :
+- Les erreurs ignorées dans les hooks.
+- Les montants remplacés par zéro en cas d'échec.
+- Les réponses API incomplètes.
+- Les boutons visibles pour des rôles non autorisés.
+- Les caisses présentées comme personnelles sans affectation réelle.
+- La différence entre supervision et exploitation.
+
+Le propriétaire doit disposer d'une vue institutionnelle, sans devenir automatiquement opérateur d'une caisse.
+
+Le Teller doit retrouver sa véritable caisse assignée dans son espace opérationnel.
+
+---
+
+# 13. NOTIFICATIONS ET AUDIT FORENSIC
+
+Préserver les notifications existantes et leur structure actuelle, notamment `notifications.priority`.
+
+Ne pas réintroduire de colonnes inexistantes.
+
+Chaque opération sensible doit produire un événement traçable :
+
+- Création d'un contenant.
+- Affectation.
+- Désaffectation.
+- Demande d'ouverture.
+- Approbation.
+- Réouverture.
+- Transfert.
+- Réservation.
+- Clôture.
+- Écart.
+- Remise au coffre.
+- Révocation.
+
+Les événements doivent identifier :
+- Entreprise.
+- Succursale.
+- Contenant.
+- Initiateur.
+- Approbateur si applicable.
+- Date.
+- Montant.
+- Devise.
+- Résultat.
+- Motif.
+
+L'audit doit être append-only pour les événements sensibles.
+
+---
+
+# 14. MIGRATIONS ET ÉVOLUTION DE LA BASE
+
+Créer des migrations SQL versionnées pour les corrections nécessaires :
+
+- Fonctions SQL.
+- SECURITY DEFINER.
+- `search_path`.
+- Droits EXECUTE.
+- RLS.
+- Contraintes.
+- Index uniques.
+- Index de performance.
+- Verrous et transactions.
+- Déclencheurs.
+- Colonnes uniquement si nécessaires.
+
+Les migrations doivent être :
+
+1. Idempotentes lorsque possible.
+2. Compatibles avec les données existantes.
+3. Documentées.
+4. Vérifiables.
+5. Sans suppression destructive implicite.
+
+Avant d'ajouter une contrainte, vérifier les données qui pourraient la violer.
+
+Ne jamais supprimer automatiquement une affectation, une écriture GL, un transfert ou une clôture existante.
+
+Préparer une migration corrective explicite lorsqu'une donnée historique nécessite une intervention.
+
+**Ne pas exécuter les migrations sur la Production sans autorisation explicite.**
+
+---
+
+# 15. TESTS AUTOMATISÉS OBLIGATOIRES
+
+Ajouter des tests SQL et/ou Vitest selon l'architecture existante.
+
+## Sécurité et isolation
+
+- Utilisateur d'une autre entreprise : refus de lecture du solde.
+- Utilisateur d'une autre entreprise : refus de clôture.
+- Head Teller : accès limité à sa succursale.
+- Rôle absent : refus.
+- Membership inactif : refus.
+- Initiateur : impossible de s'auto-approuver.
+- Modification directe d'un champ d'approbation : refus.
+- MASTER_HEAD_TELLER : approbation de transfert refusée.
+
+## Affectations
+
+- OWNER supervise sans devenir Teller.
+- Teller affecté : accès à sa caisse.
+- Teller non affecté : refus.
+- Affectation vers un utilisateur inactif : refus.
+- Deux affectations concurrentes incompatibles : une seule réussit.
+
+## Ouvertures et clôtures
+
+- Ouverture valide.
+- Ouverture non autorisée.
+- Demande expirée.
+- Réouverture avec motif.
+- Double clôture.
+- Double approbation.
+- Clôture avec écart.
+- Clôture sans compte d'écart.
+- Remise au coffre.
+- Désaffectation conforme.
+
+## Transferts
+
+- STT valide.
+- TTS valide.
+- STS valide.
+- Devise incompatible.
+- Contenant fermé.
+- Fonds insuffisants.
+- Double réservation.
+- Double approbation.
+- Initiateur identique à l'approbateur.
+
+## Comptabilité
+
+- Solde HTG.
+- Solde USD.
+- Calcul cumulatif.
+- Solde d'ouverture.
+- Réservation en attente.
+- Disponible réel.
+- Écritures équilibrées par batch.
+- Absence de double comptabilisation.
+- Rapprochement physique et GL.
+
+## Relevés
+
+- Historique supérieur à 1 000 lignes.
+- Pagination sans doublons ni omissions.
+- Filtre par source sans altérer le solde global.
+- Comparaison de périodes.
+- Export CSV.
+- Export PDF.
+- Date proche de minuit à Port-au-Prince.
+- Erreur de calcul de solde visible.
+
+## Concurrence
+
+Tester avec des transactions réellement concurrentes :
+- Affectation simultanée.
+- Ouverture simultanée.
+- Approbation simultanée.
+- Transfert simultané.
+- Clôture simultanée.
+
+Les tests doivent démontrer que les verrous et contraintes empêchent les doubles opérations.
+
+---
+
+# 16. VALIDATION TECHNIQUE
+
+Exécuter :
+
+1. Tests ciblés Till Management.
+2. Tests affectations.
+3. Tests transferts.
+4. Tests clôtures.
+5. Tests RLS et permissions.
+6. Tests SQL.
+7. Suite Vitest complète.
+8. `npm run lint`.
+9. `npm run build`.
+
+Les deux erreurs de compilation signalées précédemment dans les imports massifs et le rapprochement doivent être vérifiées. Si elles empêchent la validation globale, les corriger uniquement si cela est nécessaire et sans étendre arbitrairement le périmètre.
+
+Ne jamais déclarer PASS un test qui n'a pas réellement été exécuté.
+
+Les tests d'intégration doivent utiliser un environnement isolé, sans modifier les données opérationnelles de Production.
+
+---
+
+# 17. ORDRE D'EXÉCUTION
+
+Procéder par lots techniques cohérents :
+
+**LOT 1 — Sécurité**
+- SECURITY DEFINER.
+- RLS.
+- Droits EXECUTE.
+- Appartenance entreprise.
+- Succursales.
+- Interdiction des écritures directes sensibles.
+
+**LOT 2 — Affectations**
+- assign_till.
+- Membership actif.
+- Profils Teller.
+- Unicité.
+- Concurrence.
+
+**LOT 3 — Cycle de vie**
+- Ouverture.
+- Réouverture.
+- Clôture.
+- Suppression des anciens chemins incompatibles.
+
+**LOT 4 — Comptabilité**
+- Soldes GL.
+- Réservations.
+- Écarts.
+- Remise au coffre.
+- Équilibre des écritures.
+
+**LOT 5 — Transferts**
+- STT.
+- TTS.
+- STS.
+- Maker-Checker.
+- Verrouillage concurrent.
+
+**LOT 6 — Frontend et rapports**
+- Permissions.
+- Affichage des caisses.
+- Relevés.
+- Pagination.
+- Dates et devises.
+- Notifications.
+
+**LOT 7 — Validation transversale**
+- Tests de sécurité.
+- Tests métier.
+- Tests de concurrence.
+- Lint.
+- Build.
+
+Ne pas créer une multitude de rapports intermédiaires. Corriger chaque lot, tester les changements et conserver les preuves.
+
+---
+
+# 18. RAPPORT FINAL
+
+Créer :
+
+`FINOPS_TILL_MANAGEMENT_V2_IMPLEMENTATION_REPORT.md`
+
+Le rapport doit indiquer :
+
+| Domaine | État |
+|---|---|
+| Sécurité SQL et RLS | PASS / PARTIAL / FAIL |
+| Affectations | PASS / PARTIAL / FAIL |
+| Ouvertures | PASS / PARTIAL / FAIL |
+| Clôtures | PASS / PARTIAL / FAIL |
+| Transferts | PASS / PARTIAL / FAIL |
+| Calcul des soldes | PASS / PARTIAL / FAIL |
+| Comptabilisation des écarts | PASS / PARTIAL / FAIL |
+| Relevés et exports | PASS / PARTIAL / FAIL |
+| Frontend et RBAC | PASS / PARTIAL / FAIL |
+| Concurrence | PASS / PARTIAL / FAIL |
+| Tests | PASS / PARTIAL / FAIL |
+| Build | PASS / FAIL |
+
+Inclure :
+- Causes racines corrigées.
+- Fichiers modifiés.
+- Migrations créées.
+- Fonctions SQL modifiées.
+- Politiques RLS modifiées.
+- Index et contraintes ajoutés.
+- Résultats des tests.
+- Anomalies restantes.
+- Éléments non vérifiés en exploitation.
+
+Distinguer strictement :
+- Code corrigé localement.
+- Migration préparée.
+- Migration appliquée dans un environnement de test.
+- Migration appliquée en Production.
+- Parcours métier authentifié réellement vérifié.
+
+---
+
+# 19. RESTRICTIONS DE LIVRAISON
+
+Pendant cette intervention :
+
+- Autorisation de lire le code et les définitions de la base connectée.
+- Autorisation de modifier le code local.
+- Autorisation de créer les migrations SQL versionnées.
+- Autorisation de créer les tests automatisés.
+- Autorisation d'utiliser un environnement de test isolé.
+- Aucune modification des données opérationnelles de Production.
+- Aucun transfert exécuté.
+- Aucune clôture exécutée.
+- Aucune affectation réelle modifiée.
+- Aucune migration Production exécutée.
+- Aucun changement de secrets.
+- Aucun commit.
+- Aucun push.
+- Aucun déploiement Production.
+
+Attendre une autorisation distincte pour la livraison.
+
+---
+
+# 20. CRITÈRES DE RÉUSSITE
+
+Till Management ne pourra être considéré comme fiabilisé que lorsque :
+
+1. Les autorisations sont imposées côté serveur.
+2. Les données restent isolées par entreprise et succursale.
+3. OWNER supervise sans être automatiquement Teller.
+4. Les affectations sont uniques et protégées contre la concurrence.
+5. Les ouvertures, clôtures et réouvertures utilisent des workflows cohérents.
+6. Maker-Checker ne peut pas être contourné par SQL ou frontend.
+7. Les soldes courants proviennent du Grand Livre.
+8. Les réservations empêchent la double utilisation des fonds.
+9. Les transferts sont atomiques et mono-devise.
+10. Les clôtures rapprochent correctement le comptage physique et le GL.
+11. Les écarts sont obligatoirement comptabilisés.
+12. La remise au coffre est déterministe.
+13. Les relevés sont complets et exacts.
+14. Les opérations concurrentes ne créent aucune duplication.
+15. Les tests démontrent le respect de toutes ces règles.
+
+**RÉSULTAT ATTENDU : un Till Management de niveau institution financière, cohérent entre frontend, backend, base de données et Grand Livre, sans contournement de sécurité et sans régression des autres modules FINOPS ERP.**

@@ -449,6 +449,10 @@ export const ConnectedPersonnel: React.FC<ConnectedPersonnelProps> = ({
 
   const resolveAssignedTillsForEmployee = (emp: Employee | null | undefined): CashTill[] => {
     if (!emp) return [];
+    const empRole = String(emp.role || "").trim().toUpperCase();
+    if (!["TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER", "MASTER_HEAD_TELLER"].includes(empRole)) {
+      return [];
+    }
     const ids = new Set<string>([emp.id]);
     if (emp.firebase_uid) ids.add(emp.firebase_uid);
     if (emp.uid) ids.add(emp.uid);

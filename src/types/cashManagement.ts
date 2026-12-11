@@ -33,6 +33,7 @@ export interface BranchSafe {
   name: string; // e.g. "SAFE-HTG-01 (Coffre Principal HTG)"
   code?: string; // Standardized safe code (e.g. SAFE-HTG-01)
   type?: "SAFE";
+  safe_level?: "MAIN_SAFE" | "BRANCH_SAFE";
   manager_id?: string;
   manager_name?: string;
   currency: CurrencyCode;
@@ -93,7 +94,10 @@ export interface TillSession {
   
   // Variance accounting
   variance_ledger_tx_id?: string;
-  variance_account_code?: string; // e.g. "2910"
+  variance_account_code?: string; // "1910" (overage) or "2910" (shortage)
+  variance_tolerance_cents?: number;
+  exceeds_tolerance?: boolean;
+  remitted_safe_id?: string;
   
   // Supervisor Approval
   closure_requested_at?: string;
@@ -164,10 +168,19 @@ export interface TellerTransaction {
   created_at: string;
 }
 
+export type TillStatementSourceFilter =
+  | "ALL"
+  | "TELLER_TRANSACTION"
+  | "INTERNAL_TRANSFER"
+  | "VARIANCE";
+
 export interface TillStatementMovement {
   id: string;
   date: string;
-  type: "OPENING" | "TRANSACTION" | "STT" | "TTS" | "VARIANCE" | "CLOSING";
+  businessDate?: string; // YYYY-MM-DD in America/Port-au-Prince
+  type: "OPENING" | "TRANSACTION" | "STT" | "TTS" | "TTT" | "VARIANCE" | "CLOSING";
+  code?: string; // Structured code: TTX_IN, TTX_OUT, STT, TTS, TTT_IN, TTT_OUT, VARIANCE_OVERAGE_1910, VARIANCE_SHORTAGE_2910
+  sourceType?: "TELLER_TRANSACTION" | "INTERNAL_TRANSFER" | "VARIANCE" | "OPENING" | "CLOSING";
   description: string;
   referenceId: string;
   inflow_cents: number;
@@ -179,21 +192,48 @@ export interface TillStatementMovement {
   glAccountCredit?: string;
 }
 
+export interface TillStatementPeriodComparison {
+  previousStartDate: string;
+  previousEndDate: string;
+  previousInflowsCents: number;
+  previousOutflowsCents: number;
+  previousNetCents: number;
+  previousMovementCount: number;
+  inflowsDeltaCents: number;
+  outflowsDeltaCents: number;
+  netDeltaCents: number;
+}
+
 export interface TillStatement {
   tillId: string;
   tillName: string;
   currency: CurrencyCode;
+  timezone?: string; // America/Port-au-Prince
   startDate: string;
   endDate: string;
+  sourceFilter?: TillStatementSourceFilter;
   openingBalanceCents: number;
   totalInflowsCents: number;
   totalOutflowsCents: number;
   closingBalanceCents: number;
+  /** Authoritative full-GL closing balance unaffected by any display source filter. */
+  fullLedgerClosingBalanceCents?: number;
+  pendingReservedCents?: number;
+  availableBalanceCents?: number;
   // Aliases for compatibility
   opening_balance_cents?: number;
   total_inflows_cents?: number;
   total_outflows_cents?: number;
   closing_balance_cents?: number;
+  // Pagination metadata (supports >1,000 rows deterministically)
+  page?: number;
+  pageSize?: number;
+  totalMovements?: number;
+  filteredMovementsCount?: number;
+  totalPages?: number;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+  periodComparison?: TillStatementPeriodComparison;
   movements: TillStatementMovement[];
 }
 

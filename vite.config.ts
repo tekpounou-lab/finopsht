@@ -4,9 +4,13 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const disableHmrAndWatch =
+    process.env.DISABLE_HMR === 'true' || Boolean(process.env.K_SERVICE);
+
   return {
     plugins: [react(), tailwindcss()],
     optimizeDeps: {
+      holdUntilCrawlEnd: false,
       include: [
         'react',
         'react/jsx-runtime',
@@ -14,41 +18,15 @@ export default defineConfig(() => {
         'react-dom',
         'react-dom/client',
         'react-router-dom',
-        '@dnd-kit/core',
-        '@dnd-kit/sortable',
-        '@dnd-kit/utilities',
-        '@hookform/resolvers/zod',
-        '@yudiel/react-qr-scanner',
         'clsx',
-        'date-fns',
-        'date-fns/locale',
         'firebase/app',
         'firebase/auth',
         'firebase/firestore',
-        'firebase/functions',
-        'firebase/analytics',
-        'firebase/storage',
-        'html-to-image',
-        'html2canvas',
-        'html5-qrcode',
         'i18next',
-        'idb',
-        'jspdf',
-        'jspdf-autotable',
-        'jsqr',
         'lucide-react',
-        'motion',
-        'motion/react',
-        'papaparse',
-        'qrcode.react',
-        'react-hook-form',
         'react-i18next',
-        'react-is',
-        'react-to-print',
-        'recharts',
         'sonner',
         'tailwind-merge',
-        'xlsx',
         'zod'
       ],
       entries: [
@@ -75,6 +53,7 @@ export default defineConfig(() => {
     },
     build: {
       chunkSizeWarningLimit: 1200,
+      reportCompressedSize: false,
       rollupOptions: {
         output: {
           manualChunks: {
@@ -90,11 +69,10 @@ export default defineConfig(() => {
       }
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // HMR is disabled in AI Studio via DISABLE_HMR or K_SERVICE env var.
+      hmr: !disableHmrAndWatch,
+      // Disable file watching when DISABLE_HMR or K_SERVICE is active to save CPU/RAM during pre-warming and agent edits.
+      watch: disableHmrAndWatch ? null : {},
     },
   };
 });

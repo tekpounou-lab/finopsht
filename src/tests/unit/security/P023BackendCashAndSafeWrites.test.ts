@@ -24,7 +24,15 @@ function createInMemoryFirestoreMock() {
   const store = new Map<string, Record<string, any>>();
   const makeDocRef = (path: string) => ({
     path,
-    id: path.split("/").pop()!
+    id: path.split("/").pop()!,
+    async get() {
+      const data = store.get(path);
+      return {
+        exists: Boolean(data),
+        id: path.split("/").pop()!,
+        data: () => (data ? { ...data } : undefined)
+      };
+    }
   });
 
   return {
@@ -181,7 +189,16 @@ describe("FINOPS P0-2.3 — Backend-Owned Cash & Safe Writes", () => {
   it("8-11: enforces idempotency, rollback on audit failure, and atomic teller cash projection balance_cents", async () => {
     const db = createInMemoryFirestoreMock() as any;
 
-    // Seed OPEN till
+    // Seed persisted Teller employee + assigned OPEN till
+    db._store.set("employees/teller_1", {
+      id: "teller_1",
+      name: "Teller One",
+      business_id: "biz_p023_1",
+      branchId: "br_1",
+      role: "SENIOR_TELLER",
+      operational_profile: "teller",
+      status: "ACTIVE"
+    });
     db._store.set("cash_tills/till_open_1", {
       id: "till_open_1",
       business_id: "biz_p023_1",
@@ -192,6 +209,8 @@ describe("FINOPS P0-2.3 — Backend-Owned Cash & Safe Writes", () => {
       linked_account_code: "1010",
       balance_cents: 10000,
       status: "OPEN",
+      assigned_teller_id: "teller_1",
+      assigned_teller_name: "Teller One",
       active_session_id: "sess_active_1"
     });
 

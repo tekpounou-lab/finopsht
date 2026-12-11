@@ -771,6 +771,7 @@ export async function createApp() {
 
   // API endpoints: Phase 3 Transfer Intake & Payout Gateway & Forensic Verification
   app.use("/api/cash/transfers", transferRouter);
+  app.use("/api/transfers", transferRouter);
   app.use("/api/audit", transferRouter);
   app.use("/api/attendance", attendanceRouter);
 
@@ -942,7 +943,8 @@ export async function createApp() {
       code === "MISSING_BRANCH_SCOPE" ||
       code === "PRIVILEGE_ESCALATION_DETECTED" ||
       code === "TENANT_ISOLATION_VIOLATION" ||
-      code === "CLIENT_BALANCE_MUTATION_FORBIDDEN"
+      code === "CLIENT_BALANCE_MUTATION_FORBIDDEN" ||
+      code === "TILL_ASSIGNED_TO_ANOTHER_TELLER"
     ) {
       return 403;
     }
@@ -951,7 +953,11 @@ export async function createApp() {
       code === "TILL_ALREADY_OPEN" ||
       code === "TILL_LOCKED" ||
       code === "TILL_NOT_OPEN" ||
+      code === "TILL_UNASSIGNED" ||
+      code === "TILL_OPEN_REASSIGN_FORBIDDEN" ||
+      code === "DUPLICATE_CURRENCY_ASSIGNMENT" ||
       code === "INSUFFICIENT_TILL_BALANCE" ||
+      code === "INSUFFICIENT_AVAILABLE_BALANCE" ||
       code === "IDEMPOTENCY_ACTOR_MISMATCH" ||
       code === "IDEMPOTENCY_OPERATION_MISMATCH" ||
       code === "IDEMPOTENCY_PAYLOAD_MISMATCH" ||
@@ -959,7 +965,13 @@ export async function createApp() {
     ) {
       return 409;
     }
-    if (code.startsWith("FORENSIC_")) return 503;
+    if (
+      code.startsWith("FORENSIC_") ||
+      code === "TILL_BALANCE_CALCULATION_FAILED" ||
+      code === "TILL_STATEMENT_CALCULATION_FAILED"
+    ) {
+      return 503;
+    }
     return 400;
   };
 
@@ -1011,6 +1023,79 @@ export async function createApp() {
         error: code,
         code,
         message: error?.message || "Failed to assign cash till."
+      });
+    }
+  });
+
+  // V2: Authoritative Server-Side Till Balance (GL + pending_reserved + available_balance)
+  app.get("/api/cash/tills/:tillId/balance", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId =
+        typeof req.query.businessId === "string"
+          ? req.query.businessId.trim()
+          : typeof req.headers["x-business-id"] === "string"
+          ? req.headers["x-business-id"].trim()
+          : undefined;
+      const balance = await CashContainerAdminService.getTillBalance({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        tillId: req.params.tillId,
+        businessId
+      });
+      return res.status(200).json({ success: true, ...balance });
+    } catch (error: any) {
+      const code = error?.code || "TILL_BALANCE_CALCULATION_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to calculate till balance."
+      });
+    }
+  });
+
+  // V2: Authoritative Server-Side Till Statement (paginated >1,000 rows, independent display filter, Haiti timezone)
+  app.get("/api/cash/tills/:tillId/statement", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId =
+        typeof req.query.businessId === "string"
+          ? req.query.businessId.trim()
+          : typeof req.headers["x-business-id"] === "string"
+          ? req.headers["x-business-id"].trim()
+          : undefined;
+      const startDate = typeof req.query.startDate === "string" ? req.query.startDate.trim() : undefined;
+      const endDate = typeof req.query.endDate === "string" ? req.query.endDate.trim() : undefined;
+      const sourceFilter =
+        typeof req.query.sourceFilter === "string"
+          ? (req.query.sourceFilter.trim().toUpperCase() as any)
+          : undefined;
+      const page = req.query.page !== undefined ? Number(req.query.page) : undefined;
+      const pageSize = req.query.pageSize !== undefined ? Number(req.query.pageSize) : undefined;
+      const cursor = typeof req.query.cursor === "string" ? req.query.cursor.trim() : undefined;
+      const includePeriodComparison =
+        req.query.includePeriodComparison === "true" || req.query.includePeriodComparison === "1";
+
+      const statement = await CashContainerAdminService.getTillStatement({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        tillId: req.params.tillId,
+        businessId,
+        startDate,
+        endDate,
+        sourceFilter,
+        page,
+        pageSize,
+        cursor,
+        includePeriodComparison
+      });
+      return res.status(200).json({ success: true, statement });
+    } catch (error: any) {
+      const code = error?.code || "TILL_STATEMENT_CALCULATION_FAILED";
+      return res.status(mapCashContainerErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to generate till statement."
       });
     }
   });
@@ -3604,6 +3689,9 @@ Schema:
       activeVitePromise = import("vite")
         .then(({ createServer: createViteServer }) =>
           createViteServer({
+            optimizeDeps: {
+              holdUntilCrawlEnd: false
+            },
             server: {
               middlewareMode: true,
               hmr: false,
@@ -3717,6 +3805,16 @@ export async function startServer() {
 
 // Auto-boot standalone server if not in Vercel serverless runtime or Vitest test runner
 if (!process.env.VERCEL && !process.env.VITEST && process.env.NODE_ENV !== "test") {
+  process.on("unhandledRejection", (reason) => {
+    serverError("[UnhandledRejection] Non-fatal async rejection caught in server runtime:", reason);
+  });
+  process.on("uncaughtException", (err: any) => {
+    serverError("[UncaughtException] Caught in server runtime:", err);
+    if (err?.code === "EADDRINUSE") {
+      process.exit(1);
+    }
+  });
+
   startServer().catch(err => {
     console.error("CRITICAL SERVER STARTUP ERROR:", err);
     process.exit(1);

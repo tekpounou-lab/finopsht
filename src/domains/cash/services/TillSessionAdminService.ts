@@ -1,6 +1,7 @@
 import {
   TillSession,
   CashTill,
+  BranchSafe,
   InternalTransfer,
   CustomerTransfer,
   TellerTransaction
@@ -183,6 +184,8 @@ export class TillSessionAdminService {
         let tellerTxs: TellerTransaction[] = [];
         let internalTransfers: InternalTransfer[] = [];
         let customerTransfers: CustomerTransfer[] = [];
+        let availableAccountCodes: Set<string> | undefined;
+        let remitSafe: BranchSafe | null = null;
 
         if (currentSession?.business_id) {
           const tellerQuery = adminDb
@@ -208,6 +211,31 @@ export class TillSessionAdminService {
           customerTransfers = (custSnap.docs || []).map(
             (d: any) => ({ id: d.id, ...d.data() } as CustomerTransfer)
           );
+
+          // Check tenant Chart of Accounts when configured so missing 1910/2910 aborts closure atomically
+          const coaCol = adminDb.collection("chart_of_accounts");
+          if (typeof coaCol?.where === "function") {
+            const coaSnap = await tx.get(coaCol.where("business_id", "==", currentSession.business_id));
+            const coaDocs = coaSnap?.docs || [];
+            if (coaDocs.length > 0) {
+              availableAccountCodes = new Set<string>();
+              for (const d of coaDocs) {
+                const acc = typeof d.data === "function" ? d.data() : d.data;
+                if (!acc) continue;
+                if (acc.isActive === false || String(acc.status || "").toUpperCase() === "INACTIVE") continue;
+                const code = String(acc.code || acc.account_code || "").trim();
+                if (code) availableAccountCodes.add(code);
+              }
+            }
+          }
+        }
+
+        if (params.remitToSafeId && params.remitToSafeId.trim()) {
+          const safeRef = adminDb.doc(`branch_safes/${params.remitToSafeId.trim()}`);
+          const safeSnap = await tx.get(safeRef);
+          if (safeSnap?.exists) {
+            remitSafe = { id: safeSnap.id || params.remitToSafeId.trim(), ...safeSnap.data() } as BranchSafe;
+          }
         }
 
         if (
@@ -242,6 +270,8 @@ export class TillSessionAdminService {
           customerTransfers,
           existingVarianceGlExists,
           existingVarianceOutboxExists,
+          availableAccountCodes,
+          remitSafe,
           now
         });
 

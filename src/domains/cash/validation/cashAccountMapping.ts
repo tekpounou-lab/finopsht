@@ -31,6 +31,8 @@ export class CashAccountMapping {
     BANK_USD: { code: "1120", name: "Banque USD Commerciale", currency: "USD" as CurrencyCode },
     TRANSIT_INTERNAL: { code: "1910", name: "Transit Virement Interne de Fonds" },
     FX_CLEARING: { code: "1920", name: "Compte de Liaison Change FX" },
+    CASH_VARIANCE_OVERAGE: { code: "1910", name: "Excédent de Caisse / Compte d'Attente Écarts Positifs" },
+    CASH_VARIANCE_SHORTAGE: { code: "2910", name: "Manque de Caisse / Compte d'Attente Écarts Négatifs" },
     CASH_VARIANCE_CLEARING: { code: "2910", name: "Compte d'Attente Écarts de Caisse" },
     FX_GAIN: { code: "4120", name: "Gains de Change FX" },
     FX_LOSS: { code: "6120", name: "Pertes de Change FX" },
@@ -40,6 +42,40 @@ export class CashAccountMapping {
     SERVICES_REVENUE: { code: "4100", name: "Produits des Prestations de Services" },
     TRANSFER_PAYOUT_CLEARING: { code: "2400", name: "Compte d'Attente Transferts à Payer" }
   };
+
+  /**
+   * Resolves the mandatory variance account code for cash closure discrepancies:
+   * - OVERAGE (excédent) -> 1910
+   * - SHORTAGE (manque)  -> 2910
+   * If a tenant Chart of Accounts code set is provided, fails closed when the required variance account is absent.
+   */
+  public static resolveVarianceAccount(
+    varianceType: "OVERAGE" | "SHORTAGE",
+    availableAccountCodes?: Set<string> | string[]
+  ): { accountCode: string; accountName: string } {
+    const account =
+      varianceType === "OVERAGE"
+        ? this.ACCOUNTS.CASH_VARIANCE_OVERAGE
+        : this.ACCOUNTS.CASH_VARIANCE_SHORTAGE;
+
+    if (availableAccountCodes) {
+      const codeSet =
+        availableAccountCodes instanceof Set
+          ? availableAccountCodes
+          : new Set(availableAccountCodes.map((c) => String(c || "").trim()));
+      if (!codeSet.has(account.code)) {
+        throw new FinopsException(
+          "MISSING_VARIANCE_ACCOUNT",
+          `Compte comptable d'écart obligatoire [${account.code}] (${varianceType}) introuvable ou inactif dans le plan comptable. Clôture annulée atomiquement.`
+        );
+      }
+    }
+
+    return {
+      accountCode: account.code,
+      accountName: account.name
+    };
+  }
 
   /**
    * Resolves the authoritative default accounting account for a physical till.

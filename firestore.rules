@@ -1326,33 +1326,17 @@ service cloud.firestore {
     match /cash_movements/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isBranchScopedCashAuthorized(request.resource.data));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (
-          isBranchScopedCashAuthorized(resource.data) &&
-          isBranchScopedCashAuthorized(request.resource.data) &&
-          getBusinessId(request.resource.data) == getBusinessId(resource.data) &&
-          getDocBranchId(request.resource.data) == getDocBranchId(resource.data)
-        )
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // V2 Hardening: Server Admin SDK only (zero client-side cash movement bypass)
     }
 
     match /cash_closures/{id} {
       allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
       allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if isAuthenticated() && (isSuperAdmin() || isBranchScopedCashAuthorized(request.resource.data));
-      allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (
-          isBranchScopedCashAuthorized(resource.data) &&
-          isBranchScopedCashAuthorized(request.resource.data) &&
-          getBusinessId(request.resource.data) == getBusinessId(resource.data) &&
-          getDocBranchId(request.resource.data) == getDocBranchId(resource.data)
-        )
-      );
-      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // V2 Hardening: Server Admin SDK only (unified closure via /api/cash/sessions/close)
+    }
+
+    match /till_assignment_locks/{id} {
+      allow read, write: if false; // V2 Hardening: Server Admin SDK transactional uniqueness locks only
     }
 
     // === TRAINING, SUPPORT & BULK IMPORTS ===

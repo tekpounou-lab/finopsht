@@ -150,17 +150,19 @@ export class EmployeeCashEligibilityService {
       currentTillIdToExclude = currentTillIdToExcludeArg;
     }
 
-    // 1. Tenant Scope Check
+    // 1. Tenant Scope Check (Fail-Closed: missing or mismatched tenant is rejected)
     if (targetBusinessId) {
-      const empBiz =
+      const empBiz = String(
         employee.business_id ||
-        (employee as any).businessId ||
-        (employee as any).companyId ||
-        (employee as any).company_id;
-      if (empBiz && empBiz !== targetBusinessId) {
+          (employee as any).businessId ||
+          (employee as any).companyId ||
+          (employee as any).company_id ||
+          ""
+      ).trim();
+      if (!empBiz || empBiz !== targetBusinessId) {
         return {
           isEligible: false,
-          reason: `Violation multi-tenant : L'employé appartient à une autre entreprise (${empBiz}) et n'appartient pas à cette entreprise.`,
+          reason: `Violation multi-tenant : L'employé (${empBiz || "AUCUN_TENANT"}) n'appartient pas à cette entreprise (${targetBusinessId}).`,
           code: "CROSS_TENANT_VIOLATION"
         };
       }
@@ -209,15 +211,28 @@ export class EmployeeCashEligibilityService {
       };
     }
 
-    // 4. Duplicate Active Assignment Check (Monodevise 1-to-1)
+    // 4. Duplicate Active Assignment Check (Monodevise 1-to-1 by canonical ID, excluding archived/deleted tills)
+    const canonicalIds = new Set(
+      [
+        employee.id,
+        employee.firebase_uid,
+        employee.uid,
+        employee.userId
+      ]
+        .map((v) => String(v || "").trim())
+        .filter(Boolean)
+    );
     const alreadyAssignedInCurrency = existingTills.some((t) => {
       if (currentTillIdToExclude && t.id === currentTillIdToExclude) {
         return false;
       }
-      const isSameTeller =
-        t.assigned_teller_id === employee.id ||
-        (t.assigned_teller_name && employee.name && t.assigned_teller_name.trim().toLowerCase() === employee.name.trim().toLowerCase());
-      return isSameTeller && t.currency === requestedCurrency;
+      const tillStatus = String(t.status || "").toUpperCase();
+      if (tillStatus === "ARCHIVED" || tillStatus === "DELETED") {
+        return false;
+      }
+      const assignedId = String(t.assigned_teller_id || "").trim();
+      if (!assignedId) return false;
+      return canonicalIds.has(assignedId) && t.currency === requestedCurrency;
     });
 
     if (alreadyAssignedInCurrency) {

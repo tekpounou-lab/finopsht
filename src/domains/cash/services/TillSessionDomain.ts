@@ -1,6 +1,7 @@
 import {
   TillSession,
   CashTill,
+  BranchSafe,
   CurrencyCode,
   DenominationBreakdown,
   InternalTransfer,
@@ -52,6 +53,7 @@ export interface CloseSessionParams {
   claimedOperatorProfile?: unknown;
   authenticatedUid?: string;
   notes?: string;
+  remitToSafeId?: string;
   idempotencyKey?: string;
 }
 
@@ -83,6 +85,40 @@ export const CANONICAL_USD_DENOMINATIONS: readonly number[] = [100, 50, 20, 10, 
 
 export const ALLOWED_HTG_DENOMINATIONS = new Set<number>(CANONICAL_HTG_DENOMINATIONS);
 export const ALLOWED_USD_DENOMINATIONS = new Set<number>(CANONICAL_USD_DENOMINATIONS);
+
+/**
+ * Currency-specific cash closure variance tolerance thresholds (in cents).
+ * HTG and USD strictly have distinct thresholds; an HTG threshold must NEVER be applied to a USD till.
+ */
+export const CURRENCY_VARIANCE_TOLERANCE_CENTS: Record<CurrencyCode, number> = {
+  HTG: 50_000, // 500.00 HTG
+  USD: 500     // 5.00 USD
+};
+
+export function getVarianceToleranceCents(currency: CurrencyCode): number {
+  if (currency === "USD") return CURRENCY_VARIANCE_TOLERANCE_CENTS.USD;
+  if (currency === "HTG") return CURRENCY_VARIANCE_TOLERANCE_CENTS.HTG;
+  throw new FinopsException("UNSUPPORTED_CURRENCY", `Devise [${currency}] non supportée pour le seuil de tolérance.`);
+}
+
+export function evaluateVarianceTolerance(
+  currency: CurrencyCode,
+  discrepancyCents: number
+): {
+  currency: CurrencyCode;
+  toleranceCents: number;
+  absDiscrepancyCents: number;
+  exceedsTolerance: boolean;
+} {
+  const toleranceCents = getVarianceToleranceCents(currency);
+  const absDiscrepancyCents = Math.abs(Math.round(discrepancyCents || 0));
+  return {
+    currency,
+    toleranceCents,
+    absDiscrepancyCents,
+    exceedsTolerance: absDiscrepancyCents > toleranceCents
+  };
+}
 
 export const ALLOWED_CLOSURE_ROLES = new Set<string>([
   "TELLER",
@@ -256,6 +292,8 @@ export function evaluateTillClosure(args: {
   customerTransfers: CustomerTransfer[];
   existingVarianceGlExists: boolean;
   existingVarianceOutboxExists?: boolean;
+  availableAccountCodes?: Set<string>;
+  remitSafe?: BranchSafe | null;
   now: string;
 }): {
   closedSession: TillSession;
@@ -265,6 +303,9 @@ export function evaluateTillClosure(args: {
   expectedClosingCents: number;
   discrepancyCents: number;
   varianceType: "ZERO" | "OVERAGE" | "SHORTAGE";
+  varianceAccountCode?: string;
+  varianceToleranceCents: number;
+  exceedsTolerance: boolean;
 } {
   const {
     params,
@@ -661,6 +702,8 @@ export function evaluateTillClosure(args: {
   if (discrepancyCents > 0) varianceType = "OVERAGE";
   else if (discrepancyCents < 0) varianceType = "SHORTAGE";
 
+  const toleranceEval = evaluateVarianceTolerance(till.currency, discrepancyCents);
+
   if (discrepancyCents !== 0 && (!notes || notes.trim().length === 0)) {
     throw new FinopsException(
       "VARIANCE_JUSTIFICATION_REQUIRED",
@@ -668,21 +711,65 @@ export function evaluateTillClosure(args: {
     );
   }
 
+  // Deterministic safe validation when an explicit safe remittance target is attached to closure
+  if (params.remitToSafeId && params.remitToSafeId.trim()) {
+    const remitSafe = args.remitSafe;
+    if (!remitSafe) {
+      throw new FinopsException(
+        "REMITTANCE_SAFE_NOT_FOUND",
+        `Coffre destination de remise [${params.remitToSafeId}] introuvable.`
+      );
+    }
+    if (remitSafe.business_id !== sessionBizId) {
+      throw new FinopsException(
+        "TENANT_ISOLATION_VIOLATION",
+        `Le coffre de remise [${remitSafe.id}] appartient à un autre tenant.`
+      );
+    }
+    if (till.branch_id && remitSafe.branch_id && remitSafe.branch_id !== till.branch_id) {
+      throw new FinopsException(
+        "BRANCH_ISOLATION_VIOLATION",
+        `Le coffre de remise [${remitSafe.id}] appartient à une autre succursale (${remitSafe.branch_id} != ${till.branch_id}).`
+      );
+    }
+    if (remitSafe.currency !== till.currency) {
+      throw new FinopsException(
+        "CURRENCY_MISMATCH",
+        `Le coffre de remise [${remitSafe.id}] est en ${remitSafe.currency} et non en ${till.currency}.`
+      );
+    }
+    if (remitSafe.status === "LOCKED" || remitSafe.status === "SUSPENDED") {
+      throw new FinopsException(
+        "SAFE_NOT_ACTIVE",
+        `Le coffre de remise [${remitSafe.id}] est inactif (statut : ${remitSafe.status}).`
+      );
+    }
+  }
+
   let varianceLedgerTx: LedgerTransaction | undefined;
   let varianceOutboxEvent: RuntimeEvent | undefined;
-  if (discrepancyCents !== 0) {
+  let varianceAccountCode: string | undefined;
+  if (discrepancyCents !== 0 && (varianceType === "OVERAGE" || varianceType === "SHORTAGE")) {
     const varianceAbsCents = Math.abs(discrepancyCents);
-    const varianceAccountCode = CashAccountMapping.ACCOUNTS.CASH_VARIANCE_CLEARING.code;
+    // Mandatory atomic variance account resolution:
+    // - OVERAGE (excédent) -> 1910
+    // - SHORTAGE (manque)  -> 2910
+    // Aborts the entire closure transaction if the variance account is missing in the tenant COA.
+    const resolvedVarianceAccount = CashAccountMapping.resolveVarianceAccount(
+      varianceType,
+      args.availableAccountCodes
+    );
+    varianceAccountCode = resolvedVarianceAccount.accountCode;
 
     let debitAcc = "";
     let creditAcc = "";
 
     if (varianceType === "SHORTAGE") {
-      debitAcc = varianceAccountCode;
+      debitAcc = varianceAccountCode; // 2910
       creditAcc = tillAccount.accountCode;
     } else {
       debitAcc = tillAccount.accountCode;
-      creditAcc = varianceAccountCode;
+      creditAcc = varianceAccountCode; // 1910
     }
 
     const resolvedVarianceBranchId = (till.branch_id || currentSession.branch_id || "").trim();
@@ -693,6 +780,11 @@ export function evaluateTillClosure(args: {
       );
     }
 
+    const varianceBusinessDate =
+      currentSession.business_date && /^\d{4}-\d{2}-\d{2}$/.test(currentSession.business_date)
+        ? currentSession.business_date
+        : getHaitiDateString(new Date(now));
+
     const varianceGlId = `gl_variance_${sessionId}`;
     const rawVarianceTx: LedgerTransaction = {
       id: varianceGlId,
@@ -702,7 +794,7 @@ export function evaluateTillClosure(args: {
       branch_id: resolvedVarianceBranchId,
       departmentId: "counter",
       department_id: "counter",
-      date: (currentSession.business_date || now).slice(0, 10),
+      date: varianceBusinessDate,
       description: `[ÉCART DE CAISSE ${varianceType}] Clôture ${till.name} - Écart : ${(discrepancyCents / 100).toLocaleString()} ${till.currency} (Physique: ${(actualClosingCents / 100).toLocaleString()}, Théorique: ${(expectedClosingCents / 100).toLocaleString()})`,
       amount: varianceAbsCents / 100,
       amount_cents: varianceAbsCents,
@@ -731,6 +823,9 @@ export function evaluateTillClosure(args: {
         business_id: till.business_id,
         currency: till.currency,
         varianceType,
+        varianceAccountCode,
+        varianceToleranceCents: toleranceEval.toleranceCents,
+        exceedsTolerance: toleranceEval.exceedsTolerance,
         discrepancyCents,
         expectedClosingCents,
         actualClosingCents,
@@ -761,6 +856,8 @@ export function evaluateTillClosure(args: {
         transactionId: varianceGlId,
         sessionId,
         tillId: till.id,
+        varianceType,
+        varianceAccountCode,
         amount: varianceLedgerTx.amount,
         amount_cents: varianceLedgerTx.amount_cents,
         type: varianceLedgerTx.type,
@@ -783,7 +880,10 @@ export function evaluateTillClosure(args: {
     discrepancy_cents: discrepancyCents,
     variance_type: varianceType,
     variance_ledger_tx_id: varianceLedgerTx?.id,
-    variance_account_code: discrepancyCents !== 0 ? "2910" : undefined,
+    variance_account_code: varianceAccountCode,
+    variance_tolerance_cents: toleranceEval.toleranceCents,
+    exceeds_tolerance: toleranceEval.exceedsTolerance,
+    ...(params.remitToSafeId ? { remitted_safe_id: params.remitToSafeId.trim() } : {}),
     denomination_breakdown: denominationBreakdown,
     status: finalSessionStatus,
     notes: notes?.trim()
@@ -807,7 +907,10 @@ export function evaluateTillClosure(args: {
     varianceOutboxEvent,
     expectedClosingCents,
     discrepancyCents,
-    varianceType
+    varianceType,
+    varianceAccountCode,
+    varianceToleranceCents: toleranceEval.toleranceCents,
+    exceedsTolerance: toleranceEval.exceedsTolerance
   };
 }
 
@@ -984,30 +1087,28 @@ export function evaluateTillReopen(args: {
     }
 
     const reqRole = normalizeRole(requesterRecord.role);
-    if (reqRole && !ALLOWED_CLOSURE_ROLES.has(reqRole)) {
+    if (!reqRole || !TELLER_ROLES.has(reqRole)) {
       throw new FinopsException(
         "UNAUTHORIZED_REQUESTER_ROLE",
-        `Le rôle [${reqRole}] du demandeur [${cleanRequesterId}] n'est pas autorisé à opérer une session de caisse.`
+        `Le rôle [${reqRole || "AUCUN"}] du demandeur [${cleanRequesterId}] n'est pas autorisé à détenir ou rouvrir une session de caisse individuelle (réservé aux rôles Teller).`
       );
     }
-    if (reqRole && TELLER_ROLES.has(reqRole)) {
-      const reqProfInfo = extractRawOperationalProfileFromRecord(requesterRecord);
-      if (reqProfInfo.conflict) {
-        throw new FinopsException(
-          "CONFLICTING_OPERATIONAL_PROFILE_FIELDS",
-          "Incohérence de profil opérationnel sur la fiche du demandeur."
-        );
-      }
-      const compat = validateRoleOperationalProfileCompatibility(reqRole, reqProfInfo.rawValue, {
-        allowLegacyBarberAlias: false,
-        allowMissingForExecutiveOrOversight: false
-      });
-      if (!compat.valid) {
-        throw new FinopsException(
-          "UNAUTHORIZED_REQUESTER_ROLE",
-          `Profil opérationnel invalide pour le demandeur [${cleanRequesterId}] : ${compat.reason}`
-        );
-      }
+    const reqProfInfo = extractRawOperationalProfileFromRecord(requesterRecord);
+    if (reqProfInfo.conflict) {
+      throw new FinopsException(
+        "CONFLICTING_OPERATIONAL_PROFILE_FIELDS",
+        "Incohérence de profil opérationnel sur la fiche du demandeur."
+      );
+    }
+    const compat = validateRoleOperationalProfileCompatibility(reqRole, reqProfInfo.rawValue, {
+      allowLegacyBarberAlias: false,
+      allowMissingForExecutiveOrOversight: false
+    });
+    if (!compat.valid) {
+      throw new FinopsException(
+        "UNAUTHORIZED_REQUESTER_ROLE",
+        `Profil opérationnel invalide pour le demandeur [${cleanRequesterId}] : ${compat.reason}`
+      );
     }
   } else if (requireVerifiedRequesterRecord || !isPrevSessionTeller) {
     throw new FinopsException(

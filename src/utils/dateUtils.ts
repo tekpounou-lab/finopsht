@@ -22,18 +22,25 @@ const FRENCH_MONTHS = [
   "Décembre"
 ];
 
-/**
- * Returns YYYY-MM-DD in America/Port-au-Prince business timezone.
- */
-export function getHaitiDateString(d: Date = new Date()): string {
-  try {
-    const formatter = new Intl.DateTimeFormat("en-CA", {
+let cachedHaitiDateFormatter: Intl.DateTimeFormat | null = null;
+function getHaitiDateFormatter(): Intl.DateTimeFormat {
+  if (!cachedHaitiDateFormatter) {
+    cachedHaitiDateFormatter = new Intl.DateTimeFormat("en-CA", {
       timeZone: "America/Port-au-Prince",
       year: "numeric",
       month: "2-digit",
       day: "2-digit"
     });
-    return formatter.format(d);
+  }
+  return cachedHaitiDateFormatter;
+}
+
+/**
+ * Returns YYYY-MM-DD in America/Port-au-Prince business timezone.
+ */
+export function getHaitiDateString(d: Date = new Date()): string {
+  try {
+    return getHaitiDateFormatter().format(d);
   } catch {
     return d.toISOString().split("T")[0];
   }

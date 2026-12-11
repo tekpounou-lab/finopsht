@@ -77,6 +77,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   const [sessions, setSessions] = useState<TillSession[]>([]);
   const [transfers, setTransfers] = useState<InternalTransfer[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isAutoGenerating, setIsAutoGenerating] = useState(false);
 
   // Authoritative RBAC & Branch-Scope Guards (P2 Least-Privilege Remediation)
@@ -99,8 +100,12 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     (!permissionRoleReady || PermissionService.can("cash.transfer")) &&
     !hasMissingTellerBranch;
 
+  const isTellerRole = ["MASTER_HEAD_TELLER", "HEAD_TELLER", "SENIOR_TELLER", "JUNIOR_TELLER", "TELLER"].includes(
+    normalizedUserRole
+  );
+
   const canOperateCash =
-    ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER", "MASTER_HEAD_TELLER", "HEAD_TELLER", "SENIOR_TELLER", "JUNIOR_TELLER", "TELLER"].includes(normalizedUserRole) &&
+    isTellerRole &&
     (!permissionRoleReady || PermissionService.can("cash.operate")) &&
     !hasMissingTellerBranch;
 
@@ -109,33 +114,49 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     !isBranchTeller &&
     normalizedUserRole !== "MASTER_HEAD_TELLER";
 
+  // Individual till operation (open session, counter transactions, payout) is strictly reserved
+  // for an eligible TELLER explicitly assigned to that specific till. OWNER / MANAGER supervise only.
   const canOperateSpecificTill = useCallback(
     (till: CashTill): boolean => {
       if (!canOperateCash) return false;
+      if (till.status === "LOCKED") return false;
       const tillBranch = (till.branch_id || (till as any).branchId || "").trim();
       if (isBranchTeller && (!actorBranchId || tillBranch !== actorBranchId)) {
         return false;
       }
-      if (["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(normalizedUserRole)) {
-        const linkedEmpIds = new Set<string>();
-        if (currentUser?.id) linkedEmpIds.add(currentUser.id);
-        employees.forEach((e) => {
-          if (
-            currentUser?.id &&
-            (e.id === currentUser.id || e.firebase_uid === currentUser.id || e.uid === currentUser.id)
-          ) {
-            linkedEmpIds.add(e.id);
-            if (e.firebase_uid) linkedEmpIds.add(e.firebase_uid);
-            if (e.uid) linkedEmpIds.add(e.uid);
-          }
-        });
-        if (till.assigned_teller_id && !linkedEmpIds.has(till.assigned_teller_id)) {
-          return false;
+      const assignedId = String(till.assigned_teller_id || "").trim();
+      if (!assignedId) return false;
+
+      const linkedEmpIds = new Set<string>();
+      if (currentUser?.id) linkedEmpIds.add(currentUser.id);
+      employees.forEach((e) => {
+        if (
+          currentUser?.id &&
+          (e.id === currentUser.id || e.firebase_uid === currentUser.id || e.uid === currentUser.id)
+        ) {
+          linkedEmpIds.add(e.id);
+          if (e.firebase_uid) linkedEmpIds.add(e.firebase_uid);
+          if (e.uid) linkedEmpIds.add(e.uid);
         }
+      });
+      return linkedEmpIds.has(assignedId);
+    },
+    [canOperateCash, isBranchTeller, actorBranchId, currentUser?.id, employees]
+  );
+
+  // Supervisors (OWNER, MANAGER, HEAD_TELLER, MASTER_HEAD_TELLER) may perform oversight closure
+  // of an already-OPEN till inside their branch/tenant scope, without opening or operating it as Teller.
+  const canSuperviseCloseTill = useCallback(
+    (till: CashTill): boolean => {
+      if (till.status !== "OPEN") return false;
+      if (!canManageTills || hasMissingTellerBranch) return false;
+      const tillBranch = (till.branch_id || (till as any).branchId || "").trim();
+      if ((isBranchTeller || normalizedUserRole === "MANAGER") && (!actorBranchId || tillBranch !== actorBranchId)) {
+        return false;
       }
       return true;
     },
-    [canOperateCash, isBranchTeller, actorBranchId, normalizedUserRole, currentUser?.id, employees]
+    [canManageTills, hasMissingTellerBranch, isBranchTeller, normalizedUserRole, actorBranchId]
   );
 
   // Company employees, branches and departments for till & safe assignment/filtering
@@ -740,6 +761,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
+    setLoadError(null);
     try {
       let [tillsData, safesData, sessionsData, transfersData] = await Promise.all([
         CashManagementRepository.getTillsByBusiness(businessId),
@@ -780,9 +802,11 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       setSafes(safesData);
       setSessions(sessionsData);
       setTransfers(transfersData);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error loading cash console data", err);
-      toast.error("Erreur de chargement des caisses et coffres.");
+      const msg = err?.message || "Erreur de chargement des caisses et coffres.";
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setIsLoading(false);
     }
@@ -1069,6 +1093,24 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
           )}
         </div>
       </div>
+
+      {loadError && (
+        <div className="bg-red-500/10 border border-red-500/30 text-red-300 rounded-2xl p-4 flex items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-red-200">Erreur de chargement des données de trésorerie</p>
+              <p className="mt-0.5">{loadError}</p>
+            </div>
+          </div>
+          <button
+            onClick={loadData}
+            className="px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-200 rounded-lg text-xs font-semibold shrink-0 cursor-pointer"
+          >
+            Réessayer
+          </button>
+        </div>
+      )}
 
       {hasMissingTellerBranch && (
         <div className="bg-red-500/10 border border-red-500/30 text-red-300 rounded-2xl p-4 flex items-start gap-3 text-xs">
@@ -1663,12 +1705,37 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                                 </span>
                               </div>
 
-                              <div className="bg-slate-900/80 p-3 rounded-lg border border-slate-800/80">
-                                <div className="text-[10px] text-slate-500 font-semibold uppercase">Solde Agrégé Grand Livre</div>
-                                <div className="text-lg font-bold font-mono text-emerald-400">
-                                  {(till.balance_cents / 100).toLocaleString()} {till.currency}
-                                </div>
-                              </div>
+                              {(() => {
+                                const pendingReservedCents = transfers
+                                  .filter(
+                                    (tr) =>
+                                      tr &&
+                                      (!tr.source_type || tr.source_type === "TILL") &&
+                                      tr.source_id === till.id &&
+                                      tr.currency === till.currency &&
+                                      (tr.status === "PENDING_APPROVAL" || (tr.status as string) === "PENDING")
+                                  )
+                                  .reduce((sum, tr) => sum + Math.round(Number(tr.amount_cents || 0)), 0);
+                                const availableCents = Math.max(0, (till.balance_cents || 0) - pendingReservedCents);
+                                return (
+                                  <div className="bg-slate-900/80 p-3 rounded-lg border border-slate-800/80 space-y-1.5">
+                                    <div className="text-[10px] text-slate-500 font-semibold uppercase">Solde Agrégé Grand Livre</div>
+                                    <div className="text-lg font-bold font-mono text-emerald-400">
+                                      {(till.balance_cents / 100).toLocaleString()} {till.currency}
+                                    </div>
+                                    {pendingReservedCents > 0 && (
+                                      <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px] font-mono">
+                                        <span className="text-amber-400">
+                                          Réservé : -{(pendingReservedCents / 100).toLocaleString()} {till.currency}
+                                        </span>
+                                        <span className="text-cyan-300 font-semibold">
+                                          Dispo : {(availableCents / 100).toLocaleString()} {till.currency}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
 
                               {canOperateSpecificTill(till) ? (
                                 <div className="pt-2 flex flex-col sm:flex-row gap-2">
@@ -1714,9 +1781,21 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                                     )}
                                   </button>
                                 </div>
+                              ) : canSuperviseCloseTill(till) ? (
+                                <div className="pt-2 space-y-1.5">
+                                  <button
+                                    onClick={() => setSelectedTillForSession(till)}
+                                    className="w-full py-2 px-3 rounded-lg text-xs font-medium transition flex items-center justify-center gap-2 border cursor-pointer bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30"
+                                  >
+                                    <Lock className="w-3.5 h-3.5" />
+                                    <span>Contrôle & Clôture (Supervision)</span>
+                                  </button>
+                                </div>
                               ) : (
                                 <div className="pt-2 text-[10px] text-slate-500 font-mono text-center border-t border-slate-800/60">
-                                  Consultation uniquement
+                                  {canManageTills
+                                    ? "Supervision uniquement (ouverture réservée au caissier affecté)"
+                                    : "Consultation uniquement"}
                                 </div>
                               )}
                             </div>
@@ -1864,7 +1943,10 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                       {/* RESPONSIVE CARDS GRID */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
                         {paginatedSafes.map((safe, idx) => {
-                          const isMainVault = idx === 0 || safe.name.toLowerCase().includes("principal");
+                          const isMainVault =
+                            safe.safe_level === "MAIN_SAFE" ||
+                            (safe.safe_level !== "BRANCH_SAFE" &&
+                              (idx === 0 || safe.name.toLowerCase().includes("principal")));
                           const capacityPct = Math.min(
                             100,
                             Math.max(

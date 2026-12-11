@@ -19,13 +19,15 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 
 // Mock serverAuthMiddleware before importing transferRouter so authenticateToken bypasses live token verification in test environment
 vi.mock("../../../modules/workflow/approval/serverAuthMiddleware", async () => {
+  const passAuth = (req: any, res: any, next: any) => {
+    if (!req.user) {
+      return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+    }
+    next();
+  };
   return {
-    authenticateToken: (req: any, res: any, next: any) => {
-      if (!req.user) {
-        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
-      }
-      next();
-    },
+    authenticateToken: passAuth,
+    authenticateIdentityOnly: passAuth,
     isInvalidTenantId: (tenantId: string) => !tenantId || typeof tenantId !== "string" || tenantId.trim().length === 0
   };
 });

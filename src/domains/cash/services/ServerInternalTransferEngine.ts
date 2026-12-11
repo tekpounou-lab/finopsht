@@ -19,6 +19,7 @@ import {
   verifyServerEmployeeOperationalProfile
 } from "../../rbac/serverEmployeeProfileVerifier";
 import { canApproveInternalTransferRole, TELLER_ROLES } from "../../rbac/operationalProfilePolicy";
+import { getHaitiDateString } from "../../../utils/dateUtils";
 
 export interface ServerActorContext {
   uid: string;
@@ -133,6 +134,7 @@ export class ServerInternalTransferEngine {
     }
 
     let verifiedActorBranchId: string | undefined;
+    let verifiedActorEmployeeId: string | undefined;
     try {
       const verifiedActor = await verifyServerEmployeeOperationalProfile({
         adminDb: firestore,
@@ -147,6 +149,7 @@ export class ServerInternalTransferEngine {
         capability: "transfer_initiate"
       });
       verifiedActorBranchId = verifiedActor.branchId;
+      verifiedActorEmployeeId = verifiedActor.employeeId;
     } catch (err: any) {
       if (err instanceof ServerProfileVerificationError) {
         throw new FinopsException(err.code, err.message);
@@ -248,6 +251,8 @@ export class ServerInternalTransferEngine {
       let sourceBranchId = effectiveBranchId;
       let destBranchId = effectiveBranchId;
 
+      let sourceBalanceCentsForReservationCheck: number | null = null;
+
       if (sourceType === "TILL") {
         const srcRef = firestore.collection("cash_tills").doc(sourceId);
         const srcSnap = await transaction.get(srcRef);
@@ -276,8 +281,44 @@ export class ServerInternalTransferEngine {
             `La caisse source ${srcData.name} n'est pas ouverte (statut: ${srcData.status}).`
           );
         }
+        // Individual teller roles can only initiate outgoing transfers from their own assigned/active till
+        if (["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(initiatorRole)) {
+          const assignedId = String(srcData.assigned_teller_id || "").trim();
+          let activeSessionTellerId = "";
+          if (srcData.active_session_id) {
+            const sessSnap = await transaction.get(
+              firestore.collection("till_sessions").doc(srcData.active_session_id)
+            );
+            if (sessSnap.exists) {
+              activeSessionTellerId = String((sessSnap.data() as TillSession)?.teller_id || "").trim();
+            }
+          }
+          const actorIds = new Set(
+            [effectiveOperatorId, verifiedActorEmployeeId].map((v) => String(v || "").trim()).filter(Boolean)
+          );
+          let ownsSourceTill =
+            (assignedId !== "" && actorIds.has(assignedId)) ||
+            (assignedId === "" && activeSessionTellerId !== "" && actorIds.has(activeSessionTellerId));
+
+          if (!ownsSourceTill && assignedId) {
+            const empSnap = await transaction.get(firestore.collection("employees").doc(assignedId));
+            const empData = empSnap.exists ? empSnap.data() : null;
+            const linkedUid = String(empData?.firebase_uid || empData?.uid || empData?.userId || "").trim();
+            if (linkedUid && actorIds.has(linkedUid)) {
+              ownsSourceTill = true;
+            }
+          }
+
+          if (!ownsSourceTill) {
+            throw new FinopsException(
+              "TILL_ASSIGNED_TO_ANOTHER_TELLER",
+              `Initiation refusée : la caisse source "${srcData.name}" n'est pas affectée à ce caissier.`
+            );
+          }
+        }
         sourceName = srcData.name;
         sourceBranchId = srcData.branch_id || effectiveBranchId;
+        sourceBalanceCentsForReservationCheck = Math.round(Number(srcData.balance_cents || 0));
       } else if (sourceType === "SAFE") {
         const srcRef = firestore.collection("branch_safes").doc(sourceId);
         const srcSnap = await transaction.get(srcRef);
@@ -300,12 +341,48 @@ export class ServerInternalTransferEngine {
             `Le coffre source ${srcData.name} est en ${srcData.currency}, incompatible avec un transfert en ${currency}.`
           );
         }
+        if (srcData.status === "LOCKED" || srcData.status === "SUSPENDED") {
+          throw new FinopsException(
+            "SAFE_NOT_ACTIVE",
+            `Le coffre source ${srcData.name} est indisponible (statut: ${srcData.status}).`
+          );
+        }
         sourceName = srcData.name;
         sourceBranchId = srcData.branch_id || effectiveBranchId;
+        sourceBalanceCentsForReservationCheck = Math.round(Number(srcData.balance_cents || 0));
       } else if (sourceType === "BANK") {
         sourceName = "Compte Bancaire Commerical";
       } else if (sourceType === "EQUITY_INJECTION") {
         sourceName = "Apport en Capital / Fonds Propres";
+      }
+
+      // Dynamic pending reservation check (prevents double-reservation of source funds under Policy B)
+      if (sourceBalanceCentsForReservationCheck !== null) {
+        let existingPendingReservedCents = 0;
+        const trfCol = firestore.collection("internal_transfers") as any;
+        if (typeof trfCol?.where === "function") {
+          const pendingSnap = await transaction.get(
+            trfCol.where("business_id", "==", businessId).where("source_id", "==", sourceId)
+          );
+          const pendingDocs = (pendingSnap?.docs || []) as any[];
+          for (const d of pendingDocs) {
+            const tr = (typeof d.data === "function" ? d.data() : d.data) as Record<string, any> | undefined;
+            if (!tr) continue;
+            if (tr.source_type && String(tr.source_type).toUpperCase() !== sourceType) continue;
+            if (String(tr.currency || "").toUpperCase() !== currency) continue;
+            const st = String(tr.status || "").toUpperCase();
+            if (st === "PENDING_APPROVAL" || st === "PENDING") {
+              existingPendingReservedCents += Math.round(Number(tr.amount_cents || 0));
+            }
+          }
+        }
+        const availableSourceCents = Math.max(0, sourceBalanceCentsForReservationCheck - existingPendingReservedCents);
+        if (amountCents > availableSourceCents) {
+          throw new FinopsException(
+            "INSUFFICIENT_AVAILABLE_BALANCE",
+            `Double réservation bloquée : solde disponible insuffisant sur "${sourceName}" (${(availableSourceCents / 100).toLocaleString()} ${currency} disponible après ${(existingPendingReservedCents / 100).toLocaleString()} ${currency} déjà réservés en attente, ${(amountCents / 100).toLocaleString()} ${currency} requis).`
+          );
+        }
       }
 
       if (destinationType === "TILL") {
@@ -358,6 +435,12 @@ export class ServerInternalTransferEngine {
           throw new FinopsException(
             "CURRENCY_MISMATCH",
             `Le coffre destination ${destData.name} est en ${destData.currency}, incompatible avec un transfert en ${currency}.`
+          );
+        }
+        if (destData.status === "LOCKED" || destData.status === "SUSPENDED") {
+          throw new FinopsException(
+            "SAFE_NOT_ACTIVE",
+            `Le coffre destination ${destData.name} est indisponible (statut: ${destData.status}).`
           );
         }
         destName = destData.name;
@@ -583,6 +666,18 @@ export class ServerInternalTransferEngine {
         );
       }
 
+      // 3b. MANAGER BRANCH-SCOPE ENFORCEMENT (Fail-Closed)
+      if (normalizedRole === "MANAGER") {
+        const approverBranch = String(actor.branch_id || "").trim();
+        const transferBranch = String(transfer.branch_id || "").trim();
+        if (!approverBranch || (transferBranch && approverBranch !== transferBranch)) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            `Un Manager ne peut approuver que les transferts de sa succursale (${approverBranch || "NON_DEFINIE"} != ${transferBranch || "INCONNUE"}).`
+          );
+        }
+      }
+
       // SAFE -> SAFE Policy Validation (Manager / Owner cross-approval)
       if (transfer.source_type === "SAFE" && transfer.destination_type === "SAFE") {
         const initRole = (transfer.initiator_role || "").trim().toUpperCase();
@@ -668,7 +763,65 @@ export class ServerInternalTransferEngine {
         if (sessSnap.exists) destSessionData = sessSnap.data() as TillSession;
       }
 
-      // 5. ENFORCE TILL -> TILL CONDITIONAL RULES (8 Conditions)
+      // 5. ENFORCE CONTAINER STATUS & CURRENCY RULES FOR ALL TRANSFER TYPES (STT, TTS, STS, TTT)
+      if (sourceTillData) {
+        if (sourceTillData.currency !== transfer.currency) {
+          throw new FinopsException(
+            "CURRENCY_MISMATCH",
+            `Incohérence de devise sur la caisse source (${sourceTillData.currency} != ${transfer.currency}).`
+          );
+        }
+        if (sourceTillData.status !== "OPEN" || (sourceTillData.active_session_id && sourceSessionData && sourceSessionData.status !== "ACTIVE")) {
+          throw new FinopsException(
+            "SESSION_NOT_ACTIVE",
+            `La caisse source [${sourceTillData.name}] doit être ouverte avec une session active pour exécuter ce transfert.`
+          );
+        }
+      }
+      if (destTillData) {
+        if (destTillData.currency !== transfer.currency) {
+          throw new FinopsException(
+            "CURRENCY_MISMATCH",
+            `Incohérence de devise sur la caisse destination (${destTillData.currency} != ${transfer.currency}).`
+          );
+        }
+        if (destTillData.status !== "OPEN" || (destTillData.active_session_id && destSessionData && destSessionData.status !== "ACTIVE")) {
+          throw new FinopsException(
+            "SESSION_NOT_ACTIVE",
+            `La caisse destination [${destTillData.name}] doit être ouverte avec une session active pour exécuter ce transfert.`
+          );
+        }
+      }
+      if (sourceSafeData) {
+        if (sourceSafeData.currency !== transfer.currency) {
+          throw new FinopsException(
+            "CURRENCY_MISMATCH",
+            `Incohérence de devise sur le coffre source (${sourceSafeData.currency} != ${transfer.currency}).`
+          );
+        }
+        if (sourceSafeData.status === "LOCKED" || sourceSafeData.status === "SUSPENDED") {
+          throw new FinopsException(
+            "SAFE_NOT_ACTIVE",
+            `Le coffre source [${sourceSafeData.name}] est verrouillé ou suspendu.`
+          );
+        }
+      }
+      if (destSafeData) {
+        if (destSafeData.currency !== transfer.currency) {
+          throw new FinopsException(
+            "CURRENCY_MISMATCH",
+            `Incohérence de devise sur le coffre destination (${destSafeData.currency} != ${transfer.currency}).`
+          );
+        }
+        if (destSafeData.status === "LOCKED" || destSafeData.status === "SUSPENDED") {
+          throw new FinopsException(
+            "SAFE_NOT_ACTIVE",
+            `Le coffre destination [${destSafeData.name}] est verrouillé ou suspendu.`
+          );
+        }
+      }
+
+      // 5b. ENFORCE TILL -> TILL CONDITIONAL RULES (8 Conditions)
       if (transfer.source_type === "TILL" && transfer.destination_type === "TILL") {
         if (!sourceTillData || !destTillData) {
           throw new FinopsException("ENTITY_NOT_FOUND", "Caisses source ou destination introuvables.");
@@ -788,7 +941,7 @@ export class ServerInternalTransferEngine {
         branch_id: resolvedGlBranchId,
         departmentId: "treasury",
         department_id: "treasury",
-        date: now.slice(0, 10),
+        date: getHaitiDateString(new Date(now)),
         description: `[TRANSFERT INTERNE EXÉCUTÉ] ${transfer.source_name} ➔ ${transfer.destination_name}`,
         amount: transfer.amount_cents / 100,
         amount_cents: transfer.amount_cents,
@@ -815,7 +968,11 @@ export class ServerInternalTransferEngine {
           transferId: transfer.id,
           correlationId,
           sourceType: transfer.source_type,
+          sourceId: transfer.source_id,
           destinationType: transfer.destination_type,
+          destinationId: transfer.destination_id,
+          ...(sourceTillData ? { tillId: sourceTillData.id } : destTillData ? { tillId: destTillData.id } : {}),
+          ...(sourceSafeData ? { safeId: sourceSafeData.id } : destSafeData ? { safeId: destSafeData.id } : {}),
           initiatorId: transfer.initiator_id,
           approverId: effectiveApproverId,
           executedAt: now
@@ -992,6 +1149,17 @@ export class ServerInternalTransferEngine {
           "MAKER_CHECKER_VIOLATION",
           "Séparation des tâches (Maker-Checker) : L'initiateur du transfert ne peut pas rejeter sa propre transaction."
         );
+      }
+
+      if (normalizedRole === "MANAGER") {
+        const approverBranch = String(actor.branch_id || "").trim();
+        const transferBranch = String(transfer.branch_id || "").trim();
+        if (!approverBranch || (transferBranch && approverBranch !== transferBranch)) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            `Un Manager ne peut rejeter que les transferts de sa succursale (${approverBranch || "NON_DEFINIE"} != ${transferBranch || "INCONNUE"}).`
+          );
+        }
       }
 
       const updatedTransfer: InternalTransfer = {
