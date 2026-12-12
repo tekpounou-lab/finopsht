@@ -1,14 +1,19 @@
 import React, { useState, useRef } from "react";
-import { QrCode, Printer, Download, ShieldCheck, Eye, Sparkles, Calendar, Clock, MapPin } from "lucide-react";
+import { Download, ShieldCheck, Sparkles, Calendar, Clock, MapPin } from "lucide-react";
 import { Employee, EmployeeBadge } from "../../../types";
 import { InteractiveQrBadge } from "./InteractiveQrBadge";
-import { toPng } from "html-to-image";
-import { jsPDF } from "jspdf";
 import { QRCodeSVG } from "qrcode.react";
+import { toast } from "sonner";
+import { exportEmployeeBadgePdf } from "../../../lib/generateBadgePdf";
+import { BadgeRepository } from "../../../repositories/BadgeRepository";
+
+const BADGE_SELF_ISSUE_ROLES = new Set(["OWNER", "ADMIN", "MANAGER", "SUPER_ADMIN"]);
 
 interface MyBadgeSectionProps {
   employee: Employee;
   badge?: EmployeeBadge;
+  isLoadingBadge?: boolean;
+  onBadgeIssued?: (badge: EmployeeBadge) => void;
   deptName: string;
   branchName: string;
   tw: any;
@@ -18,6 +23,8 @@ interface MyBadgeSectionProps {
 export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
   employee,
   badge,
+  isLoadingBadge = false,
+  onBadgeIssued,
   deptName,
   branchName,
   tw,
@@ -26,68 +33,83 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
   const [isDownloading, setIsDownloading] = useState(false);
   const downloadRef = useRef<HTMLDivElement>(null);
 
+  const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
+  const badgeSignature = badge?.signature || "";
+  const payloadValue = badge?.qrPayload || "";
+  const canSelfIssueBadge = BADGE_SELF_ISSUE_ROLES.has(String(employee.role || "").toUpperCase());
+
   const handleDownloadPdf = async () => {
-    if (!downloadRef.current) return;
+    if (isDownloading) return;
     setIsDownloading(true);
 
     try {
-      // Ensure the element is visible for capture but off-screen
-      const element = downloadRef.current;
-      const originalDisplay = element.style.display;
-      element.style.display = "flex";
-      element.style.position = "fixed";
-      element.style.left = "-9999px";
-      element.style.top = "0";
+      let targetBadge = badge;
 
-      const dataUrl = await toPng(element, {
-        quality: 1,
-        pixelRatio: 3,
-        backgroundColor: "#ffffff",
+      // If no active badge is loaded yet, attempt one direct lookup (Firestore + backend API)
+      if (!targetBadge?.qrPayload && employee.id) {
+        const fetched = await BadgeRepository.getBadgeByEmployee(
+          employee.id,
+          employee.business_id || (employee as any).businessId
+        );
+        if (fetched && fetched.qrPayload) {
+          targetBadge = fetched;
+          onBadgeIssued?.(fetched);
+        }
+      }
+
+      // If still no badge and the user has badge-issuance authority, issue it atomically via backend
+      if (!targetBadge?.qrPayload && canSelfIssueBadge) {
+        const businessId = employee.business_id || (employee as any).businessId;
+        if (businessId && employee.id) {
+          try {
+            const issued = await BadgeRepository.generateBadge({
+              employeeId: employee.id,
+              businessId,
+              branchId: employee.branchId || (employee as any).branch_id || "",
+              departmentId: employee.departmentId || (employee as any).department_id || "",
+              role: employee.role,
+              type: "QR",
+              actor: { id: employee.id, name: employee.name, role: employee.role },
+            });
+            targetBadge = issued;
+            onBadgeIssued?.(issued);
+            // Allow React to flush the newly issued QR SVG into downloadRef before capture
+            await new Promise((resolve) => setTimeout(resolve, 120));
+          } catch (issueErr: any) {
+            if (issueErr?.code === "TARGET_EMPLOYEE_NOT_FOUND") {
+              toast.error(
+                "Votre fiche employé doit d'abord être enregistrée dans le module RH avant d'émettre un badge officiel."
+              );
+              return;
+            }
+            throw issueErr;
+          }
+        }
+      }
+
+      if (!targetBadge?.qrPayload || !targetBadge.qrPayload.trim()) {
+        toast.info(
+          "Aucun badge actif n'a encore été émis pour votre compte. Veuillez contacter votre responsable RH pour activer votre badge."
+        );
+        return;
+      }
+
+      await exportEmployeeBadgePdf({
+        badgeElement: downloadRef.current,
+        employee,
+        badge: targetBadge,
+        branchName,
+        deptName,
       });
 
-      element.style.display = originalDisplay;
-      element.style.position = "relative";
-      element.style.left = "auto";
-
-      const pdf = new jsPDF({
-        orientation: "portrait",
-        unit: "mm",
-        format: "a4",
-      });
-
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-      
-      // Badge dimensions (standard ID card size is ~85x54mm, but we'll scale it nicely)
-      const badgeWidth = 100; 
-      // Proportion calculation from dataUrl if needed, but here we can assume fixed or use a placeholder
-      const badgeHeight = 140; 
-      
-      const x = (pdfWidth - badgeWidth) / 2;
-      const y = (pdfHeight - badgeHeight) / 2;
-
-      pdf.setFillColor(248, 250, 252); // slate-50
-      pdf.rect(0, 0, pdfWidth, pdfHeight, "F");
-
-      pdf.addImage(dataUrl, "PNG", x, y, badgeWidth, badgeHeight);
-      
-      // Add some professional footer to the PDF
-      pdf.setFontSize(8);
-      pdf.setTextColor(148, 163, 184); // slate-400
-      pdf.text(`Document officiel FINOPS ERP - Généré le ${new Date().toLocaleString()}`, pdfWidth / 2, pdfHeight - 10, { align: "center" });
-      pdf.text(`Identifiant Titulaire: ${employee.id}`, pdfWidth / 2, pdfHeight - 6, { align: "center" });
-
-      pdf.save(`Badge_${employee.name.replace(/\s+/g, "_")}.pdf`);
-    } catch (error) {
-      console.error("Error generating PDF:", error);
+      toast.success("Badge téléchargé en PDF avec succès.");
+    } catch (error: any) {
+      console.error("Error generating badge PDF:", error);
+      toast.error(error?.message || "Impossible de générer le PDF du badge. Veuillez réessayer.");
     } finally {
       setIsDownloading(false);
     }
   };
-
-  const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
-  const badgeSignature = badge?.signature || "";
-  const payloadValue = badge?.qrPayload || "";
 
   return (
     <div className="space-y-6" id="view-badge-section">
@@ -119,7 +141,11 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
           </div>
         </div>
 
-        <div className="w-56 h-56 p-2 rounded-[2rem] border-4 mb-8 flex items-center justify-center relative" style={{ backgroundColor: "#ffffff", borderColor: "#0f172a", borderStyle: "solid" }}>
+        <div
+          data-qr-svg-host="true"
+          className="w-56 h-56 p-2 rounded-[2rem] border-4 mb-8 flex items-center justify-center relative"
+          style={{ backgroundColor: "#ffffff", borderColor: "#0f172a", borderStyle: "solid" }}
+        >
           {hasIssuedBadge ? (
             <>
               <QRCodeSVG 
@@ -176,6 +202,7 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
         <div className="flex items-center gap-2">
           {onRequestLeave && (
             <button
+              type="button"
               onClick={onRequestLeave}
               className="px-4 py-2 bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400/50 text-emerald-400 text-xs font-mono font-bold rounded-xl transition flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-500/5"
             >
@@ -183,16 +210,28 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
             </button>
           )}
           <button
+            type="button"
             onClick={handleDownloadPdf}
-            disabled={isDownloading || !hasIssuedBadge}
+            disabled={isDownloading || isLoadingBadge}
+            title={
+              hasIssuedBadge
+                ? "Télécharger votre badge officiel au format PDF"
+                : canSelfIssueBadge
+                  ? "Générer et télécharger votre badge officiel au format PDF"
+                  : "Vérifier et télécharger votre badge officiel"
+            }
             className="px-4 py-2 bg-cyan-500/10 border border-cyan-500/30 hover:border-cyan-400/50 text-cyan-400 text-xs font-mono font-bold rounded-xl transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
           >
-            {isDownloading ? (
+            {isDownloading || isLoadingBadge ? (
               <Clock className="w-4 h-4 animate-spin" />
             ) : (
               <Download className="w-4 h-4" />
             )}
-            {isDownloading ? "Génération..." : "Télécharger Badge"}
+            {isDownloading
+              ? "Génération..."
+              : isLoadingBadge
+                ? "Chargement..."
+                : "Télécharger Badge"}
           </button>
         </div>
       </div>
@@ -244,9 +283,16 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
 
         {/* BADGE VISUAL CARD */}
         <div className="lg:col-span-5">
-          <InteractiveQrBadge employee={employee} badge={badge} tw={tw} />
+          <InteractiveQrBadge
+            employee={employee}
+            badge={badge}
+            branchName={branchName}
+            deptName={deptName}
+            tw={tw}
+          />
         </div>
       </div>
     </div>
   );
 };
+

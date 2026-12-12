@@ -13,7 +13,8 @@ import {
 } from "lucide-react";
 import { Employee, LeaveRecord } from "../../../types";
 import { LeaveManagementService, LEAVE_TYPES_CONFIG } from "../../../services/workforce/LeaveManagementService";
-import { motion, AnimatePresence } from "motion/react";
+import { motion } from "motion/react";
+import { toast } from "sonner";
 
 const leaveSchema = z.object({
   type: z.enum(["ANNUAL_LEAVE", "SICK_LEAVE", "SPECIAL_LEAVE", "MATERNITY_LEAVE", "UNPAID_LEAVE"]),
@@ -46,6 +47,7 @@ export const LeaveRequestModal: React.FC<LeaveRequestModalProps> = ({
   const [submitting, setSubmitting] = React.useState(false);
   const [successMsg, setSuccessMsg] = React.useState("");
   const [errorMsg, setErrorMsg] = React.useState("");
+  const closeTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const {
     register,
@@ -63,13 +65,45 @@ export const LeaveRequestModal: React.FC<LeaveRequestModalProps> = ({
     },
   });
 
+  React.useEffect(() => {
+    if (isOpen) {
+      setErrorMsg("");
+      setSuccessMsg("");
+    }
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, [isOpen]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, submitting, onClose]);
+
   const onSubmitForm = async (data: LeaveFormValues) => {
+    const resolvedBusinessId = employee.business_id || (employee as any).businessId;
+    if (!resolvedBusinessId) {
+      const msg = "Impossible d'identifier votre entreprise. Veuillez recharger votre session.";
+      setErrorMsg(msg);
+      toast.error(msg);
+      return;
+    }
+
     setSubmitting(true);
     setSuccessMsg("");
     setErrorMsg("");
     try {
       const result = await LeaveManagementService.requestLeave({
-        businessId: employee.business_id,
+        businessId: resolvedBusinessId,
         employeeId: employee.id,
         leaveType: data.type,
         startDate: data.startDate,
@@ -85,20 +119,32 @@ export const LeaveRequestModal: React.FC<LeaveRequestModalProps> = ({
         employeeId: result.employeeId,
         employeeName: result.employeeName,
         type: result.type,
+        leaveType: result.leaveType,
         startDate: result.startDate,
         endDate: result.endDate,
+        totalDays: result.totalDays,
         reason: result.reason,
         status: result.status,
+        createdAt: result.createdAt,
+        updatedAt: result.updatedAt,
       } as LeaveRecord);
 
-      setSuccessMsg(language === "fr" ? "Demande soumise avec succès." : language === "ht" ? "Demann voye ak siksè." : "Request submitted successfully.");
+      const okMsg = language === "fr"
+        ? "Demande de congé soumise avec succès."
+        : language === "ht"
+          ? "Demann konje voye ak siksè."
+          : "Leave request submitted successfully.";
+      setSuccessMsg(okMsg);
+      toast.success(okMsg);
       reset();
-      setTimeout(() => {
+      closeTimerRef.current = setTimeout(() => {
         setSuccessMsg("");
         onClose();
-      }, 2000);
+      }, 1200);
     } catch (err: any) {
-      setErrorMsg(err.message || "Une erreur est survenue.");
+      const errMsg = err?.message || "Une erreur est survenue lors de la soumission.";
+      setErrorMsg(errMsg);
+      toast.error(errMsg);
     } finally {
       setSubmitting(false);
     }
@@ -107,7 +153,14 @@ export const LeaveRequestModal: React.FC<LeaveRequestModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-[1000] flex items-center justify-center p-4 overflow-y-auto">
+    <div
+      className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-[10001] flex items-center justify-center p-4 overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) {
+          onClose();
+        }
+      }}
+    >
       <motion.div 
         initial={{ opacity: 0, scale: 0.95, y: 20 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -120,8 +173,9 @@ export const LeaveRequestModal: React.FC<LeaveRequestModalProps> = ({
             {language === "fr" ? "FORMULER UNE DEMANDE DE CONGÉ" : language === "ht" ? "FÈ YON DEMANN KONJÉ" : "REQUEST A LEAVE"}
           </h3>
           <button 
+            type="button"
             onClick={onClose}
-            className="p-2 hover:bg-slate-800 rounded-full text-slate-400 hover:text-slate-100 transition-colors"
+            className="p-2 hover:bg-slate-800 rounded-full text-slate-400 hover:text-slate-100 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>

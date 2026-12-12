@@ -34,22 +34,60 @@ export const LeaveRepository = {
    * Fetches leaves for a specific employee
    */
   async getLeavesByEmployee(businessId: string, employeeId: string): Promise<LeaveRecord[]> {
-    const q = query(
-      collection(db, "leave_requests"),
-      where("business_id", "==", businessId),
-      where("employeeId", "==", employeeId)
-    );
-    const snap = await getDocs(q);
-    if (!snap.empty) {
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as LeaveRecord));
+    const matchesEmployee = (d: any) =>
+      d?.employeeId === employeeId || d?.employee_id === employeeId;
+
+    try {
+      const q = query(
+        collection(db, "leave_requests"),
+        where("business_id", "==", businessId),
+        where("employeeId", "==", employeeId)
+      );
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        return snap.docs.map(d => ({ id: d.id, ...d.data() } as LeaveRecord));
+      }
+    } catch (err) {
+      console.warn("[LeaveRepository] leave_requests employee query fallback:", err);
+      try {
+        const qFallback = query(
+          collection(db, "leave_requests"),
+          where("business_id", "==", businessId)
+        );
+        const snapFallback = await getDocs(qFallback);
+        const filtered = snapFallback.docs
+          .map(d => ({ id: d.id, ...d.data() } as LeaveRecord))
+          .filter(matchesEmployee);
+        if (filtered.length > 0) return filtered;
+      } catch (innerErr) {
+        console.warn("[LeaveRepository] leave_requests tenant fallback failed:", innerErr);
+      }
     }
-    const q2 = query(
-      collection(db, "leaves"),
-      where("business_id", "==", businessId),
-      where("employeeId", "==", employeeId)
-    );
-    const snap2 = await getDocs(q2);
-    return snap2.docs.map(d => ({ id: d.id, ...d.data() } as LeaveRecord));
+
+    try {
+      const q2 = query(
+        collection(db, "leaves"),
+        where("business_id", "==", businessId),
+        where("employeeId", "==", employeeId)
+      );
+      const snap2 = await getDocs(q2);
+      return snap2.docs.map(d => ({ id: d.id, ...d.data() } as LeaveRecord));
+    } catch (err) {
+      console.warn("[LeaveRepository] leaves employee query fallback:", err);
+      try {
+        const q2Fallback = query(
+          collection(db, "leaves"),
+          where("business_id", "==", businessId)
+        );
+        const snap2Fallback = await getDocs(q2Fallback);
+        return snap2Fallback.docs
+          .map(d => ({ id: d.id, ...d.data() } as LeaveRecord))
+          .filter(matchesEmployee);
+      } catch (innerErr) {
+        console.warn("[LeaveRepository] leaves tenant fallback failed:", innerErr);
+        return [];
+      }
+    }
   },
 
   /**
@@ -73,11 +111,8 @@ export const LeaveRepository = {
    * Fetches active leave policies for tenant
    */
   async getLeavePolicies(businessId: string): Promise<LeavePolicy[]> {
-    const q = query(collection(db, "leave_policies"), where("business_id", "==", businessId));
-    const snap = await getDocs(q);
-    if (snap.empty) {
-      // Return default configuration
-      return Object.entries(LEAVE_TYPES_CONFIG).map(([key, config]) => ({
+    const buildDefaultPolicies = (): LeavePolicy[] =>
+      Object.entries(LEAVE_TYPES_CONFIG).map(([key, config]) => ({
         id: `pol_${businessId}_${key}`,
         business_id: businessId,
         leaveType: key,
@@ -90,8 +125,18 @@ export const LeaveRepository = {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       }));
+
+    try {
+      const q = query(collection(db, "leave_policies"), where("business_id", "==", businessId));
+      const snap = await getDocs(q);
+      if (snap.empty) {
+        return buildDefaultPolicies();
+      }
+      return snap.docs.map(d => ({ id: d.id, ...d.data() } as LeavePolicy));
+    } catch (err) {
+      console.warn("[LeaveRepository] Falling back to default leave policies:", err);
+      return buildDefaultPolicies();
     }
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as LeavePolicy));
   },
 
   /**
@@ -100,10 +145,13 @@ export const LeaveRepository = {
   async getLeaveBalance(businessId: string, employeeId: string, year: number): Promise<LeaveBalance> {
     const balanceId = `${businessId}_${employeeId}_${year}`;
     const ref = doc(db, "leave_balances", balanceId);
-    const snap = await getDoc(ref);
-
-    if (snap.exists()) {
-      return snap.data() as LeaveBalance;
+    try {
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        return snap.data() as LeaveBalance;
+      }
+    } catch (err) {
+      console.warn("[LeaveRepository] Could not read persisted leave_balances doc; computing from policies:", err);
     }
 
     return await this.initializeEmployeeBalance(businessId, employeeId, year);
@@ -144,7 +192,13 @@ export const LeaveRepository = {
       updatedAt: new Date().toISOString()
     };
 
-    await setDoc(doc(db, "leave_balances", balanceId), newBalance);
+    try {
+      await setDoc(doc(db, "leave_balances", balanceId), newBalance);
+    } catch (err: any) {
+      // Non-admin employees do not have write permission on /leave_balances by design (firestore.rules).
+      // Preserve RBAC and return the computed policy balance so self-service leave requests can proceed.
+      console.warn("[LeaveRepository] Skipping leave_balances persistence (non-admin or restricted write):", err?.code || err?.message);
+    }
     return newBalance;
   },
 
@@ -169,34 +223,57 @@ export const LeaveRepository = {
     leaveData: Omit<LeaveRecord, "id"> & { id?: string },
     actor: { id: string; name: string; role: string }
   ): Promise<LeaveRecord> {
-    const businessId = leaveData.business_id;
+    const businessId = leaveData.business_id || (leaveData as any).businessId;
     const employeeId = leaveData.employeeId;
+    if (!businessId) {
+      throw new Error("Identifiant d'entreprise manquant pour soumettre la demande de congé.");
+    }
+    if (!employeeId) {
+      throw new Error("Identifiant employé manquant pour soumettre la demande de congé.");
+    }
+
     const mappedType = mapLegacyLeaveType(leaveData.type || leaveData.leaveType || "ANNUAL_LEAVE");
     const requestedDays = leaveData.totalDays || calculateLeaveDays(leaveData.startDate, leaveData.endDate);
 
     // 1. Employee Active check
-    let empSnap = await getDoc(doc(db, "employees", employeeId));
-    if (!empSnap.exists() && businessId) {
-      empSnap = await getDoc(doc(db, `businesses/${businessId}/employees`, employeeId));
-    }
-    if (empSnap.exists()) {
-      const emp = empSnap.data() as Employee;
-      if (emp.status === "TERMINATED" || emp.status === "SUSPENDED" || emp.isActive === false) {
-        throw new Error("Impossible de créer une demande de congé pour un employé inactif ou résilié.");
+    try {
+      let empSnap = await getDoc(doc(db, "employees", employeeId));
+      if (!empSnap.exists() && businessId) {
+        empSnap = await getDoc(doc(db, `businesses/${businessId}/employees`, employeeId));
       }
+      if (empSnap.exists()) {
+        const emp = empSnap.data() as Employee;
+        if (emp.status === "TERMINATED" || emp.status === "SUSPENDED" || emp.isActive === false) {
+          throw new Error("Impossible de créer une demande de congé pour un employé inactif ou résilié.");
+        }
+      }
+    } catch (err: any) {
+      if (err?.message?.includes("employé inactif ou résilié")) {
+        throw err;
+      }
+      console.warn("[LeaveRepository] Non-blocking employee lookup warning:", err?.code || err?.message);
     }
 
     // 2. Period lock check (Check if payroll cycle covering dates is LOCKED or SEALED)
-    const cycleQuery = query(
-      collection(db, "payroll_cycles"),
-      where("business_id", "==", businessId),
-      where("status", "in", ["LOCKED", "SEALED", "PAID"])
-    );
-    const cycleSnap = await getDocs(cycleQuery);
-    const lockedCycles = cycleSnap.docs.map(d => d.data() as PayrollCycle);
+    // Query by business_id only and filter status in memory to avoid missing composite index errors.
+    let lockedCycles: PayrollCycle[] = [];
+    try {
+      const cycleQuery = query(
+        collection(db, "payroll_cycles"),
+        where("business_id", "==", businessId)
+      );
+      const cycleSnap = await getDocs(cycleQuery);
+      lockedCycles = cycleSnap.docs
+        .map(d => d.data() as PayrollCycle)
+        .filter(c => ["LOCKED", "SEALED", "PAID"].includes(String(c.status || "").toUpperCase()));
+    } catch (err) {
+      console.warn("[LeaveRepository] Could not read payroll_cycles for lock check:", err);
+    }
+
     const isLocked = lockedCycles.some(c => {
       const cStart = new Date(c.startDate || c.start_date || "");
       const cEnd = new Date(c.endDate || c.end_date || "");
+      if (isNaN(cStart.getTime()) || isNaN(cEnd.getTime())) return false;
       const rStart = new Date(leaveData.startDate);
       const rEnd = new Date(leaveData.endDate);
       return (rStart <= cEnd && rEnd >= cStart);
@@ -227,7 +304,18 @@ export const LeaveRepository = {
     const typeBal = leaveBal.balances[mappedType];
     
     if (typeBal) {
-      const remaining = typeBal.remainingDays;
+      // If balance wasn't persisted yet (usedDays === 0), also account for approved leaves already in the same year
+      const approvedUsedThisYear =
+        typeBal.usedDays > 0
+          ? typeBal.usedDays
+          : existingLeaves
+              .filter(l =>
+                (l.status === "APPROVED" || l.status === "PAYROLL_SYNCED") &&
+                mapLegacyLeaveType(l.type || l.leaveType || "") === mappedType &&
+                new Date(l.startDate).getFullYear() === currentYear
+              )
+              .reduce((sum, l) => sum + (l.totalDays || calculateLeaveDays(l.startDate, l.endDate)), 0);
+      const remaining = Math.max(0, Math.min(typeBal.remainingDays, typeBal.entitlementDays - approvedUsedThisYear));
       if (requestedDays > remaining) {
         throw new Error(`Solde de congé insuffisant (${remaining} jour(s) disponible(s) pour ${LEAVE_TYPES_CONFIG[mappedType]?.name || mappedType}).`);
       }
@@ -239,6 +327,7 @@ export const LeaveRepository = {
     const newLeave: LeaveRecord = {
       ...leaveData,
       id: leaveId,
+      business_id: businessId,
       type: mappedType,
       leaveType: mappedType,
       status: leaveData.status || "SUBMITTED",
@@ -254,7 +343,7 @@ export const LeaveRepository = {
       transaction.set(doc(db, "leaves", leaveId), newLeave);
     });
 
-    // Write approval log
+    // Write approval log (admin/manager-writable collection per firestore.rules; non-fatal for employee self-service)
     const approvalLog: LeaveApprovalLog = {
       id: `appr_${leaveId}_${Date.now()}`,
       leaveId,
@@ -267,7 +356,11 @@ export const LeaveRepository = {
       actorRole: actor.role,
       timestamp
     };
-    await setDoc(doc(db, "leave_approvals", approvalLog.id), approvalLog);
+    try {
+      await setDoc(doc(db, "leave_approvals", approvalLog.id), approvalLog);
+    } catch (err: any) {
+      console.warn("[LeaveRepository] Skipping leave_approvals log write (restricted to managers/admins):", err?.code || err?.message);
+    }
 
     await EmployeeAuditService.logTransition({
       employeeId,

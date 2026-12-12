@@ -105,6 +105,7 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
     leaves = [],
     events = [],
     employeeContracts = [],
+    employeeBadges = [],
   } = useBusinessContext();
 
   // Canonical resolution of tenant business ID with zero fake fallbacks
@@ -579,6 +580,8 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 events={events}
                 forensicLogs={forensicLogs}
                 transactions={ledgerTransactions}
+                employeeBadges={employeeBadges}
+                employeeContracts={employeeContracts}
                 onAddAttendanceSim={() => {}}
                 onAddLeaveRequestSim={() => {}}
                 language="fr"

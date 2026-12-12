@@ -1,106 +1,138 @@
 # FINOPS ERP — Rapport : Correction Email Utilisateur Existant & Synchronisation des Invitations
 
+> **Dernière mise à jour (Final Validation Gate)** : 2026-12-12  
+> **Périmètre** : Vérification locale uniquement. Aucune modification Production, aucun envoi d'email réel, aucun `git commit` / `git push`, aucun déploiement, aucune modification des rôles ni de `firestore.rules`.
+
+---
+
 ## 1. Résumé & Verdict Final
 
-- **Verdict Technique** : **PARTIAL** (Implémentation complète & 87/87 tests automatisés validés sur la suite de sécurité ; la re-vérification finale `tsc --noEmit` + `npm run build` après le dernier correctif TypeScript mineur de 2 lignes a été interrompue par une indisponibilité temporaire du conteneur de développement `502 Bad Gateway` / timeout système de fichiers).
-- **Environnement modifié** : Local uniquement. Aucune modification Production, aucun envoi d'email réel, aucun déploiement, aucun `git commit` / `git push`, aucune suppression d'utilisateur ou duplication Firebase Auth.
+- **Verdict Final Validation Gate** : **`READY WITH BLOCKERS`**
+- **Synthèse** :
+  - **Validations techniques (après dernier correctif)** : `npm run lint` (`tsc --noEmit`) **PASS** (0 erreur), `npm run build` **PASS** (Vite + esbuild `dist/server.cjs` & `api/_server.cjs`), `UserEmailChangeAndInvitationSync.test.ts` **12/12 PASS**, `InvitationAcceptanceP0.test.ts` **16/16 PASS**.
+  - **Sécurité RBAC, multi-tenant, UID-first et `firestore.rules`** : **PASS**.
+  - **Bloqueurs identifiés lors de la gate finale (avant commit / mise en production)** :
+    1. **Bloqueur P1 (Scénario B — Non-idempotence des invitations en reprise post-échec Custom Claims)** : lors d'un retry après `PARTIAL_SYNC_FAILURE` sur Custom Claims (`UserEmailSyncAdminService.ts` L.771/L.830/L.901), la nouvelle invitation déjà créée pour `normalizedNewEmail` est sélectionnée dans `livePending`, révoquée et remplacée par une 2ᵉ invitation au lieu d'être conservée intacte.
+    2. **Bloqueur P1 (Scénario A — Résolution de `oldEmail` lors d'un retry après échec Firestore post-Auth)** : dans `UserEmailSyncAdminService.ts` (L.526–544), si Firebase Auth est déjà mis à jour et que Firestore échoue, au retry `oldEmail` est lu en priorité depuis `existingAuthUser.email` (déjà égal à `newEmail`) au lieu des emails Firestore pré-existants (`empData.email` / `userData.email`), pouvant manquer des invitations héritées indexées uniquement par ancien email et omettre l'ancien email dans `email_history`. Scénario A non couvert par un test automatisé.
+    3. **Bloqueur P1 (Canal d'envoi & Scénarios D/F — Absence d'envoi d'email réel et d'envoi du lien de vérification Firebase Auth)** : seul le document Firestore `invitations/{id}` est créé. Aucun email d'invitation n'est mis en file ni envoyé, et aucun appel à `sendEmailVerification` (client) ni `generateEmailVerificationLink` (serveur) n'existe dans l'application alors que `acceptInvitation()` impose `emailVerified === true` (`403 EMAIL_VERIFICATION_REQUIRED`) après que `adminAuth.updateUser` a mis `emailVerified: false`.
 
 ---
 
-## 2. Diagnostic & Cartographie des Sources d'Identité
+## 2. Résultats Techniques Réels (Exécutés après le dernier correctif)
 
-### Sources d'identité et d'email identifiées
-1. **Firebase Authentication** (`adminAuth` / `auth.currentUser`) : UID immuable, `email`, `emailVerified`, Custom Claims (`business_id`, `businessId`, `role`, `branch_id`, `branchId`).
-2. **Firestore `users/{uid}`** : `uid`, `email`, `normalizedEmail`, `email_history`, `emailVerified`, `business_id`, `branchId`, `departmentId`, `employee_id`, `role`, `operational_profile`, `permissions`, `account_status`, `customClaimsSynced`.
-3. **Firestore `employees/{employeeId}`** : `firebase_uid` / `uid`, `email`, `normalizedEmail`, `email_history`, `business_id`, `branchId`, `departmentId`, `role`, `operational_profile`, `permissions`, `status`.
-4. **Firestore `memberships/{businessId}_{uid}`** : `uid`, `email`, `normalizedEmail`, `business_id`, `branchId`, `departmentId`, `employee_id`, `role`, `operational_profile`, `permissions`, `status`, `customClaimsSynced`.
-5. **Firestore `invitations/{inviteId}`** : `token`, `email`, `normalizedEmail`, `business_id`, `employeeId`, `firebase_uid`, `role`, `operational_profile`, `branchId`, `departmentId`, `permissions`, `status`, `expiresAt`, `supersededByInvitationId`, `previousInvitationId`.
-6. **Résolution de session & RBAC** : `EnterpriseIdentityOrchestrator`, `IdentityContext`, `serverAuthMiddleware` (`authenticateToken` / `authenticateIdentityOnly`), `InvitationService`, `firestore.rules`.
+### 2.1 `npm run lint`
+- **Commande** : `npm run lint` (`tsc --noEmit`)
+- **Code de sortie** : `0` (**PASS**)
+- **Sortie réelle** :
+  ```text
+  > react-example@0.0.0 lint
+  > tsc --noEmit
+  ```
 
-### Causes Racines Identifiées (Avant Correction)
-1. **Mutations client bloquées par `firestore.rules`** : `EmployeeRepository.updateEmployee()` et `IdentityResolver.processEmployeeUpdate()` tentaient des `batch.update` client sur `invitations` (`email`, `normalizedEmail`, `email_history`, `employee_id`, `branchId`, `departmentId`) et `users/{uid}`, alors que `firestore.rules` interdit strictement la modification client des champs immuables d'invitation et des profils tiers.
-2. **Absence d'endpoint serveur de changement d'email** : Aucune synchronisation avec Firebase Auth (`adminAuth.updateUser`), aucune vérification d'unicité cross-UID (`getUserByEmail`), aucune synchronisation de `users/{uid}` / `memberships/{biz}_{uid}` ni des Custom Claims.
-3. **Sauvegarde factice depuis la fiche technique** : Dans `EmployeeDirectory.tsx`, `EmployeeTechnicalSheet.onUpdateEmployee` ne mettait à jour que l'état React local (`setEmployees`) sans persister dans Firestore ni appeler le backend, tout en affichant un toast trompeur `"Profil mis à jour"`.
-4. **Tokens d'invitation non invalidés & expositions en clair** : Les anciennes invitations `PENDING`/`SENT` n'étaient pas révoquées avec rotation cryptographique ; `InvitationLifecycleService` loggait `token` en clair dans les audits et `InvitationManagement.tsx` affichait le token en clair dans la modale forensique.
-5. **Faille `emailVerified` à l'acceptation** : `InvitationService.acceptInvitation()` recevait `user.emailVerified` sans l'imposer (`emailVerified === true`) et ne vérifiait pas le verrouillage `firebase_uid` sur les invitations ciblant un UID existant.
+### 2.2 `npm run build`
+- **Commande** : `npm run build`
+- **Code de sortie** : `0` (**PASS**)
+- **Sortie réelle (résumé vérifié)** :
+  ```text
+  ✓ built in 35.55s
+    dist/server.cjs      1.2mb
+    dist/server.cjs.map  2.1mb
+  ⚡ Done in 304ms
+    api/_server.cjs      1.2mb
+    api/_server.cjs.map  2.1mb
+  ⚡ Done in 303ms
+  ```
 
----
+### 2.3 Tests Vitest ciblés
+1. **Commande** : `npx vitest run --maxWorkers=1 src/tests/unit/security/UserEmailChangeAndInvitationSync.test.ts`
+   - **Code de sortie** : `0` (**PASS**)
+   - **Sortie réelle** :
+     ```text
+     ✓ src/tests/unit/security/UserEmailChangeAndInvitationSync.test.ts (12 tests) 268ms
+      Test Files  1 passed (1)
+           Tests  12 passed (12)
+        Duration  3.10s
+     ```
+2. **Commande** : `npx vitest run --maxWorkers=1 src/tests/unit/security/InvitationAcceptanceP0.test.ts`
+   - **Code de sortie** : `0` (**PASS**)
+   - **Sortie réelle** :
+     ```text
+     ✓ src/tests/unit/security/InvitationAcceptanceP0.test.ts (16 tests) 285ms
+      Test Files  1 passed (1)
+           Tests  16 passed (16)
+        Duration  4.32s
+     ```
 
-## 3. Architecture & Workflow Avant / Après
-
-### Avant
-- Édition email UI → `EmployeeRepository.updateEmployee()` (ou simple `setEmployees` local depuis `EmployeeTechnicalSheet`) → tentative `batch.update` client sur `invitations` (bloquée par `firestore.rules`) → Firebase Auth / `users` / `memberships` désynchronisés → anciennes invitations restant orphelines ou cassées.
-
-### Après
-- Édition email UI (`EditEmployeeDialog` & `EmployeeTechnicalSheet` → `EmployeeDirectory`) → `EmployeeRepository.updateEmployeeWithEmailSync()` → `UserEmailSyncClient.changeUserEmail()` → **`POST /api/users/change-email`** (ou `POST /api/employees/:employeeId/change-email`) → **`UserEmailSyncAdminService.changeUserEmail()`** :
-  1. Vérification serveur RBAC (`SUPER_ADMIN`, `OWNER`, `ADMIN`, `MANAGER` avec hiérarchie de rôles) et isolation multi-tenant (`business_id`).
-  2. Résolution par **UID Firebase** (jamais uniquement par ancien email), normalisation `trim().toLowerCase()`, validation format et unicité sur Firebase Auth + `users` + `employees`.
-  3. Synchronisation **Firebase Auth** via `adminAuth.updateUser(uid, { email, emailVerified: false })` (sans jamais forcer `emailVerified: true` ni créer de compte dupliqué) + révocation des refresh tokens. En cas d'échec Auth → HTTP `502 FIREBASE_AUTH_SYNC_FAILED` sans altération Firestore, avec reprise sécurisée (`requiresRetry: true`).
-  4. Transaction Firestore atomique : mise à jour de `users/{uid}`, `employees/{employeeId}`, `memberships/{businessId}_{uid}` en préservant **UID, `business_id`, `branchId`, `departmentId`, `role`, `operational_profile` et `permissions`**.
-  5. **Synchronisation des invitations** :
-     - `PENDING` / `SENT` : révocation immédiate (`status: "REVOKED"`, `revokedReason: "EMAIL_CHANGED"`, `supersededByInvitationId`) + création d'une nouvelle invitation sécurisée (`crypto.randomBytes(24)`) liée au même `firebase_uid`, `employeeId`, `branchId`, `departmentId`, `role`, `operational_profile`, `permissions` (sauf si l'utilisateur possède déjà un accès actif).
-     - `ACCEPTED` : historique 100 % préservé sans réécriture ; aucune invitation superflue créée si accès actif existant ; reconnexion contrôlée avec vérification email.
-     - `EXPIRED` / `REVOKED` / `REJECTED` : jamais réactivées automatiquement.
-  6. Re-synchronisation des Custom Claims (`business_id`, `businessId`, `role`, `branch_id`, `branchId`) avec état explicite `PARTIAL_SYNC_FAILURE` + reprise idempotente en cas d'échec partiel.
-  7. Journal forensique `forensic_logs` sans jamais enregistrer de token d'invitation en clair.
-- **Acceptation sécurisée (`POST /api/invitations/accept` / `InvitationService.acceptInvitation`)** :
-  - Impose `emailVerified === true` (`403 EMAIL_VERIFICATION_REQUIRED`).
-  - Refuse les tokens révoqués (`409 INVITATION_REVOKED`), expirés (`409 INVITATION_EXPIRED`), emails différents (`403 INVITATION_RECIPIENT_MISMATCH`) ou UID différent de `firebase_uid` (`403 INVITATION_UID_MISMATCH`).
-  - Préserve et propage `branchId`, `departmentId`, `permissions`, `operational_profile` sur `employees`, `memberships`, `users` et Custom Claims.
-  - Acceptation idempotente pour le même UID sans créer de doublon.
-
----
-
-## 4. Fichiers Créés & Modifiés
-
-### Fichiers créés
-- `src/services/identity/UserEmailSyncAdminService.ts` — Service backend Admin SDK (changement email UID-first, sync Auth/Firestore/Claims, cycle de vie invitations, audit sans token).
-- `src/services/identity/UserEmailSyncClient.ts` — Client API typé vers `POST /api/users/change-email` avec gestion d'erreurs partielles et reprise.
-- `src/tests/unit/security/UserEmailChangeAndInvitationSync.test.ts` — Suite de sécurité couvrant les 16 scénarios obligatoires.
-- `FINOPS_USER_EMAIL_CHANGE_INVITATION_SYNC_REPORT.md` — Présent rapport.
-
-### Fichiers modifiés
-- `server.ts` — Ajout de `POST /api/users/change-email` et `POST /api/employees/:employeeId/change-email`, mapping `403 INVITATION_UID_MISMATCH` et `409 INVITATION_REVOKED`, passage du contexte étendu sur `POST /api/invitations/send`.
-- `src/services/business/InvitationService.ts` — Génération cryptographique (`crypto.randomBytes`), enforcement strict `emailVerified === true`, validation `firebase_uid`, rejet `INVITATION_REVOKED`, préservation complète `branchId`/`departmentId`/`permissions` dans Firestore et Custom Claims.
-- `src/services/auth/InvitationLifecycleService.ts` — Génération cryptographique client et suppression complète des tokens en clair dans les journaux d'audit.
-- `src/modules/identity/EnterpriseIdentityOrchestrator.ts` — Garde `emailVerified === true` sur les résolutions email de repli et filtrage strict des invitations actives non expirées (suppression du matching sur `email_history` obsolète).
-- `src/repositories/EmployeeRepository.ts` — Ajout de `updateEmployeeWithEmailSync()`, délégation des changements d'email vers `UserEmailSyncClient` et suppression des mutations client bloquées sur `invitations`.
-- `src/services/auth/IdentityResolver.ts` — Délégation des changements d'email vers `UserEmailSyncClient` et suppression des écritures client bloquées sur `users`/`invitations`.
-- `src/components/staff/EditEmployeeDialog.tsx` — Sauvegarde asynchrone, notice de synchronisation email, bandeau d'erreur explicite et bouton de reprise sécurisée (`Réessayer la synchronisation`).
-- `src/components/EmployeeTechnicalSheet.tsx` — Support `onUpdateEmployee` asynchrone (ne ferme plus la modale avant confirmation serveur).
-- `src/components/staff/EmployeeDirectory.tsx` — Persistance réelle unifiée pour `EmployeeTechnicalSheet` et `EditEmployeeDialog` via `EmployeeRepository.updateEmployeeWithEmailSync()`.
-- `src/components/organization/InvitationManagement.tsx` — Masquage du token d'invitation dans la modale d'audit forensique (`•••••••• (Protégé)`).
-- `src/tests/unit/security/InvitationAcceptanceP0.test.ts` — Alignement du scénario 1 avec l'enforcement strict `email_verified === true` (vérifie le rejet `403 EMAIL_VERIFICATION_REQUIRED` puis l'acceptation avec email vérifié).
+*(Note : lors de l'exécution précédente avant ce gate, 4 autres suites de sécurité avaient également passé — `P0FinalHardeningInvitationClaims.test.ts`, `InvitationPostAcceptResolution.test.ts`, `P0ApiFirestoreRemediation.test.ts`, `SettingsRbacAndGovernance.test.ts` — non relancées durant ce gate qui ciblait spécifiquement les 4 commandes demandées.)*
 
 ---
 
-## 5. Impact Sécurité & Règles Firestore (`firestore.rules`)
+## 3. Audit des Scénarios Critiques de Synchronisation Partielle (A à F)
 
-- **Aucun affaiblissement de `firestore.rules`** : les règles de sécurité Firestore n'ont pas été relâchées et demeurent strictement fail-closed sur `users`, `invitations` et `memberships`.
-- Toutes les mutations sensibles (changement email, synchronisation Firebase Auth, rotation/révocation d'invitations, écriture `memberships` et Custom Claims) passent exclusivement par le serveur backend Admin SDK authentifié.
-
----
-
-## 6. Validation & Tests Exécutés
-
-### Tests automatisés exécutés (`npx vitest run --maxWorkers=1 ...`)
-- `src/tests/unit/security/UserEmailChangeAndInvitationSync.test.ts` — **PASS** (16 scénarios couverts)
-- `src/tests/unit/security/InvitationAcceptanceP0.test.ts` — **PASS** (16 tests)
-- `src/tests/unit/security/P0FinalHardeningInvitationClaims.test.ts` — **PASS** (9 tests)
-- `src/tests/unit/security/InvitationPostAcceptResolution.test.ts` — **PASS** (6 tests)
-- `src/tests/unit/security/P0ApiFirestoreRemediation.test.ts` — **PASS** (23 tests)
-- `src/tests/unit/security/SettingsRbacAndGovernance.test.ts` — **PASS** (21 tests)
-- **Total exécuté** : **6 fichiers, 87/87 tests PASS** (0 échec).
-
-### Compilation & TypeScript
-- `compile_applet` (`npm run build`) : **PASS** avant le dernier correctif TypeScript mineur de 2 lignes (`AuditLogPayload["action"]` dans `EmployeeRepository.ts` et `switch` exhaustif sur `InvitationSyncAction` dans `UserEmailSyncAdminService.ts`).
-- `lint_applet` (`tsc --noEmit`) : a détecté les 2 erreurs TypeScript mineures ci-dessus, qui ont été corrigées immédiatement.
-- **Re-vérification finale après les 2 lignes corrigées** : **NON COMPLÉTÉE** en raison d'une indisponibilité temporaire du conteneur (`502 Bad Gateway` / timeout montage système de fichiers).
+| Scénario | État réel | Garantie UID / doublon / rôle / tenant | Reprise idempotente & État admin | Constat technique exact (code vérifié) |
+|---|---|---|---|---|
+| **A. Firebase Auth mis à jour, Firestore échoue** | **PARTIAL (Bloqueur P1)** | Aucun nouvel UID, aucun doublon Auth, aucun rôle/tenant perdu (rollback atomique Firestore) | État explicite `502 PARTIAL_SYNC_FAILURE` (`authSyncStatus: "SYNCED"`, `firestoreSyncStatus: "FAILED"`, `requiresRetry: true`). **Reprise imparfaite** sur anciens emails | `UserEmailSyncAdminService.ts` L.664–999 : `db.runTransaction` rollback totalement en cas d'échec. **Défaut détecté (L.526–544)** : au retry, `existingAuthUser.email` vaut déjà `newEmail` et est prioritaire sur `empData.email`/`userData.email`, donc `oldEmail === newEmail`. Les invitations liées par `employeeId`/`firebase_uid` sont trouvées, mais une invitation héritée indexée uniquement par ancien email serait manquée et `email_history` peut omettre l'ancien email. Aucun test automatisé ne simule encore l'échec de `db.runTransaction` + retry. |
+| **B. Firebase Auth + Firestore mis à jour, Custom Claims échouent** | **FAIL sur idempotence retry (Bloqueur P1)** | Aucun nouvel UID, aucun doublon Auth, aucun rôle/tenant perdu | État explicite `502 PARTIAL_SYNC_FAILURE` (`claimsSyncStatus: "FAILED"`, `customClaimsSynced: false`, `requiresRetry: true`). **Retry NON idempotent sur les invitations** | `UserEmailSyncAdminService.ts` L.1001–1109 marque `customClaimsSynced: false` et `emailSyncStatus: "PARTIAL_FAILURE"`. **Défaut détecté (L.574–583, L.771, L.830, L.901)** : au retry avec le même `newEmail`, `userDocNeedsUpdate === true` force la ré-entrée dans la transaction, où `livePending` inclut la nouvelle invitation `PENDING` déjà créée à l'essai 1 pour `normalizedNewEmail` → le retry la révoque et crée une **2ᵉ invitation**. Le test 14 ne vérifiait pas `createdInvitationId === null` au retry. |
+| **C. Invitation révoquée, création de la nouvelle échoue** | **PASS (Atomique)** | Aucun nouvel UID, aucun doublon, aucun rôle/tenant perdu | Rollback transactionnel complet + `502 PARTIAL_SYNC_FAILURE` (`requiresRetry: true`) | `UserEmailSyncAdminService.ts` L.747–953 : `transaction.set(invitations/{replacementId}, ...)` (L.896) et `transaction.update(oldInv.ref, { status: "REVOKED", ... })` (L.902) s'exécutent dans la **même transaction Firestore**. L'ancienne invitation ne peut jamais être révoquée sans création atomique de la nouvelle. |
+| **D. Nouvelle invitation créée, envoi de l'email échoue** | **NON COUVERT (Bloqueur P1)** | Aucun nouvel UID, aucun rôle/tenant perdu | Aucun statut `emailDeliveryStatus` distinct n'existe encore | Aucun envoi d'email n'est exécuté par `UserEmailSyncAdminService` ni par `InvitationService` ni par Cloud Function sur `invitations/{id}` (voir Section 4). Le cas d'échec d'envoi email post-création ne peut donc pas être déclenché ni repris aujourd'hui. |
+| **E. Utilisateur déjà connecté avec son ancien token après changement d'email** | **PASS (avec nuance dégradée)** | Aucun nouvel UID, aucun doublon, aucun rôle/tenant perdu | `revokeRefreshTokens(uid)` révoque la session ; `verifyIdToken(token, true)` rejette l'ancien token en `401 TOKEN_REVOKED` | `UserEmailSyncAdminService.ts` L.670–672 appelle `adminAuth.revokeRefreshTokens(resolvedUid)` (attention : `.catch(() => {})` avale silencieusement un éventuel échec). `serverAuthMiddleware.ts` L.86–131 vérifie `checkRevoked = true` et retourne `401 TOKEN_REVOKED`. **Nuance** : en cas de panne Identity Toolkit (`auth/internal-error`), le fallback `verifyIdToken(token, false)` laisse passer l'ancien JWT jusqu'à expiration (≤ 1 h) car le middleware ne compare pas `decodedToken.email` avec `users/{uid}.email`. Pas encore de test dédié sur `TOKEN_REVOKED`. |
+| **F. Reconnexion avec le nouvel email vérifié** | **PASS côté API/Orchestrateur, BLOQUÉ côté parcours vérification email** | Même UID conservé, aucun doublon, rôles/branche/département/permissions/tenant préservés | Acceptation `200 OK` + idempotence prouvée (tests 4/5/8/9/11) ; accès actif préservé sans nouvelle invitation (tests 6/7) | Côté backend, `InvitationService.acceptInvitation()` refuse `emailVerified !== true` (`403 EMAIL_VERIFICATION_REQUIRED`) et active proprement avec `emailVerified === true` en réutilisant le même UID/employeeId/membershipId. Côté `EnterpriseIdentityOrchestrator`, un utilisateur déjà `ACTIVE` se reconnecte via UID (`employee_id` / `firebase_uid`) sans repasser par l'onboarding invitation. **Bloqueur fonctionnel** : aucun flux dans l'application n'envoie l'email de vérification Firebase Auth pour faire passer `emailVerified` de `false` à `true` (hors fournisseurs OAuth comme Google). |
 
 ---
 
-## 7. Limites & Risques Restants
+## 4. Audit du Canal d'Envoi (Invitations & Vérification Email)
 
-1. **Re-vérification build/lint post-dernier patch** : Relancer `npm run lint` (`tsc --noEmit`), `npm run build` et `npx vitest run --maxWorkers=1 src/tests/unit/security/UserEmailChangeAndInvitationSync.test.ts` dès le rétablissement du conteneur.
-2. **Envoi d'email SMTP/transactionnel** : La génération sécurisée de la nouvelle invitation et la mise à jour Firebase Auth sont effectuées côté serveur, mais l'envoi effectif d'un courriel de vérification Firebase Auth (`sendEmailVerification`) côté client lors de la reconnexion ou via un fournisseur SMTP reste soumis au canal d'envoi configuré sur le projet.
-3. **Production intacte** : Aucune règle, aucun déploiement et aucune donnée Production n'ont été touchés.
+Vérification exhaustive sur `src/`, `server.ts`, `functions/src/index.ts`, `functions/index.js` :
+
+| Étape du cycle d'envoi | Statut réel dans FINOPS ERP | Preuve dans le code |
+|---|---|---|
+| **1. Invitation créée (persistance Firestore)** | **EFFECTIF** | `UserEmailSyncAdminService.changeUserEmail()` (L.896), `InvitationService.sendInvitation()` (L.184), `InvitationLifecycleService.createInvitation()` (L.156) écrivent le document `invitations/{inviteId}` dans Firestore. |
+| **2. Email mis en file d'envoi** | **ABSENT** | Aucune collection de file email (`mail`, `email_queue`) ni création de document dans `notifications/` lors de la création ou du remplacement d'une invitation. Le seul trigger Cloud Function existant (`functions/src/index.ts:253`, `onNotificationCreated`) écoute `notifications/{notificationId}` et **non** `invitations/{inviteId}`. |
+| **3. Email effectivement envoyé** | **ABSENT** | `src/services/email/EmailNotificationService.ts` implémente Resend (`RESEND_API_KEY`), SendGrid (`SENDGRID_API_KEY`) et un mode `SIMULATED`, **mais n'est appelé nulle part** dans le projet (`0` import/appelant). De même, **aucun appel** à `sendEmailVerification()` (client Firebase Auth) ni à `adminAuth.generateEmailVerificationLink()` (Admin SDK) n'existe dans tout le dépôt. |
+| **4. Email reçu (confirmation de délivrance / bounces)** | **INDISPONIBLE** | Aucun webhook fournisseur (Resend/SendGrid) ni suivi de délivrance/rebond n'est implémenté. |
+
+### Exactitude des statuts exposés (anti-faux succès)
+- `UserEmailSyncAdminService.ts` (L.1115) affiche `"nouvelle invitation sécurisée générée"` et **ne prétend pas** qu'un email a été envoyé.
+- **Point d'amélioration recommandé** : exposer un champ structuré `emailDeliveryStatus: "NOT_DISPATCHED_FIRESTORE_ONLY" | "QUEUED" | "SENT" | "FAILED"` dans la réponse API et dans l'UI (`EditEmployeeDialog` / `InvitationManagement`) afin que l'administrateur sache explicitement si le lien doit être transmis manuellement ou si un email a réellement été envoyé.
+- *(À noter : sur le flux préexistant `InvitationService` / `InvitationManagement`, l'action d'audit `"INVITATION_SENT"` et le toast `"Invitation relancée avec succès"` existent alors que seul Firestore est écrit.)*
+
+---
+
+## 5. Audit des Permissions, Tenant & Anti-Élévation de Privilèges
+
+Vérification effectuée sur `server.ts` (L.2067–2155), `serverAuthMiddleware.ts` (L.345–653), `UserEmailSyncAdminService.ts` (L.6–28, L.174–197, L.219–272, L.346–431), `InvitationService.ts`, et `firestore.rules` (L.1188–1223) :
+
+1. **Contrôle des rôles autorisés (serveur)** :
+   - Route protégée par `authenticateToken` (vérification token Firebase Auth, compte non suspendu, entreprise active, cohérence claims ↔ profil Firestore).
+   - Seuls `SUPER_ADMIN`, `OWNER`, `ADMIN`, `MANAGER` peuvent invoquer le changement d'email (`EMAIL_CHANGE_ALLOWED_ACTOR_ROLES`).
+   - Tous les autres rôles (`EMPLOYEE`, `JUNIOR_TELLER`, `SENIOR_TELLER`, `HEAD_TELLER`, `MASTER_HEAD_TELLER`, `ACCOUNTANT`, `SUPERVISOR`, `AUDITOR`) sont rejetés en **`403 FORBIDDEN_EMAIL_CHANGE_ROLE`** (validé par test 12).
+2. **Isolation multi-tenant (`business_id`)** :
+   - Un acteur non-`SUPER_ADMIN` est verrouillé sur `req.user.business_id` via `resolveServerRouteTenant` ET revérifié contre `users/{uid}.business_id` et `employees/{id}.business_id`.
+   - Un `OWNER` de `biz_beta` tentant de modifier un utilisateur de `biz_acme` (par UID, `employeeId`, `body.businessId` ou header `x-business-id`) est rejeté en **`403 CROSS_TENANT_ACCESS_DENIED`** / **`403 FORBIDDEN_TENANT_ACCESS`** (validé par test 12).
+3. **Hiérarchie des rôles & impossibilité d'auto-élévation** :
+   - Aucun rôle non-`SUPER_ADMIN` ne peut modifier un `SUPER_ADMIN` (`403 FORBIDDEN_TARGET_PRIVILEGE`).
+   - `MANAGER` ne peut modifier que des rôles strictement inférieurs à `MANAGER` (ou son propre compte) ; tentative sur un `OWNER` rejetée en **`403 FORBIDDEN_TARGET_PRIVILEGE`** (validé par test 12).
+   - `ADMIN` ne peut pas modifier un `OWNER` ni un `SUPER_ADMIN` (`targetRole !== "OWNER" && actorRank >= targetRank`).
+   - **Zéro vecteur d'élévation de privilèges** : l'endpoint `/api/users/change-email` n'accepte aucun champ `role`, `permissions`, `operational_profile` ou `business_id` de destination pour muter les droits. Il préserve strictement le rôle, le tenant, la succursale, le département et les permissions déjà présents dans Firestore.
+4. **Règles Firestore (`firestore.rules`)** :
+   - Aucune modification ni relâchement de `firestore.rules` ; les champs immuables d'invitation (`hasImmutableInviteFields`) et le verrouillage tenant/rôle demeurent intacts.
+
+---
+
+## 6. Cartographie & Fichiers Implémentés (Rappel)
+
+- **Créés** : `src/services/identity/UserEmailSyncAdminService.ts`, `src/services/identity/UserEmailSyncClient.ts`, `src/tests/unit/security/UserEmailChangeAndInvitationSync.test.ts`, `FINOPS_USER_EMAIL_CHANGE_INVITATION_SYNC_REPORT.md`.
+- **Modifiés** : `server.ts`, `src/services/business/InvitationService.ts`, `src/services/auth/InvitationLifecycleService.ts`, `src/modules/identity/EnterpriseIdentityOrchestrator.ts`, `src/repositories/EmployeeRepository.ts`, `src/services/auth/IdentityResolver.ts`, `src/components/staff/EditEmployeeDialog.tsx`, `src/components/EmployeeTechnicalSheet.tsx`, `src/components/staff/EmployeeDirectory.tsx`, `src/components/organization/InvitationManagement.tsx`, `src/tests/unit/security/InvitationAcceptanceP0.test.ts`.
+- **Outillage dev (conteneur)** : `.puppeteerrc.json` (skip download Chromium au démarrage) et `tsconfig.json` (exclusion `dist` et `api/_server.cjs` pour éviter les OOM lors de `tsc --noEmit`).
+
+---
+
+## 7. Limites Restantes & Actions Requises Avant Commit / Production
+
+1. **Corriger le bloqueur P1 Scénario B (idempotence retry Custom Claims)** : dans `UserEmailSyncAdminService.ts`, dans la transaction Firestore, ne révoquer et remplacer que les invitations `PENDING`/`SENT` dont l'email diffère de `normalizedNewEmail` (conserver intacte une invitation `PENDING` déjà créée pour `normalizedNewEmail` lors d'un retry après échec Custom Claims) et ajouter l'assertion explicite dans le test 14.
+2. **Corriger le bloqueur P1 Scénario A (retry après échec Firestore post-Auth)** : collecter tous les anciens emails candidats (`empData.email`, `empData.normalizedEmail`, `userData.email`, `userData.normalizedEmail`, `existingAuthUser.email`) distincts de `normalizedNewEmail` pour la recherche des invitations `PENDING` et pour `email_history`, et ajouter un test automatisé dédié Scénario A (Auth OK → Firestore `runTransaction` échoue → retry idempotent).
+3. **Résoudre le bloqueur P1 Canal d'envoi & Vérification Email (Scénarios D & F)** :
+   - Câbler explicitement l'envoi d'email d'invitation (via `EmailNotificationService` / Resend / SendGrid ou trigger dédié) avec statut retourné explicite (`emailDeliveryStatus`: `CREATED_ONLY` / `QUEUED` / `SENT` / `FAILED`) et reprise sans recréer l'invitation en cas d'échec d'envoi (Scénario D).
+   - Ajouter le flux de vérification d'adresse email (`sendEmailVerification` côté client lors de la reconnexion ou `generateEmailVerificationLink` côté serveur) afin qu'un utilisateur mot-de-passe dont l'email a été changé puisse faire passer `emailVerified` à `true` et satisfaire `acceptInvitation()`.
+4. **Durcir le Scénario E (optionnel P2)** : ajouter un test automatisé `auth/id-token-revoked` → `401 TOKEN_REVOKED`, exposer/journaliser un éventuel échec de `revokeRefreshTokens`, et évaluer le rejet en mode dégradé si `decodedToken.email !== userData.email`.
+5. **Production intacte** : aucune donnée Production, aucune règle Firestore, aucun envoi réel et aucun commit/push/déploiement n'ont été effectués.

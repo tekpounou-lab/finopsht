@@ -4,18 +4,22 @@ import { QrCode, Download, X, ShieldCheck, Clock } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { motion, AnimatePresence } from "motion/react";
 import { Employee, EmployeeBadge } from "../../../types";
-import { toPng } from "html-to-image";
-import { jsPDF } from "jspdf";
+import { toast } from "sonner";
+import { exportEmployeeBadgePdf } from "../../../lib/generateBadgePdf";
 
 interface InteractiveQrBadgeProps {
   employee: Employee;
   badge?: EmployeeBadge;
+  branchName?: string;
+  deptName?: string;
   tw: any;
 }
 
 export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
   employee,
   badge,
+  branchName,
+  deptName,
   tw,
 }) => {
   const [showPrintModal, setShowPrintModal] = useState(false);
@@ -27,36 +31,24 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
   const payloadValue = badge?.qrPayload || "";
 
   const handleDownload = async () => {
-    if (!badgeRef.current) return;
+    if (!hasIssuedBadge || !badge) {
+      toast.info("Aucun badge actif n'a encore été émis pour votre compte.");
+      return;
+    }
     setIsDownloading(true);
 
     try {
-      const dataUrl = await toPng(badgeRef.current, {
-        quality: 1,
-        pixelRatio: 3,
-        backgroundColor: "#ffffff",
+      await exportEmployeeBadgePdf({
+        badgeElement: badgeRef.current,
+        employee,
+        badge,
+        branchName,
+        deptName,
       });
-
-      const pdf = new jsPDF({
-        orientation: "portrait",
-        unit: "mm",
-        format: "a4",
-      });
-
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-      const badgeWidth = 100;
-      const badgeHeight = 140; // Approx proportion
-      
-      const x = (pdfWidth - badgeWidth) / 2;
-      const y = (pdfHeight - badgeHeight) / 2;
-
-      pdf.setFillColor(248, 250, 252);
-      pdf.rect(0, 0, pdfWidth, pdfHeight, "F");
-      pdf.addImage(dataUrl, "PNG", x, y, badgeWidth, badgeHeight);
-      pdf.save(`Badge_${employee.name.replace(/\s+/g, "_")}.pdf`);
-    } catch (error) {
+      toast.success("Badge téléchargé en PDF avec succès.");
+    } catch (error: any) {
       console.error("Download error:", error);
+      toast.error(error?.message || "Erreur lors du téléchargement du badge.");
     } finally {
       setIsDownloading(false);
     }
@@ -155,7 +147,11 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                     </div>
                   </div>
 
-                  <div className="w-48 h-48 p-2 rounded-3xl border-4 mb-6 flex items-center justify-center shadow-inner relative" style={{ backgroundColor: "#ffffff", borderColor: "#0f172a", borderStyle: "solid" }}>
+                  <div
+                    data-qr-svg-host="true"
+                    className="w-48 h-48 p-2 rounded-3xl border-4 mb-6 flex items-center justify-center shadow-inner relative"
+                    style={{ backgroundColor: "#ffffff", borderColor: "#0f172a", borderStyle: "solid" }}
+                  >
                     {hasIssuedBadge ? (
                       <>
                         <QRCodeSVG 
@@ -190,6 +186,7 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
 
                   <div className="w-full pt-6 border-t border-slate-100 flex gap-3">
                     <button
+                      type="button"
                       onClick={handleDownload}
                       disabled={isDownloading || !hasIssuedBadge}
                       className="flex-1 py-3 bg-slate-950 hover:bg-slate-850 text-white rounded-2xl text-xs font-bold font-mono uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer shadow-lg active:scale-95 transition-all disabled:opacity-50"
@@ -202,6 +199,7 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                       {isDownloading ? "En cours..." : "Télécharger"}
                     </button>
                     <button
+                      type="button"
                       onClick={() => setShowPrintModal(false)}
                       className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-2xl text-xs font-bold font-mono uppercase tracking-wider cursor-pointer active:scale-95 transition-all"
                     >

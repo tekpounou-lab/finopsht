@@ -15,6 +15,7 @@ import {
   PayrollInputSnapshot
 } from "../../types";
 import { AttendanceRepository } from "../../repositories/AttendanceRepository";
+import { BadgeRepository } from "../../repositories/BadgeRepository";
 import { auth } from "../../lib/firebase";
 import { getDeviceLocalDate, getDeviceLocalTime } from "../../lib/attendanceSSOT";
 import { AnalyticsEngine, resolveEmployeeContractualHours } from "../../domains/analytics/services/AnalyticsEngine";
@@ -144,11 +145,40 @@ export function MyWorkspace({
   const [isClockingIn, setIsClockingIn] = useState(false);
   const [isLeaveRequestModalOpen, setIsLeaveRequestModalOpen] = useState(false);
   const [localTransactions, setLocalTransactions] = useState<LedgerTransaction[]>(transactions);
+  const [localLeaves, setLocalLeaves] = useState<LeaveRecord[]>(leaves);
+  const [fetchedBadge, setFetchedBadge] = useState<EmployeeBadge | undefined>(undefined);
+  const [isLoadingBadge, setIsLoadingBadge] = useState(false);
 
   // Sync prop changes
   React.useEffect(() => {
     setLocalTransactions(transactions);
   }, [transactions]);
+
+  React.useEffect(() => {
+    setLocalLeaves((prev) => {
+      const merged = new Map<string, LeaveRecord>();
+      prev.forEach((l) => {
+        if (l?.id) merged.set(l.id, l);
+      });
+      (leaves || []).forEach((l) => {
+        if (l?.id) merged.set(l.id, l);
+      });
+      return Array.from(merged.values());
+    });
+  }, [leaves]);
+
+  const handleLeaveCreated = React.useCallback(
+    (newLeave: LeaveRecord) => {
+      if (newLeave?.id) {
+        setLocalLeaves((prev) => {
+          const filtered = prev.filter((l) => l.id !== newLeave.id);
+          return [newLeave, ...filtered];
+        });
+      }
+      onAddLeaveRequestSim?.(newLeave);
+    },
+    [onAddLeaveRequestSim]
+  );
 
   const identityContext = useIdentity();
   const identity = identityContext?.identity;
@@ -235,7 +265,7 @@ export function MyWorkspace({
     return Boolean(b.signature && b.qrPayload);
   };
 
-  const activeBadge =
+  const propActiveBadge =
     (isStrictActiveBadge(badge) ? badge : undefined) ||
     employeeBadges.find(
       (b) =>
@@ -243,10 +273,44 @@ export function MyWorkspace({
         (b.id === resolvedEmployee.badgeId ||
           b.employeeId === resolvedEmployee.id ||
           (b as any).employee_id === resolvedEmployee.id ||
+          (resolvedEmployee.firebase_uid && b.employeeId === resolvedEmployee.firebase_uid) ||
           (resolvedEmployee.email &&
             (b as any).email &&
             (b as any).email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim()))
     );
+
+  React.useEffect(() => {
+    if (propActiveBadge) {
+      setIsLoadingBadge(false);
+      return;
+    }
+    if (!resolvedEmployee?.id || !resolvedEmployee?.business_id || resolvedEmployee.id === "emp_default") {
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingBadge(true);
+    BadgeRepository.getBadgeByEmployee(resolvedEmployee.id, resolvedEmployee.business_id)
+      .then((found) => {
+        if (!cancelled && found && isStrictActiveBadge(found)) {
+          setFetchedBadge(found);
+        }
+      })
+      .catch((err) => {
+        console.warn("[MyWorkspace] Fallback badge lookup failed:", err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingBadge(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [propActiveBadge, resolvedEmployee?.id, resolvedEmployee?.business_id]);
+
+  const activeBadge = propActiveBadge || (isStrictActiveBadge(fetchedBadge) ? fetchedBadge : undefined);
 
   // Single Source of Truth Contract Resolution
   const activeContract =
@@ -309,7 +373,7 @@ export function MyWorkspace({
       (s.departmentId && s.departmentId === resolvedEmployee.departmentId)
   );
 
-  const myLeaves = (leaves || []).filter(
+  const myLeaves = (localLeaves || []).filter(
     (l) =>
       l.employeeId === resolvedEmployee.id ||
       (l as any).employee_id === resolvedEmployee.id ||
@@ -799,6 +863,8 @@ export function MyWorkspace({
                 <MyBadgeSection
                   employee={resolvedEmployee}
                   badge={activeBadge}
+                  isLoadingBadge={isLoadingBadge}
+                  onBadgeIssued={(issued) => setFetchedBadge(issued)}
                   deptName={deptName}
                   branchName={branchName}
                   tw={{ activateBadge: "ACTIVER BADGE QR", roleText: "RÔLE" }}
@@ -815,7 +881,7 @@ export function MyWorkspace({
                     cancel: "Annuler",
                     submit: "Soumettre la demande",
                   }}
-                  onAddLeaveRequestSim={onAddLeaveRequestSim || (() => {})}
+                  onAddLeaveRequestSim={handleLeaveCreated}
                 />
               )}
 
@@ -863,36 +929,21 @@ export function MyWorkspace({
         </AnimatePresence>
       </div>
 
-      <AnimatePresence>
-        {isLeaveRequestModalOpen && typeof document !== "undefined" && createPortal(
-          <div className="fixed inset-0 z-[10001] flex items-center justify-center p-4 overflow-hidden">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setIsLeaveRequestModalOpen(false)}
-              className="absolute inset-0 bg-slate-950/60 backdrop-blur-md"
-            />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.98, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.98, y: 10 }}
-              className="relative w-full max-w-lg bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl z-10"
-            >
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {isLeaveRequestModalOpen && (
               <LeaveRequestModal
                 isOpen={isLeaveRequestModalOpen}
                 employee={resolvedEmployee}
                 language={language}
                 onClose={() => setIsLeaveRequestModalOpen(false)}
-                onAddLeaveRequestSim={(req) => {
-                  onAddLeaveRequestSim?.(req);
-                }}
+                onAddLeaveRequestSim={handleLeaveCreated}
               />
-            </motion.div>
-          </div>,
+            )}
+          </AnimatePresence>,
           document.body
         )}
-      </AnimatePresence>
     </div>
   );
 }
