@@ -16,6 +16,23 @@ import { EmployeeAuditService } from "../audit/EmployeeAuditService";
 import { extractRawOperationalProfileFromRecord } from "../../domains/rbac/operationalProfilePolicy";
 import { validateInviteRoleAssignment } from "../../domains/rbac/invitationRolePolicy";
 
+function generateSecureClientToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+    return `tok_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
+  return `tok_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 15)}${Math.random().toString(36).substring(2, 15)}`;
+}
+
+function redactInvitationToken<T extends Record<string, any> | null>(inv: T): T {
+  if (!inv || typeof inv !== "object") return inv;
+  const copy: Record<string, any> = { ...inv };
+  delete copy.token;
+  delete copy.secure_token;
+  return copy as T;
+}
+
 export const InvitationLifecycleService = {
   /**
    * Create invitation transaction linking to an existing or new Employee record.
@@ -37,7 +54,7 @@ export const InvitationLifecycleService = {
     actor: { id: string; name: string; role: string }
   ): Promise<{ invitation: Invitation; employee: Employee }> {
     const cleanEmail = params.email.toLowerCase().trim();
-    const token = `tok_${Math.random().toString(36).substring(2, 15)}${Math.random().toString(36).substring(2, 15)}`;
+    const token = generateSecureClientToken();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7); // Expires in 7 days
 
@@ -146,9 +163,9 @@ export const InvitationLifecycleService = {
       business_id: params.businessId,
       action: "INVITATION_SENT",
       beforeState: null,
-      afterState: invitation,
+      afterState: redactInvitationToken(invitation),
       severity: "info",
-      metadata: { invitationId, token }
+      metadata: { invitationId }
     });
 
     return { invitation, employee };
@@ -165,7 +182,7 @@ export const InvitationLifecycleService = {
     let beforeState: Invitation | null = null;
     let afterState: Invitation | null = null;
 
-    const token = `tok_${Math.random().toString(36).substring(2, 15)}`;
+    const token = generateSecureClientToken();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
@@ -199,8 +216,8 @@ export const InvitationLifecycleService = {
         actorRole: actor.role,
         business_id: beforeState.business_id,
         action: "INVITATION_UPDATED",
-        beforeState,
-        afterState,
+        beforeState: redactInvitationToken(beforeState),
+        afterState: redactInvitationToken(afterState),
         severity: "info"
       });
     }

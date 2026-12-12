@@ -47,7 +47,7 @@ interface EmployeeTechnicalSheetProps {
   payrollRecords?: any[];
   branches?: Branch[];
   departments?: Department[];
-  onUpdateEmployee?: (updated: Employee) => void;
+  onUpdateEmployee?: (updated: Employee) => Promise<void> | void;
   onClose: () => void;
   language: string;
   currentRole?: Role;
@@ -246,8 +246,8 @@ export default function EmployeeTechnicalSheet({
             departments={departments}
             isOpen={isEditDialogOpen}
             onClose={() => setIsEditDialogOpen(false)}
-            onSave={updated => {
-              onUpdateEmployee(updated);
+            onSave={async (updated) => {
+              await onUpdateEmployee(updated);
               setIsEditDialogOpen(false);
             }}
           />

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Employee, Role, Branch, Department, OperationalProfile } from "../../types";
-import { X } from "lucide-react";
+import { X, AlertTriangle, RefreshCw, Info } from "lucide-react";
 import { toast } from "sonner";
 import {
   COMMERCIAL_EMPLOYEE_ROLES,
@@ -17,7 +17,7 @@ interface EditEmployeeDialogProps {
   departments: Department[];
   isOpen: boolean;
   onClose: () => void;
-  onSave: (updated: Employee) => void;
+  onSave: (updated: Employee) => Promise<void> | void;
 }
 
 export default function EditEmployeeDialog({
@@ -56,6 +56,8 @@ export default function EditEmployeeDialog({
   const [branchId, setBranchId] = useState(employee.branchId);
   const [departmentId, setDepartmentId] = useState(employee.departmentId);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<{ message: string; requiresRetry?: boolean } | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
   
   const [payRegime, setPayRegime] = useState<"FIXED" | "COMMISSION" | "HYBRID">(initialPayRegime);
   const [baseSalary, setBaseSalary] = useState(initialSalary);
@@ -75,6 +77,8 @@ export default function EditEmployeeDialog({
       setRole(employee.role);
       setOperationalProfile(resolveInitialProfile(employee));
       setProfileError(null);
+      setSaveError(null);
+      setIsSaving(false);
       setPosition(employee.position || "");
       setBranchId(employee.branchId);
       setDepartmentId(employee.departmentId);
@@ -104,9 +108,20 @@ export default function EditEmployeeDialog({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const isEmailModified =
+    email.trim().toLowerCase() !== (employee.email || "").trim().toLowerCase();
+
+  const executeSave = async () => {
     setProfileError(null);
+    setSaveError(null);
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalizedEmail)) {
+      const msg = "Veuillez saisir une adresse email valide.";
+      setSaveError({ message: msg, requiresRetry: false });
+      toast.error(msg);
+      return;
+    }
 
     const rawProfileForValidation = isTellerRole
       ? "teller"
@@ -133,25 +148,42 @@ export default function EditEmployeeDialog({
     const effectiveCommission = (payRegime === "COMMISSION" || payRegime === "HYBRID") ? commissionRate : 0;
     const normalizedProf = compat.normalizedProfile as OperationalProfile | null;
 
-    onSave({
-      ...employee,
-      name,
-      email,
-      phone,
-      role,
-      operational_profile: normalizedProf ?? undefined,
-      operationalProfile: normalizedProf ?? undefined,
-      position,
-      branchId,
-      departmentId,
-      paymentModel: payRegime,
-      baseSalary: effectiveSalary,
-      salaryBaseHtg: effectiveSalary,
-      contractType,
-      payRegime: payRegime.toLowerCase() as "fixe" | "commission" | "hybrid",
-      commissionRate: effectiveCommission,
-      commission_rate: effectiveCommission
-    });
+    setIsSaving(true);
+    try {
+      await onSave({
+        ...employee,
+        name,
+        email: normalizedEmail,
+        phone,
+        role,
+        operational_profile: normalizedProf ?? undefined,
+        operationalProfile: normalizedProf ?? undefined,
+        position,
+        branchId,
+        departmentId,
+        paymentModel: payRegime,
+        baseSalary: effectiveSalary,
+        salaryBaseHtg: effectiveSalary,
+        contractType,
+        payRegime: payRegime.toLowerCase() as "fixe" | "commission" | "hybrid",
+        commissionRate: effectiveCommission,
+        commission_rate: effectiveCommission
+      });
+    } catch (err: any) {
+      setSaveError({
+        message: err?.message || "Erreur lors de la synchronisation du dossier employé.",
+        requiresRetry: Boolean(err?.requiresRetry || err?.partialFailure)
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSaving) {
+      void executeSave();
+    }
   };
 
   return createPortal(
@@ -180,7 +212,15 @@ export default function EditEmployeeDialog({
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Email</label>
-                <input required type="email" value={email} onChange={e => setEmail(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-200" />
+                <input required type="email" value={email} onChange={e => { setEmail(e.target.value); setSaveError(null); }} className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-200" />
+                {isEmailModified && (
+                  <p className="mt-1.5 flex items-start gap-1.5 text-[10px] text-amber-300/90 leading-relaxed">
+                    <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                    <span>
+                      La modification d&apos;email synchronisera Firebase Auth, le profil et les invitations en attente tout en préservant le même UID et les accès existants.
+                    </span>
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Téléphone</label>
@@ -301,9 +341,33 @@ export default function EditEmployeeDialog({
             </div>
           </div>
 
+          {saveError && (
+            <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 text-xs text-rose-200 flex flex-col gap-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{saveError.message}</span>
+              </div>
+              {saveError.requiresRetry && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => void executeSave()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 font-bold text-[11px] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSaving ? "animate-spin" : ""}`} />
+                    Réessayer la synchronisation
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex justify-end gap-3 mt-4">
-            <button type="button" onClick={onClose} className="px-4 py-2 rounded bg-slate-800 text-slate-200 text-xs font-bold hover:bg-slate-700 transition">Annuler</button>
-            <button type="submit" className="px-4 py-2 rounded bg-cyan-600 text-white text-xs font-bold hover:bg-cyan-500 transition">Enregistrer les Modifications</button>
+            <button type="button" disabled={isSaving} onClick={onClose} className="px-4 py-2 rounded bg-slate-800 text-slate-200 text-xs font-bold hover:bg-slate-700 transition disabled:opacity-50">Annuler</button>
+            <button type="submit" disabled={isSaving} className="px-4 py-2 rounded bg-cyan-600 text-white text-xs font-bold hover:bg-cyan-500 transition disabled:opacity-50">
+              {isSaving ? "Synchronisation en cours..." : "Enregistrer les Modifications"}
+            </button>
           </div>
         </form>
       </div>

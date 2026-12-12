@@ -31,6 +31,7 @@ import { TillSessionAdminService } from "./src/domains/cash/services/TillSession
 import { CashContainerAdminService } from "./src/domains/cash/services/CashContainerAdminService";
 import { BusinessActivationService } from "./src/services/business/BusinessActivationService";
 import { InvitationService, ASSIGNABLE_INVITE_ROLES, INVITE_SENDER_ROLES } from "./src/services/business/InvitationService";
+import { UserEmailSyncAdminService, UserEmailSyncError } from "./src/services/identity/UserEmailSyncAdminService";
 import { validateInviteRoleAssignment } from "./src/domains/rbac/invitationRolePolicy";
 import {
   RECEIVABLE_READ_ROLES as CANONICAL_RECEIVABLE_READ_ROLES,
@@ -1728,7 +1729,18 @@ export async function createApp() {
         return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
       }
 
-      const { businessId: bodyBizId, email, role, sender } = req.body || {};
+      const {
+        businessId: bodyBizId,
+        email,
+        role,
+        sender,
+        employeeId,
+        branchId,
+        departmentId,
+        permissions,
+        firebaseUid,
+        name: recipientName
+      } = req.body || {};
       if (sender?.uid && sender.uid !== req.user.uid) {
         return res.status(403).json({
           error: "IDENTITY_SPOOFING_DETECTED",
@@ -1784,7 +1796,15 @@ export async function createApp() {
         String(email).trim(),
         targetRole,
         verifiedSender,
-        compat.normalizedProfile ?? undefined
+        compat.normalizedProfile ?? undefined,
+        {
+          employeeId: typeof employeeId === "string" ? employeeId.trim() : undefined,
+          branchId: typeof branchId === "string" ? branchId.trim() : undefined,
+          departmentId: typeof departmentId === "string" ? departmentId.trim() : undefined,
+          permissions: Array.isArray(permissions) ? permissions : undefined,
+          firebaseUid: typeof firebaseUid === "string" ? firebaseUid.trim() : undefined,
+          name: typeof recipientName === "string" ? recipientName.trim() : undefined
+        }
       );
       res.json({ success: true, inviteId });
     } catch (error: any) {
@@ -1929,6 +1949,7 @@ export async function createApp() {
         error instanceof ServerProfileVerificationError ||
         PROFILE_SECURITY_ERROR_CODES.has(msg) ||
         msg === "INVITATION_RECIPIENT_MISMATCH" ||
+        msg === "INVITATION_UID_MISMATCH" ||
         msg === "FORBIDDEN_ROLE" ||
         msg === "FORBIDDEN_ROLE_ASSIGNMENT" ||
         msg === "TENANT_CONFLICT_EXISTING_MEMBERSHIP" ||
@@ -1941,7 +1962,7 @@ export async function createApp() {
       if (msg === "INVITATION_NOT_FOUND" || msg === "BUSINESS_NOT_FOUND") {
         return res.status(404).json({ error: msg });
       }
-      if (msg === "INVITATION_NOT_PENDING" || msg === "INVITATION_EXPIRED") {
+      if (msg === "INVITATION_NOT_PENDING" || msg === "INVITATION_EXPIRED" || msg === "INVITATION_REVOKED") {
         return res.status(409).json({ error: msg });
       }
       if (isAdminServiceUnavailableError(error)) {
@@ -2041,6 +2062,97 @@ export async function createApp() {
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to reject invitation." });
     }
   });
+
+  // Server-authoritative User / Employee Email Change & Invitation Synchronization
+  const handleAdminEmailChange = async (
+    req: AuthenticatedRequest,
+    res: express.Response,
+    routeEmployeeId?: string
+  ) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const body = req.body || {};
+      const targetUid =
+        typeof body.targetUid === "string"
+          ? body.targetUid.trim()
+          : typeof body.uid === "string"
+            ? body.uid.trim()
+            : undefined;
+      const employeeId =
+        (routeEmployeeId && routeEmployeeId.trim()) ||
+        (typeof body.employeeId === "string" ? body.employeeId.trim() : undefined);
+      const newEmail = typeof body.newEmail === "string" ? body.newEmail : body.email;
+      const bodyBizId =
+        typeof body.businessId === "string"
+          ? body.businessId.trim()
+          : typeof body.business_id === "string"
+            ? body.business_id.trim()
+            : undefined;
+      const issueNewInvitationIfNonePending = Boolean(body.issueNewInvitationIfNonePending);
+
+      const resolvedBusinessId = req.user.isSuperAdmin
+        ? bodyBizId || req.user.business_id
+        : resolveServerRouteTenant(req, res, bodyBizId);
+      if (!req.user.isSuperAdmin && !resolvedBusinessId) return;
+
+      const result = await UserEmailSyncAdminService.changeUserEmail({
+        targetUid,
+        employeeId,
+        businessId: resolvedBusinessId || undefined,
+        newEmail: String(newEmail || ""),
+        issueNewInvitationIfNonePending,
+        actor: {
+          uid: req.user.uid,
+          email: req.user.email,
+          name: req.user.email || req.user.uid,
+          role: req.user.role || "",
+          business_id: req.user.business_id,
+          isSuperAdmin: req.user.isSuperAdmin
+        }
+      });
+
+      return res.json(result);
+    } catch (error: any) {
+      if (error instanceof UserEmailSyncError) {
+        return res.status(error.statusCode).json({
+          success: false,
+          error: error.code,
+          code: error.code,
+          message: error.message,
+          ...(error.details || {})
+        });
+      }
+      const msg = String(error?.message || "");
+      console.error("[UserEmailSync API] Error:", msg || "unknown");
+      if (isAdminServiceUnavailableError(error)) {
+        return res.status(503).json({
+          success: false,
+          error: "ADMIN_SERVICE_UNAVAILABLE",
+          message: "Service de synchronisation d'identité temporairement indisponible.",
+          requiresRetry: true
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Échec de la mise à jour et synchronisation de l'adresse email.",
+        requiresRetry: true
+      });
+    }
+  };
+
+  app.post("/api/users/change-email", authenticateToken, (req: AuthenticatedRequest, res) =>
+    handleAdminEmailChange(req, res)
+  );
+
+  app.post(
+    "/api/employees/:employeeId/change-email",
+    authenticateToken,
+    (req: AuthenticatedRequest, res) => handleAdminEmailChange(req, res, req.params.employeeId)
+  );
 
   // API endpoint: Get Subscription Plans (Admin SDK with read-only defaults fallback)
   app.get("/api/subscriptions/plans", async (req, res) => {

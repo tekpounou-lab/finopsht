@@ -281,12 +281,26 @@ describe("FINOPS — INVITATION ACCEPTANCE P0 REMEDIATION SUITE (14 Scenarios)",
     }
   });
 
-  it("1. Accepts valid invitation (including SENT status & pre-linked employee reuse) and returns businessName + membership context", async () => {
-    const res = await fetch(`http://127.0.0.1:${port}/api/invitations/accept`, {
+  it("1. Rejects unverified email, accepts valid verified invitation (including SENT status & pre-linked employee reuse) and returns businessName + membership context", async () => {
+    const unverifiedRes = await fetch(`http://127.0.0.1:${port}/api/invitations/accept`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer token_alice_unverified_email"
+      },
+      body: JSON.stringify({
+        inviteId: "tok_valid_001",
+        user: { uid: "user_alice", email: "alice@acme.com", name: "Alice" }
+      })
+    });
+    expect(unverifiedRes.status).toBe(403);
+    expect((await unverifiedRes.json()).error).toBe("EMAIL_VERIFICATION_REQUIRED");
+
+    const res = await fetch(`http://127.0.0.1:${port}/api/invitations/accept`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer token_alice"
       },
       body: JSON.stringify({
         inviteId: "tok_valid_001",

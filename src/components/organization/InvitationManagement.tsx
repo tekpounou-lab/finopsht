@@ -868,8 +868,10 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
                   <span className="font-mono text-white">{auditLogModalInvite.id}</span>
                 </div>
                 <div className="flex justify-between text-slate-400">
-                  <span>Token d'accès:</span>
-                  <span className="font-mono text-indigo-400">{auditLogModalInvite.token || "Mass Import"}</span>
+                  <span>Token d&apos;accès:</span>
+                  <span className="font-mono text-indigo-400">
+                    {auditLogModalInvite.token ? "•••••••• (Protégé)" : "Mass Import"}
+                  </span>
                 </div>
                 <div className="flex justify-between text-slate-400">
                   <span>Entreprise (Tenant):</span>

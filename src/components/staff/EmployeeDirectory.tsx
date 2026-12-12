@@ -1625,10 +1625,24 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
           language={(language === "ht" || language === "en") ? language : "fr"}
           currentRole={currentRole as Role}
           onClose={() => setFocusedEmployeeForProfile(null)}
-          onUpdateEmployee={(updated) => {
-            setEmployees(prev => prev.map(e => e.id === updated.id ? updated : e));
-            setFocusedEmployeeForProfile(updated);
-            toast.success(language === "fr" ? "Profil mis à jour" : "Profile updated");
+          onUpdateEmployee={async (updated) => {
+            try {
+              const { employee: savedEmployee, emailSyncResult } =
+                await EmployeeRepository.updateEmployeeWithEmailSync(updated.id, updated, {
+                  uid: currentUserId || "system",
+                  role: currentRole
+                });
+              setEmployees(prev => prev.map(e => e.id === savedEmployee.id ? savedEmployee : e));
+              setFocusedEmployeeForProfile(savedEmployee);
+              if (emailSyncResult && !emailSyncResult.unchanged) {
+                toast.success(emailSyncResult.message);
+              } else {
+                toast.success(language === "fr" ? "Profil mis à jour et synchronisé." : "Profile updated and synchronized.");
+              }
+            } catch (err: any) {
+              toast.error(err?.message || "Erreur lors de la synchronisation du profil.");
+              throw err;
+            }
           }}
         />
       )}
@@ -1643,15 +1657,21 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
           onClose={() => setEditTarget(null)}
           onSave={async (updated) => {
             try {
-              await EmployeeRepository.updateEmployee(updated.id, updated, {
-                uid: currentUserId || "system",
-                role: currentRole
-              });
-              setEmployees(prev => prev.map(e => e.id === updated.id ? updated : e));
-              toast.success(language === "fr" ? "Employé mis à jour avec succès." : "Employee updated successfully.");
+              const { employee: savedEmployee, emailSyncResult } =
+                await EmployeeRepository.updateEmployeeWithEmailSync(updated.id, updated, {
+                  uid: currentUserId || "system",
+                  role: currentRole
+                });
+              setEmployees(prev => prev.map(e => e.id === savedEmployee.id ? savedEmployee : e));
+              if (emailSyncResult && !emailSyncResult.unchanged) {
+                toast.success(emailSyncResult.message);
+              } else {
+                toast.success(language === "fr" ? "Employé mis à jour avec succès." : "Employee updated successfully.");
+              }
               setEditTarget(null);
             } catch (err: any) {
               toast.error(err?.message || "Erreur lors de la modification");
+              throw err;
             }
           }}
         />

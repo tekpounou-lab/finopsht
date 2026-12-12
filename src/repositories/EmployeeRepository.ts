@@ -25,6 +25,10 @@ import {
   validateRoleOperationalProfileCompatibility
 } from "../domains/rbac/operationalProfilePolicy";
 import { stripUndefinedFields } from "../domains/organization/services/orgResolutionShared";
+import {
+  UserEmailSyncClient,
+  ChangeUserEmailClientResult
+} from "../services/identity/UserEmailSyncClient";
 
 export class EmployeeRepository {
   /**
@@ -278,33 +282,63 @@ export class EmployeeRepository {
     return emp;
   }
   /**
-   * Updates an employee record and synchronizes any pending invitation.
+   * Updates an employee record. Any email change is executed server-side via
+   * POST /api/users/change-email (Firebase Auth + Firestore users/employees/memberships + invitations).
    */
   static async updateEmployee(employeeId: string, updates: Partial<Employee>, actor?: any): Promise<Employee> {
+    const { employee } = await this.updateEmployeeWithEmailSync(employeeId, updates, actor);
+    return employee;
+  }
+
+  /**
+   * Updates an employee record and returns explicit server-side email/invitation synchronization details.
+   */
+  static async updateEmployeeWithEmailSync(
+    employeeId: string,
+    updates: Partial<Employee>,
+    actor?: any
+  ): Promise<{ employee: Employee; emailSyncResult: ChangeUserEmailClientResult | null }> {
     const batch = writeBatch(db);
     const empRef = doc(db, "employees", employeeId);
-    
-    // Fetch existing employee data to calculate email_history
+
+    // Fetch existing employee data to detect email change and validate role/profile compatibility
     const existingSnap = await getDoc(empRef);
     const existingData = existingSnap.exists() ? (existingSnap.data() as Employee) : null;
 
-    let emailHistory = existingData?.email_history || [];
-    if (updates.email && existingData?.email) {
-      const oldClean = existingData.email.toLowerCase().trim();
-      const newClean = updates.email.toLowerCase().trim();
-      if (oldClean !== newClean) {
-        emailHistory = Array.from(new Set([
-          ...emailHistory,
-          oldClean,
-          newClean
-        ])).filter(Boolean);
-      }
+    const oldCleanEmail = (existingData?.email || (existingData as any)?.normalizedEmail || "")
+      .toLowerCase()
+      .trim();
+    const incomingCleanEmail =
+      typeof updates.email === "string" ? updates.email.toLowerCase().trim() : "";
+    const isEmailChanging = Boolean(incomingCleanEmail && incomingCleanEmail !== oldCleanEmail);
+
+    // 1. Server-authoritative email + Firebase Auth + invitation sync BEFORE non-email field updates
+    let emailSyncResult: ChangeUserEmailClientResult | null = null;
+    if (isEmailChanging) {
+      const targetUid =
+        String(existingData?.firebase_uid || (existingData as any)?.uid || "").trim() || undefined;
+      const businessId =
+        String(existingData?.business_id || (existingData as any)?.businessId || "").trim() ||
+        undefined;
+
+      emailSyncResult = await UserEmailSyncClient.changeUserEmail({
+        targetUid,
+        employeeId,
+        businessId,
+        newEmail: incomingCleanEmail
+      });
+    }
+
+    const sanitizedClientUpdates: Record<string, any> = { ...updates };
+    if (isEmailChanging) {
+      // Email, normalizedEmail, and email_history were persisted atomically by the server
+      delete sanitizedClientUpdates.email;
+      delete sanitizedClientUpdates.normalizedEmail;
+      delete sanitizedClientUpdates.email_history;
     }
 
     const finalUpdates: any = {
-      ...updates,
-      ...(updates.email ? { normalizedEmail: updates.email.toLowerCase().trim() } : {}),
-      ...(emailHistory.length > 0 ? { email_history: emailHistory } : {}),
+      ...sanitizedClientUpdates,
       updatedAt: new Date().toISOString()
     };
 
@@ -375,100 +409,100 @@ export class EmployeeRepository {
       finalUpdates.commission_rate = resolvedCommission;
     }
 
-    // 1. Queue Employee Update
-    batch.update(empRef, finalUpdates);
-
-    // 2. Sync Invitation (if pending or sent)
-    const invQuery1 = query(
-      collection(db, "invitations"),
-      where("employeeId", "==", employeeId)
-    );
-    const invQuery2 = query(
-      collection(db, "invitations"),
-      where("employee_id", "==", employeeId)
-    );
-    
-    // 3. Sync active Employee Contract if compensation, contractType, or regime changed
-    const contractQ1 = query(
-      collection(db, "employee_contracts"),
-      where("employeeId", "==", employeeId)
-    );
-    const contractQ2 = query(
-      collection(db, "employee_contracts"),
-      where("employee_id", "==", employeeId)
+    // Remove undefined keys to avoid Firestore client SDK rejection
+    const cleanFinalUpdates = stripUndefinedFields(finalUpdates);
+    const hasNonTimestampEmployeeUpdates = Object.keys(cleanFinalUpdates).some(
+      (k) => k !== "updatedAt"
     );
 
-    const [invSnap1, invSnap2, contractSnap1, contractSnap2] = await Promise.all([
-      getDocs(invQuery1).catch(() => null),
-      getDocs(invQuery2).catch(() => null),
-      getDocs(contractQ1).catch(() => null),
-      getDocs(contractQ2).catch(() => null)
-    ]);
+    if (hasNonTimestampEmployeeUpdates) {
+      batch.update(empRef, cleanFinalUpdates);
+    }
 
-    const invDocs = [...(invSnap1?.docs || []), ...(invSnap2?.docs || [])];
-    const processedIds = new Set<string>();
+    // Sync active Employee Contract if compensation, contractType, or regime changed
+    const hasContractRelevantChange =
+      resolvedSalary !== undefined ||
+      Boolean(updates.contractType) ||
+      Boolean(updates.payRegime || updates.paymentModel) ||
+      resolvedCommission !== undefined;
 
-    invDocs.forEach((invDoc) => {
-      if (!processedIds.has(invDoc.id)) {
-        processedIds.add(invDoc.id);
-        const invData = invDoc.data();
-        if (invData.status === "PENDING" || invData.status === "SENT") {
-          const invHistory = Array.from(new Set([
-            ...(Array.isArray(invData.email_history) ? invData.email_history : []),
-            (invData.email || "").toLowerCase().trim(),
-            ...(updates.email ? [updates.email.toLowerCase().trim()] : [])
-          ])).filter(Boolean);
+    let hasContractBatchOps = false;
+    if (hasContractRelevantChange) {
+      const contractQ1 = query(
+        collection(db, "employee_contracts"),
+        where("employeeId", "==", employeeId)
+      );
+      const contractQ2 = query(
+        collection(db, "employee_contracts"),
+        where("employee_id", "==", employeeId)
+      );
 
-          batch.update(invDoc.ref, {
-            ...(updates.email ? { email: updates.email.toLowerCase().trim(), normalizedEmail: updates.email.toLowerCase().trim() } : {}),
-            ...(invHistory.length > 0 ? { email_history: invHistory } : {}),
-            employee_id: employeeId,
-            employeeId: employeeId,
-            role: finalUpdates.role || updates.role || undefined,
-            ...(finalUpdates.operational_profile !== undefined
-              ? {
-                  operational_profile: finalUpdates.operational_profile,
-                  operationalProfile: finalUpdates.operationalProfile
-                }
-              : {}),
-            branchId: (updates as any).branchId || undefined,
-            departmentId: (updates as any).departmentId || undefined,
+      const [contractSnap1, contractSnap2] = await Promise.all([
+        getDocs(contractQ1).catch(() => null),
+        getDocs(contractQ2).catch(() => null)
+      ]);
+
+      const contractDocs = [...(contractSnap1?.docs || []), ...(contractSnap2?.docs || [])];
+      const processedContractIds = new Set<string>();
+
+      contractDocs.forEach((cDoc) => {
+        if (!processedContractIds.has(cDoc.id)) {
+          processedContractIds.add(cDoc.id);
+          const cUpdates: any = {
             updatedAt: new Date().toISOString()
-          });
+          };
+          if (resolvedSalary !== undefined) {
+            cUpdates.salaryBaseHtg = resolvedSalary;
+          }
+          if (updates.contractType) {
+            cUpdates.contractType = updates.contractType;
+          }
+          if (updates.payRegime || updates.paymentModel) {
+            cUpdates.payRegime = (updates.payRegime || updates.paymentModel?.toLowerCase()) as any;
+          }
+          if (resolvedCommission !== undefined) {
+            cUpdates.commissionRate = resolvedCommission;
+          }
+          batch.update(cDoc.ref, cUpdates);
+          hasContractBatchOps = true;
         }
-      }
-    });
+      });
+    }
 
-    const contractDocs = [...(contractSnap1?.docs || []), ...(contractSnap2?.docs || [])];
-    const processedContractIds = new Set<string>();
+    if (hasNonTimestampEmployeeUpdates || hasContractBatchOps) {
+      await batch.commit();
+    }
 
-    contractDocs.forEach((cDoc) => {
-      if (!processedContractIds.has(cDoc.id)) {
-        processedContractIds.add(cDoc.id);
-        const cUpdates: any = {
-          updatedAt: new Date().toISOString()
-        };
-        if (resolvedSalary !== undefined) {
-          cUpdates.salaryBaseHtg = resolvedSalary;
-        }
-        if (updates.contractType) {
-          cUpdates.contractType = updates.contractType;
-        }
-        if (updates.payRegime || updates.paymentModel) {
-          cUpdates.payRegime = (updates.payRegime || updates.paymentModel?.toLowerCase()) as any;
-        }
-        if (resolvedCommission !== undefined) {
-          cUpdates.commissionRate = resolvedCommission;
-        }
-        batch.update(cDoc.ref, cUpdates);
-      }
-    });
-
-    await batch.commit();
     const updatedSnap = await getDoc(empRef);
     const updatedEmp = updatedSnap.exists() 
       ? mapEmployee<Employee>({ id: updatedSnap.id, ...updatedSnap.data() }) 
-      : mapEmployee<Employee>({ id: employeeId, ...finalUpdates });
+      : mapEmployee<Employee>({
+          ...(existingData || {}),
+          ...updates,
+          ...(isEmailChanging ? { email: incomingCleanEmail, normalizedEmail: incomingCleanEmail } : {}),
+          id: employeeId
+        });
+
+    if (actor) {
+      const auditAction = isEmailChanging
+        ? "EMAIL_CHANGED"
+        : updates.role !== undefined
+          ? "ROLE_CHANGED"
+          : updates.branchId !== undefined
+            ? "BRANCH_ASSIGNED"
+            : "DEPARTMENT_ASSIGNED";
+      await EmployeeAuditService.logTransition({
+        employeeId,
+        actorId: actor.uid || actor.id || "system",
+        actorName: actor.name || "System",
+        actorRole: actor.role || "ADMIN",
+        business_id: updatedEmp.business_id || existingData?.business_id || "",
+        action: auditAction,
+        beforeState: existingData,
+        afterState: updatedEmp,
+        severity: "info"
+      }).catch(() => {});
+    }
 
     EventBus.publish(EventBus.createEvent({
       correlationId: `update_${employeeId}`,
@@ -480,7 +514,7 @@ export class EmployeeRepository {
       payload: { employeeId, updates }
     }));
 
-    return updatedEmp;
+    return { employee: updatedEmp, emailSyncResult };
   }
 
   static async listAll(businessId?: string): Promise<Employee[]> {

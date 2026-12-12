@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { getAdminFirestore, getAdminAuth } from "../../lib/firebaseAdmin";
 import { isInvalidTenantId } from "../../modules/workflow/approval/serverAuthMiddleware";
@@ -83,7 +84,15 @@ export class InvitationService {
       business_id?: string;
       isSuperAdmin?: boolean;
     },
-    operationalProfile?: string
+    operationalProfile?: string,
+    options?: {
+      employeeId?: string;
+      branchId?: string;
+      departmentId?: string;
+      permissions?: string[];
+      firebaseUid?: string;
+      name?: string;
+    }
   ): Promise<string> {
     if (!businessId || !email || !sender?.uid) {
       throw new Error("MISSING_INVITATION_DETAILS");
@@ -107,7 +116,8 @@ export class InvitationService {
     const compat = { normalizedProfile: validation.normalizedProfile };
 
     const db = this.getDb();
-    const inviteId = `inv_${Math.random().toString(36).substring(2, 11)}`;
+    const inviteId = `inv_${crypto.randomBytes(8).toString("hex")}`;
+    const secureToken = `tok_${crypto.randomBytes(24).toString("hex")}`;
     const now = FieldValue.serverTimestamp();
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
     const normalizedEmail = email.toLowerCase().trim();
@@ -122,8 +132,21 @@ export class InvitationService {
       // Non-fatal: business name enrichment is best-effort
     }
 
+    const cleanEmployeeId =
+      options?.employeeId && isValidFirestoreDocId(options.employeeId)
+        ? options.employeeId.trim()
+        : undefined;
+    const cleanBranchId = options?.branchId?.trim() || undefined;
+    const cleanDepartmentId = options?.departmentId?.trim() || undefined;
+    const cleanFirebaseUid =
+      options?.firebaseUid && isValidFirestoreDocId(options.firebaseUid)
+        ? options.firebaseUid.trim()
+        : undefined;
+    const cleanName = options?.name?.trim() || undefined;
+
     const invitation: Record<string, any> = {
       id: inviteId,
+      token: secureToken,
       business_id: businessId,
       businessId: businessId,
       ...(resolvedBusinessName
@@ -134,6 +157,7 @@ export class InvitationService {
         : {}),
       email: normalizedEmail,
       normalizedEmail,
+      ...(cleanName ? { name: cleanName } : {}),
       role: targetRole,
       ...(compat.normalizedProfile
         ? {
@@ -141,9 +165,15 @@ export class InvitationService {
             operationalProfile: compat.normalizedProfile
           }
         : {}),
+      ...(cleanEmployeeId ? { employeeId: cleanEmployeeId, employee_id: cleanEmployeeId } : {}),
+      ...(cleanBranchId ? { branchId: cleanBranchId, branch_id: cleanBranchId } : {}),
+      ...(cleanDepartmentId ? { departmentId: cleanDepartmentId, department_id: cleanDepartmentId } : {}),
+      ...(Array.isArray(options?.permissions) ? { permissions: options.permissions } : {}),
+      ...(cleanFirebaseUid ? { firebase_uid: cleanFirebaseUid } : {}),
       status: "PENDING",
       senderId: sender.uid,
       senderName: sender.name,
+      ...(sender.role ? { senderRole: String(sender.role).trim().toUpperCase() } : {}),
       expiresAt,
       createdAt: now,
       updatedAt: now
@@ -152,6 +182,7 @@ export class InvitationService {
     await db.runTransaction(async (transaction) => {
       const inviteRef = db.doc(`invitations/${inviteId}`);
       transaction.set(inviteRef, invitation);
+      // Forensic log NEVER records plaintext invitation tokens
       transaction.set(db.collection("forensic_logs").doc(), {
         business_id: businessId,
         businessId: businessId,
@@ -163,6 +194,9 @@ export class InvitationService {
           invitedEmail: normalizedEmail,
           role: targetRole,
           operationalProfile: compat.normalizedProfile,
+          branchId: cleanBranchId || null,
+          departmentId: cleanDepartmentId || null,
+          employeeId: cleanEmployeeId || null,
           expiresAt
         },
         timestamp: now,
@@ -268,6 +302,11 @@ export class InvitationService {
       throw new Error("INVALID_INVITATION_ID");
     }
 
+    // Strict email verification enforcement: unverified emails must never activate invitations
+    if (user.emailVerified !== true) {
+      throw new Error("EMAIL_VERIFICATION_REQUIRED");
+    }
+
     const db = this.getDb();
     const cleanInviteInput = inviteId.trim();
     const resolvedInviteId = (await this.resolveInvitationDocId(db, cleanInviteInput)) || cleanInviteInput;
@@ -277,6 +316,7 @@ export class InvitationService {
     let acceptedBusinessId = "";
     let acceptedBusinessName = "";
     let acceptedRole = "";
+    let acceptedBranchId = "";
     let acceptedMembershipId = "";
     let acceptedEmployeeId = "";
     let alreadyAccepted = false;
@@ -294,6 +334,10 @@ export class InvitationService {
 
       const inviteData = inviteDoc.data()!;
       const rawStatus = String(inviteData.status || "").trim().toUpperCase();
+
+      if (rawStatus === "REVOKED") {
+        throw new Error("INVITATION_REVOKED");
+      }
 
       const rawExpiry = inviteData.expiresAt || inviteData.expires_at;
       if (rawExpiry && rawStatus !== "ACCEPTED") {
@@ -313,6 +357,12 @@ export class InvitationService {
         .trim();
       if (!invitedEmail || invitedEmail !== normalizedUserEmail) {
         throw new Error("INVITATION_RECIPIENT_MISMATCH");
+      }
+
+      // If invitation is explicitly bound to an existing Firebase UID, reject any other UID
+      const boundInviteUid = String(inviteData.firebase_uid || inviteData.targetUid || "").trim();
+      if (boundInviteUid && boundInviteUid !== user.uid) {
+        throw new Error("INVITATION_UID_MISMATCH");
       }
 
       const rawTargetRole = String(inviteData.role || "EMPLOYEE")
@@ -532,6 +582,15 @@ export class InvitationService {
         acceptedBusinessId = businessId;
         acceptedBusinessName = businessName;
         acceptedRole = targetRole;
+        acceptedBranchId = String(
+          memData?.branchId ||
+            memData?.branch_id ||
+            existingUserData.branchId ||
+            existingUserData.branch_id ||
+            inviteData.branchId ||
+            inviteData.branch_id ||
+            ""
+        ).trim();
         acceptedMembershipId = membershipId;
         acceptedEmployeeId = existingEmpId;
         return;
@@ -558,11 +617,46 @@ export class InvitationService {
       const employeeId =
         (existingMemData && String(existingMemData.employee_id || existingMemData.employeeId || "").trim()) ||
         (hasValidPreLinkedEmpId ? preLinkedEmpIdRaw : "") ||
-        `emp_${Math.random().toString(36).substring(2, 11)}`;
+        (typeof existingUserData.employee_id === "string" && existingUserData.employee_id.trim()) ||
+        (typeof existingUserData.employeeId === "string" && existingUserData.employeeId.trim()) ||
+        `emp_${crypto.randomBytes(6).toString("hex")}`;
+
+      const effectiveBranchId = String(
+        inviteData.branchId ||
+          inviteData.branch_id ||
+          preEmpData?.branchId ||
+          preEmpData?.branch_id ||
+          existingMemData?.branchId ||
+          existingMemData?.branch_id ||
+          existingUserData?.branchId ||
+          existingUserData?.branch_id ||
+          ""
+      ).trim();
+      const effectiveDepartmentId = String(
+        inviteData.departmentId ||
+          inviteData.department_id ||
+          preEmpData?.departmentId ||
+          preEmpData?.department_id ||
+          existingMemData?.departmentId ||
+          existingMemData?.department_id ||
+          existingUserData?.departmentId ||
+          existingUserData?.department_id ||
+          ""
+      ).trim();
+      const effectivePermissions: string[] | undefined = Array.isArray(inviteData.permissions)
+        ? inviteData.permissions
+        : Array.isArray(existingMemData?.permissions)
+          ? existingMemData.permissions
+          : Array.isArray(existingUserData?.permissions)
+            ? existingUserData.permissions
+            : Array.isArray(preEmpData?.permissions)
+              ? preEmpData.permissions
+              : undefined;
 
       acceptedBusinessId = businessId;
       acceptedBusinessName = businessName;
       acceptedRole = targetRole;
+      acceptedBranchId = effectiveBranchId;
       acceptedMembershipId = membershipId;
       acceptedEmployeeId = employeeId;
 
@@ -571,6 +665,7 @@ export class InvitationService {
         status: "ACCEPTED",
         acceptedAt: now,
         acceptedByUid: user.uid,
+        firebase_uid: user.uid,
         businessName,
         business_name: businessName,
         employeeId,
@@ -584,8 +679,9 @@ export class InvitationService {
         id: employeeId,
         business_id: businessId,
         businessId: businessId,
-        ...(inviteData.branchId ? { branchId: inviteData.branchId } : {}),
-        ...(inviteData.departmentId ? { departmentId: inviteData.departmentId } : {}),
+        ...(effectiveBranchId ? { branchId: effectiveBranchId, branch_id: effectiveBranchId } : {}),
+        ...(effectiveDepartmentId ? { departmentId: effectiveDepartmentId, department_id: effectiveDepartmentId } : {}),
+        ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
         uid: user.uid,
         firebase_uid: user.uid,
         email: normalizedUserEmail,
@@ -606,8 +702,13 @@ export class InvitationService {
       const membershipData = {
         id: membershipId,
         uid: user.uid,
+        email: normalizedUserEmail,
+        normalizedEmail: normalizedUserEmail,
         business_id: businessId,
         businessId: businessId,
+        ...(effectiveBranchId ? { branchId: effectiveBranchId, branch_id: effectiveBranchId } : {}),
+        ...(effectiveDepartmentId ? { departmentId: effectiveDepartmentId, department_id: effectiveDepartmentId } : {}),
+        ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
         role: targetRole,
         ...profileFields,
         status: "ACTIVE",
@@ -626,12 +727,16 @@ export class InvitationService {
           id: user.uid,
           uid: user.uid,
           email: normalizedUserEmail,
+          normalizedEmail: normalizedUserEmail,
+          emailVerified: true,
+          pendingEmailReconnect: false,
           name: existingUserData?.name || user.name,
           displayName: existingUserData?.displayName || user.name,
           business_id: businessId,
           businessId: businessId,
-          ...(inviteData.branchId ? { branchId: inviteData.branchId, branch_id: inviteData.branchId } : {}),
-          ...(inviteData.departmentId ? { departmentId: inviteData.departmentId, department_id: inviteData.departmentId } : {}),
+          ...(effectiveBranchId ? { branchId: effectiveBranchId, branch_id: effectiveBranchId } : {}),
+          ...(effectiveDepartmentId ? { departmentId: effectiveDepartmentId, department_id: effectiveDepartmentId } : {}),
+          ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
           employee_id: employeeId,
           employeeId: employeeId,
           role: targetRole,
@@ -648,7 +753,7 @@ export class InvitationService {
         { merge: true }
       );
 
-      // 5. Audit Log
+      // 5. Audit Log (never logs plaintext token)
       transaction.set(db.collection("forensic_logs").doc(), {
         business_id: businessId,
         businessId: businessId,
@@ -659,6 +764,8 @@ export class InvitationService {
           inviteId: resolvedInviteId,
           employeeId,
           role: targetRole,
+          branchId: effectiveBranchId || null,
+          departmentId: effectiveDepartmentId || null,
           operationalProfile: profileCompat.normalizedProfile
         },
         timestamp: now,
@@ -669,11 +776,13 @@ export class InvitationService {
     // 6. Update Custom Claims with sync state recording (also reconciles on idempotent retry)
     try {
       const auth = getAdminAuth();
-      await auth.setCustomUserClaims(user.uid, {
+      const claimsPayload: Record<string, any> = {
         business_id: acceptedBusinessId,
         businessId: acceptedBusinessId,
-        role: acceptedRole
-      });
+        role: acceptedRole,
+        ...(acceptedBranchId ? { branch_id: acceptedBranchId, branchId: acceptedBranchId } : {})
+      };
+      await auth.setCustomUserClaims(user.uid, claimsPayload);
 
       const syncNow = FieldValue.serverTimestamp();
       await Promise.all([
@@ -759,11 +868,16 @@ export class InvitationService {
       throw new Error("TENANT_MEMBERSHIP_MISMATCH");
     }
 
+    const branchId = String(
+      memData.branchId || memData.branch_id || userData.branchId || userData.branch_id || ""
+    ).trim();
+
     const auth = getAdminAuth();
     await auth.setCustomUserClaims(targetUid, {
       business_id: businessId,
       businessId: businessId,
-      role: role
+      role: role,
+      ...(branchId ? { branch_id: branchId, branchId } : {})
     });
 
     const now = FieldValue.serverTimestamp();
@@ -771,7 +885,8 @@ export class InvitationService {
       db.doc(`users/${targetUid}`).update({
         customClaimsSynced: true,
         customClaimsSyncedAt: now,
-        customClaimsError: null
+        customClaimsError: null,
+        emailSyncStatus: "SYNCED"
       }),
       db.doc(`memberships/${membershipId}`).update({
         customClaimsSynced: true,

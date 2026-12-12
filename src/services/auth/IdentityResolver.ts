@@ -2,6 +2,7 @@ import { doc, getDoc, setDoc, collection, query, where, getDocs, limit, writeBat
 import { db } from "../../lib/firebase";
 import { PermissionRepository, IdentityRepository } from "../../repositories";
 import { isSuperAdminEmail } from "../../config/superadmin";
+import { UserEmailSyncClient } from "../identity/UserEmailSyncClient";
 
 export interface IdentityResolutionResult {
   uid: string;
@@ -230,11 +231,19 @@ export const IdentityResolver = {
         ? updatedEmployee.commissionRate 
         : (updatedEmployee as any).commission_rate;
 
-      const finalEmployeeData = {
+      const isEmailChanged = Boolean(newEmail && newEmail !== oldEmail);
+      if (isEmailChanged) {
+        // Server-authoritative Firebase Auth + Firestore users/employees/memberships + invitation sync
+        await UserEmailSyncClient.changeUserEmail({
+          targetUid: resolvedUid || undefined,
+          employeeId: updatedEmployee.id,
+          businessId: bizId || undefined,
+          newEmail
+        });
+      }
+
+      const finalEmployeeData: Record<string, any> = {
         ...updatedEmployee,
-        email: newEmail,
-        normalizedEmail: newEmail,
-        email_history: emailHistory,
         business_id: bizId,
         businessId: bizId,
         firebase_uid: resolvedUid || null,
@@ -243,76 +252,19 @@ export const IdentityResolver = {
         ...(resolvedCommission !== undefined ? { commissionRate: resolvedCommission, commission_rate: resolvedCommission } : {}),
         updatedAt: new Date().toISOString(),
       };
-      batch.set(empRef, finalEmployeeData);
-
-      // Update linked User profile doc if UID is resolved
-      if (resolvedUid) {
-        const userRef = doc(db, "users", resolvedUid);
-        const userProfileUpdates: any = {
-          email: newEmail,
-          normalizedEmail: newEmail,
-          employee_id: updatedEmployee.id,
-          role: newRole,
-          business_id: bizId,
-          businessId: bizId,
-          branchId: updatedEmployee.branchId || null,
-          departmentId: updatedEmployee.departmentId || null,
-          account_status: "ACTIVE",
-          onboarding_completed: true,
-          updatedAt: new Date().toISOString(),
-        };
-        if (updatedEmployee.name || updatedEmployee.first_name || updatedEmployee.last_name) {
-          userProfileUpdates.name = updatedEmployee.name || `${updatedEmployee.first_name || ''} ${updatedEmployee.last_name || ''}`.trim();
-        }
-        batch.set(userRef, userProfileUpdates, { merge: true });
+      if (isEmailChanged) {
+        finalEmployeeData.email = newEmail;
+        finalEmployeeData.normalizedEmail = newEmail;
+        finalEmployeeData.email_history = emailHistory;
+      } else {
+        finalEmployeeData.email = newEmail;
+        finalEmployeeData.normalizedEmail = newEmail;
+        finalEmployeeData.email_history = emailHistory;
       }
+      batch.set(empRef, finalEmployeeData, { merge: true });
 
-      // Update any Invitation records matching old/new email or employeeId/employee_id
-      try {
-        const qInv1 = query(collection(db, "invitations"), where("email", "==", oldEmail));
-        const qInv2 = query(collection(db, "invitations"), where("email", "==", newEmail));
-        const qInv3 = query(collection(db, "invitations"), where("employeeId", "==", updatedEmployee.id));
-        const qInv4 = query(collection(db, "invitations"), where("employee_id", "==", updatedEmployee.id));
-        const [snapInv1, snapInv2, snapInv3, snapInv4] = await Promise.all([
-          getDocs(qInv1).catch(() => null),
-          getDocs(qInv2).catch(() => null),
-          getDocs(qInv3).catch(() => null),
-          getDocs(qInv4).catch(() => null)
-        ]);
-        const invDocs = [
-          ...(snapInv1?.docs || []), 
-          ...(snapInv2?.docs || []), 
-          ...(snapInv3?.docs || []),
-          ...(snapInv4?.docs || [])
-        ];
-        const processedInvIds = new Set<string>();
-        
-        invDocs.forEach((invDoc) => {
-          if (!processedInvIds.has(invDoc.id)) {
-            processedInvIds.add(invDoc.id);
-            const invData = invDoc.data();
-            const invHistory = Array.from(new Set([
-              ...(Array.isArray(invData.email_history) ? invData.email_history : []),
-              (invData.email || "").toLowerCase().trim(),
-              oldEmail,
-              newEmail
-            ])).filter(Boolean);
-
-            const invRef = doc(db, "invitations", invDoc.id);
-            batch.update(invRef, {
-              email: newEmail,
-              normalizedEmail: newEmail,
-              email_history: invHistory,
-              employee_id: updatedEmployee.id,
-              employeeId: updatedEmployee.id,
-              role: newRole,
-              ...(resolvedUid ? { firebase_uid: resolvedUid } : {})
-            });
-          }
-        });
-      } catch (e) {
-        console.warn("[IdentityResolver Workflow] Non-fatal error matching invitations:", e);
-      }
+      // Note: Direct client mutations on `users/{uid}` and `invitations/{id}` are forbidden by firestore.rules.
+      // Email & invitation synchronization is handled atomically by POST /api/users/change-email above.
 
       // Sync active Employee Contract records for employeeId
       try {

@@ -857,9 +857,11 @@ export class EnterpriseIdentityOrchestrator {
       console.warn(`[Orchestrator][${correlationId}] Employee search by UID failed:`, e);
     }
 
-    // Tier 2: Query by email
+    // Tier 2 & 3: Query by email ONLY when the authenticated user's email is verified
+    // (UID-based lookups in Tier 0/1 always take priority and work seamlessly even during email reconnection)
     const userEmailLower = user.email ? user.email.toLowerCase().trim() : "";
-    if (userEmailLower) {
+    const isEmailVerified = user.emailVerified === true;
+    if (userEmailLower && isEmailVerified) {
       try {
         const snapEmail = await resilientGetDocs(query(collection(db, "employees"), where("email", "==", userEmailLower), limit(1)), undefined, fetchOpts);
         if (snapEmail && !snapEmail.empty && isValidUserMatch(snapEmail.docs[0])) {
@@ -868,31 +870,27 @@ export class EnterpriseIdentityOrchestrator {
       } catch (e) {
         console.warn(`[Orchestrator][${correlationId}] Employee search by email failed:`, e);
       }
-    }
 
-    // Tier 3: Secondary email variations (fallback)
-    try {
-      const profileEmailLower = profile?.email ? profile.email.toLowerCase().trim() : "";
-      const queries: Promise<any>[] = [];
+      // Tier 3: Secondary normalizedEmail / email_history variations (verified email only)
+      try {
+        const profileEmailLower = profile?.email ? profile.email.toLowerCase().trim() : "";
+        const queries: Promise<any>[] = [
+          resilientGetDocs(query(collection(db, "employees"), where("normalizedEmail", "==", userEmailLower), limit(1)), undefined, fetchOpts).catch(() => null),
+          resilientGetDocs(query(collection(db, "employees"), where("email_history", "array-contains", userEmailLower), limit(1)), undefined, fetchOpts).catch(() => null)
+        ];
+        if (profileEmailLower && profileEmailLower !== userEmailLower) {
+          queries.push(resilientGetDocs(query(collection(db, "employees"), where("email", "==", profileEmailLower), limit(1)), undefined, fetchOpts).catch(() => null));
+        }
 
-      if (userEmailLower) {
-        queries.push(resilientGetDocs(query(collection(db, "employees"), where("normalizedEmail", "==", userEmailLower), limit(1)), undefined, fetchOpts).catch(() => null));
-        queries.push(resilientGetDocs(query(collection(db, "employees"), where("email_history", "array-contains", userEmailLower), limit(1)), undefined, fetchOpts).catch(() => null));
-      }
-      if (profileEmailLower && profileEmailLower !== userEmailLower) {
-        queries.push(resilientGetDocs(query(collection(db, "employees"), where("email", "==", profileEmailLower), limit(1)), undefined, fetchOpts).catch(() => null));
-      }
-
-      if (queries.length > 0) {
         const results = await Promise.all(queries);
         for (const snap of results) {
           if (snap && !snap.empty && isValidUserMatch(snap.docs[0])) {
             return { id: snap.docs[0].id, ...snap.docs[0].data() } as Employee;
           }
         }
+      } catch (e) {
+        console.warn(`[Orchestrator][${correlationId}] Employee fallback search queries failed:`, e);
       }
-    } catch (e) {
-      console.warn(`[Orchestrator][${correlationId}] Employee fallback search queries failed:`, e);
     }
 
     return null;
@@ -900,7 +898,7 @@ export class EnterpriseIdentityOrchestrator {
 
   /**
    * Tiered Resolution for Employee Invitations:
-   * Checks employee_id -> firebase_uid -> email sequentially before searching arrays.
+   * Only returns active, non-expired PENDING/SENT invitations whose email & UID binding match the user.
    */
   private static async resolveInvitation(
     user: FirebaseUser, 
@@ -910,17 +908,52 @@ export class EnterpriseIdentityOrchestrator {
   ): Promise<any | null> {
     if (!user.uid && !user.email) return null;
 
+    // If the user already has an ACTIVE employee record bound to this UID, never re-enter invitation onboarding
+    if (
+      resolvedEmployee &&
+      resolvedEmployee.status === "ACTIVE" &&
+      (resolvedEmployee.firebase_uid === user.uid || (resolvedEmployee as any).uid === user.uid)
+    ) {
+      return null;
+    }
+
     const userEmailLower = user.email ? user.email.toLowerCase().trim() : "";
     const targetEmpId = resolvedEmployee?.id || userProfile?.employee_id || null;
     const validStatuses = ["SENT", "PENDING"];
     const fetchOpts = { timeoutMs: 2000, maxRetries: 1, fallbackToCache: true, throwOnNetworkFailure: false };
 
+    const isMatchingActiveInvite = (inv: any): boolean => {
+      if (!inv) return false;
+      const status = String(inv.status || "").trim().toUpperCase();
+      if (!validStatuses.includes(status)) return false;
+      if (inv.expiresAt) {
+        const expMs = Date.parse(String(inv.expiresAt));
+        if (!Number.isNaN(expMs) && expMs < Date.now()) return false;
+      }
+      if (inv.firebase_uid && user.uid && inv.firebase_uid !== user.uid) return false;
+      const invEmail = String(inv.normalizedEmail || inv.email || "").trim().toLowerCase();
+      if (userEmailLower && invEmail && invEmail !== userEmailLower) return false;
+      return true;
+    };
+
     try {
-      // Tier 1: Check by employee_id if known
-      if (targetEmpId) {
-        const snap = await resilientGetDocs(query(collection(db, "invitations"), where("employee_id", "==", targetEmpId), limit(3)), undefined, fetchOpts).catch(() => null);
+      // Tier 1: Check by firebase_uid (UID-first)
+      if (user.uid) {
+        const snap = await resilientGetDocs(query(collection(db, "invitations"), where("firebase_uid", "==", user.uid), limit(5)), undefined, fetchOpts).catch(() => null);
         if (snap && !snap.empty) {
-          const match = snap.docs.map(d => ({ id: d.id, ...d.data() })).find((inv: any) => validStatuses.includes(inv.status));
+          const match = snap.docs.map(d => ({ id: d.id, ...d.data() })).find(isMatchingActiveInvite);
+          if (match) {
+            this.migrateInvitationIfNeeded(match.id, match, user, targetEmpId || match.employee_id, correlationId);
+            return match;
+          }
+        }
+      }
+
+      // Tier 2: Check by employee_id if known
+      if (targetEmpId) {
+        const snap = await resilientGetDocs(query(collection(db, "invitations"), where("employee_id", "==", targetEmpId), limit(5)), undefined, fetchOpts).catch(() => null);
+        if (snap && !snap.empty) {
+          const match = snap.docs.map(d => ({ id: d.id, ...d.data() })).find(isMatchingActiveInvite);
           if (match) {
             this.migrateInvitationIfNeeded(match.id, match, user, targetEmpId, correlationId);
             return match;
@@ -928,37 +961,20 @@ export class EnterpriseIdentityOrchestrator {
         }
       }
 
-      // Tier 2: Check by firebase_uid
-      if (user.uid) {
-        const snap = await resilientGetDocs(query(collection(db, "invitations"), where("firebase_uid", "==", user.uid), limit(3)), undefined, fetchOpts).catch(() => null);
-        if (snap && !snap.empty) {
-          const match = snap.docs.map(d => ({ id: d.id, ...d.data() })).find((inv: any) => validStatuses.includes(inv.status));
-          if (match) {
-            this.migrateInvitationIfNeeded(match.id, match, user, targetEmpId || match.employee_id, correlationId);
-            return match;
-          }
-        }
-      }
-
-      // Tier 3: Check by email
+      // Tier 3: Check by exact normalizedEmail / email (never stale email_history)
       if (userEmailLower) {
-        const snap = await resilientGetDocs(query(collection(db, "invitations"), where("email", "==", userEmailLower), limit(3)), undefined, fetchOpts).catch(() => null);
-        if (snap && !snap.empty) {
-          const match = snap.docs.map(d => ({ id: d.id, ...d.data() })).find((inv: any) => validStatuses.includes(inv.status));
-          if (match) {
-            this.migrateInvitationIfNeeded(match.id, match, user, targetEmpId || match.employee_id, correlationId);
-            return match;
-          }
-        }
-
-        // Tier 4: Fallback checks for normalizedEmail / email_history
-        const snapHist = await resilientGetDocs(query(collection(db, "invitations"), where("email_history", "array-contains", userEmailLower), limit(3)), undefined, fetchOpts).catch(() => null);
-        if (snapHist && !snapHist.empty) {
-          const match = snapHist.docs.map(d => ({ id: d.id, ...d.data() })).find((inv: any) => validStatuses.includes(inv.status));
-          if (match) {
-            this.migrateInvitationIfNeeded(match.id, match, user, targetEmpId || match.employee_id, correlationId);
-            return match;
-          }
+        const [snapNorm, snapEmail] = await Promise.all([
+          resilientGetDocs(query(collection(db, "invitations"), where("normalizedEmail", "==", userEmailLower), limit(5)), undefined, fetchOpts).catch(() => null),
+          resilientGetDocs(query(collection(db, "invitations"), where("email", "==", userEmailLower), limit(5)), undefined, fetchOpts).catch(() => null)
+        ]);
+        const candidates = [
+          ...(snapNorm?.docs || []).map(d => ({ id: d.id, ...d.data() })),
+          ...(snapEmail?.docs || []).map(d => ({ id: d.id, ...d.data() }))
+        ];
+        const match = candidates.find(isMatchingActiveInvite);
+        if (match) {
+          this.migrateInvitationIfNeeded(match.id, match, user, targetEmpId || match.employee_id, correlationId);
+          return match;
         }
       }
     } catch (e) {
