@@ -57,6 +57,7 @@ import {
   isBranchScopedTellerRole,
   normalizeRole
 } from "../../domains/rbac/operationalProfilePolicy";
+import { isFirestoreQuotaExhausted } from "../../utils/resilientFirestore";
 
 interface CashConsoleProps {
   businessId: string;
@@ -782,7 +783,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
         "SUPER_ADMIN"
       ].includes(normalizedUserRole);
 
-      if (tillsData.length === 0 && canManageTills && !hasMissingTellerBranch) {
+      if (tillsData.length === 0 && canManageTills && !hasMissingTellerBranch && !isFirestoreQuotaExhausted()) {
         try {
           const autoResult = await CashManagementRepository.autoProvisionTillsForBusiness(
             businessId,

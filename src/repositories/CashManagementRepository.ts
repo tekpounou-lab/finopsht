@@ -2,13 +2,9 @@ import { db } from "../lib/firebase";
 import {
   collection,
   doc,
-  getDocs,
-  getDoc,
-  setDoc,
   query,
   where,
-  deleteDoc,
-  orderBy
+  limit
 } from "firebase/firestore";
 import {
   CashTill,
@@ -21,6 +17,13 @@ import { EmployeeRepository } from "./EmployeeRepository";
 import { CashAccountMapping } from "../domains/cash/validation/cashAccountMapping";
 import { EmployeeCashEligibilityService } from "../domains/cash/services/EmployeeCashEligibilityService";
 import { safeFetchJson } from "../utils/safeFetch";
+import {
+  resilientGetDocs,
+  resilientGetDoc,
+  isQuotaExceededError,
+  markFirestoreQuotaExceeded,
+  clearResilientCache
+} from "../utils/resilientFirestore";
 
 export class CashManagementRepository {
   // --- CASH TILLS (NIVEAU 3) ---
@@ -29,13 +32,24 @@ export class CashManagementRepository {
     try {
       const q = query(
         collection(db, "cash_tills"),
-        where("business_id", "==", businessId)
+        where("business_id", "==", businessId),
+        limit(200)
       );
-      const snap = await getDocs(q);
+      const snap = await resilientGetDocs(q, `cash_tills:${businessId}`, {
+        cacheTier: "OPERATIONAL",
+        ttlMs: 30_000,
+        fallbackToCache: true,
+        throwOnNetworkFailure: false
+      });
       if (snap.empty) return [];
       return snap.docs.map((d) => ({ id: d.id, ...d.data() } as CashTill));
     } catch (err) {
-      console.error("Firestore cash_tills read error:", err);
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[CashManagementRepository] Quota Firestore atteint lors de la lecture de cash_tills; mode cache actif.");
+      } else {
+        console.warn("[CashManagementRepository] cash_tills read notice:", err);
+      }
       return [];
     }
   }
@@ -44,11 +58,21 @@ export class CashManagementRepository {
     if (!db || !tillId) return null;
     try {
       const ref = doc(db, "cash_tills", tillId);
-      const snap = await getDoc(ref);
+      const snap = await resilientGetDoc(ref, {
+        cacheTier: "OPERATIONAL",
+        ttlMs: 30_000,
+        fallbackToCache: true,
+        throwOnNetworkFailure: false
+      });
       if (!snap.exists()) return null;
       return { id: snap.id, ...snap.data() } as CashTill;
     } catch (err) {
-      console.error("Firestore getTillById error:", err);
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[CashManagementRepository] Quota Firestore atteint lors de la lecture d'une caisse.");
+      } else {
+        console.warn("[CashManagementRepository] getTillById notice:", err);
+      }
       return null;
     }
   }
@@ -69,6 +93,7 @@ export class CashManagementRepository {
       headers: { "x-idempotency-key": `till_save_${till.id}_${Date.now()}` },
       body: JSON.stringify(safeTillPayload)
     });
+    clearResilientCache(till.business_id || "cash_tills");
   }
 
   static async deleteTill(_tillId: string): Promise<void> {
@@ -83,13 +108,24 @@ export class CashManagementRepository {
     try {
       const q = query(
         collection(db, "branch_safes"),
-        where("business_id", "==", businessId)
+        where("business_id", "==", businessId),
+        limit(200)
       );
-      const snap = await getDocs(q);
+      const snap = await resilientGetDocs(q, `branch_safes:${businessId}`, {
+        cacheTier: "OPERATIONAL",
+        ttlMs: 30_000,
+        fallbackToCache: true,
+        throwOnNetworkFailure: false
+      });
       if (snap.empty) return [];
       return snap.docs.map((d) => ({ id: d.id, ...d.data() } as BranchSafe));
     } catch (err) {
-      console.error("Firestore branch_safes read error:", err);
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[CashManagementRepository] Quota Firestore atteint lors de la lecture de branch_safes; mode cache actif.");
+      } else {
+        console.warn("[CashManagementRepository] branch_safes read notice:", err);
+      }
       return [];
     }
   }
@@ -98,11 +134,21 @@ export class CashManagementRepository {
     if (!db || !safeId) return null;
     try {
       const ref = doc(db, "branch_safes", safeId);
-      const snap = await getDoc(ref);
+      const snap = await resilientGetDoc(ref, {
+        cacheTier: "OPERATIONAL",
+        ttlMs: 30_000,
+        fallbackToCache: true,
+        throwOnNetworkFailure: false
+      });
       if (!snap.exists()) return null;
       return { id: snap.id, ...snap.data() } as BranchSafe;
     } catch (err) {
-      console.error("Firestore getSafeById error:", err);
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[CashManagementRepository] Quota Firestore atteint lors de la lecture d'un coffre.");
+      } else {
+        console.warn("[CashManagementRepository] getSafeById notice:", err);
+      }
       return null;
     }
   }
@@ -123,6 +169,7 @@ export class CashManagementRepository {
       headers: { "x-idempotency-key": `safe_save_${safe.id}_${Date.now()}` },
       body: JSON.stringify(safePayload)
     });
+    clearResilientCache(safe.business_id || "branch_safes");
   }
 
   static async deleteSafe(_safeId: string): Promise<void> {
@@ -139,13 +186,24 @@ export class CashManagementRepository {
     try {
       const q = query(
         collection(db, "till_sessions"),
-        where("business_id", "==", businessId)
+        where("business_id", "==", businessId),
+        limit(300)
       );
-      const snap = await getDocs(q);
+      const snap = await resilientGetDocs(q, `till_sessions:${businessId}`, {
+        cacheTier: "OPERATIONAL",
+        ttlMs: 20_000,
+        fallbackToCache: true,
+        throwOnNetworkFailure: false
+      });
       if (snap.empty) return [];
       return snap.docs.map((d) => ({ id: d.id, ...d.data() } as TillSession));
     } catch (err) {
-      console.error("Firestore till_sessions read error:", err);
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[CashManagementRepository] Quota Firestore atteint lors de la lecture de till_sessions; mode cache actif.");
+      } else {
+        console.warn("[CashManagementRepository] till_sessions read notice:", err);
+      }
       return [];
     }
   }
@@ -164,9 +222,15 @@ export class CashManagementRepository {
     try {
       const q = query(
         collection(db, "internal_transfers"),
-        where("business_id", "==", businessId)
+        where("business_id", "==", businessId),
+        limit(300)
       );
-      const snap = await getDocs(q);
+      const snap = await resilientGetDocs(q, `internal_transfers:${businessId}`, {
+        cacheTier: "OPERATIONAL",
+        ttlMs: 20_000,
+        fallbackToCache: true,
+        throwOnNetworkFailure: false
+      });
       if (snap.empty) return [];
       const list = snap.docs.map(
         (d) => ({ id: d.id, ...d.data() } as InternalTransfer)
@@ -176,7 +240,12 @@ export class CashManagementRepository {
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
       );
     } catch (err) {
-      console.error("Firestore internal_transfers read error:", err);
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[CashManagementRepository] Quota Firestore atteint lors de la lecture de internal_transfers; mode cache actif.");
+      } else {
+        console.warn("[CashManagementRepository] internal_transfers read notice:", err);
+      }
       return [];
     }
   }
@@ -194,6 +263,7 @@ export class CashManagementRepository {
       headers: { "x-idempotency-key": `till_assign_${tillId}_${tellerId}_${Date.now()}` },
       body: JSON.stringify({ tellerId, tellerName })
     });
+    clearResilientCache("cash_tills");
   }
 
   // --- AUTO PROVISIONING & ASSIGNMENT WITH EXISTING EMPLOYEES (SERVER-SIDE ADMIN SDK PATH - PHASE D2) ---
@@ -302,6 +372,7 @@ export class CashManagementRepository {
         throw serverErr;
       }
 
+      clearResilientCache(cleanBusinessId);
       return {
         tillsCreated: Number(payload.tillsCreated ?? 0),
         safesCreated: Number(payload.safesCreated ?? 0),

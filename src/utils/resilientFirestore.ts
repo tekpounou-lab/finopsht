@@ -67,11 +67,31 @@ export function isQuotaExceededError(err: any): boolean {
     msg.includes("quota limit exceeded") ||
     msg.includes("quota exceeded") ||
     msg.includes("free daily read units") ||
+    msg.includes("free daily write units") ||
     msg.includes("quota metrics") ||
     msg.includes("free tier database") ||
     msg.includes("resource_exhausted") ||
     name.includes("resource-exhausted")
   );
+}
+
+// Global quota circuit breaker: avoids hammering Firestore with repeated reads
+// once the project hits its daily free-tier quota limit.
+let quotaExhaustedUntil = 0;
+
+export function markFirestoreQuotaExceeded(cooldownMs = 5 * 60 * 1000): void {
+  const nextUntil = Date.now() + cooldownMs;
+  if (nextUntil > quotaExhaustedUntil) {
+    quotaExhaustedUntil = nextUntil;
+  }
+}
+
+export function isFirestoreQuotaExhausted(): boolean {
+  return Date.now() < quotaExhaustedUntil;
+}
+
+export function resetFirestoreQuotaState(): void {
+  quotaExhaustedUntil = 0;
 }
 
 /**
@@ -276,42 +296,51 @@ export async function resilientGetDoc(
     const maxRetries = opts.maxRetries ?? 3;
     const timeoutMs = opts.timeoutMs ?? 5000;
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        if (isDebugEnabled) {
-          console.debug(`[resilientGetDoc] Fetching ${path} (attempt ${attempt}/${maxRetries})`);
-        }
-        const snap = await withTimeout(firestoreGetDoc(docRef), timeoutMs, `getDoc(${path})`);
-        const docVer = extractDocVersion(snap);
-        docMemoryCache.set(path, { data: snap, timestamp: Date.now(), ttlMs, version: docVer });
-        return snap;
-      } catch (err: any) {
-        lastError = err;
-        if (isQuotaExceededError(err)) {
+    if (isFirestoreQuotaExhausted()) {
+      const staleCached = docMemoryCache.get(path);
+      if (staleCached) {
+        return staleCached.data;
+      }
+      lastError = new Error("Firestore daily quota limit exceeded (serving cache fallback).");
+    } else {
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
           if (isDebugEnabled) {
-            console.warn(`[resilientGetDoc] Quota limit exceeded for ${path}. Switching to cache fallback immediately.`);
+            console.debug(`[resilientGetDoc] Fetching ${path} (attempt ${attempt}/${maxRetries})`);
           }
-          break; // Daily quota cap reached; do not loop retries
-        }
-        const isPerm = isPermissionError(err);
-        if (isPerm) {
-          if (auth.currentUser && isDebugEnabled) {
-            console.warn(`[resilientGetDoc] Permission denied for ${path}:`, err?.message || err);
+          const snap = await withTimeout(firestoreGetDoc(docRef), timeoutMs, `getDoc(${path})`);
+          const docVer = extractDocVersion(snap);
+          docMemoryCache.set(path, { data: snap, timestamp: Date.now(), ttlMs, version: docVer });
+          return snap;
+        } catch (err: any) {
+          lastError = err;
+          if (isQuotaExceededError(err)) {
+            markFirestoreQuotaExceeded();
+            if (isDebugEnabled) {
+              console.warn(`[resilientGetDoc] Quota limit exceeded for ${path}. Switching to cache fallback immediately.`);
+            }
+            break; // Daily quota cap reached; do not loop retries
           }
-          break; // Deterministic error; do not loop 3 times
-        }
+          const isPerm = isPermissionError(err);
+          if (isPerm) {
+            if (auth.currentUser && isDebugEnabled) {
+              console.warn(`[resilientGetDoc] Permission denied for ${path}:`, err?.message || err);
+            }
+            break; // Deterministic error; do not loop 3 times
+          }
 
-        if (isDebugEnabled) {
-          console.debug(`[resilientGetDoc] Attempt ${attempt}/${maxRetries} failed for ${path}:`, err?.message || err);
-        }
+          if (isDebugEnabled) {
+            console.debug(`[resilientGetDoc] Attempt ${attempt}/${maxRetries} failed for ${path}:`, err?.message || err);
+          }
 
-        if (attempt < maxRetries) {
-          const delay = calculateExponentialBackoffWithJitter(
-            attempt - 1,
-            opts.initialDelayMs || 300,
-            4000
-          );
-          await sleep(delay);
+          if (attempt < maxRetries) {
+            const delay = calculateExponentialBackoffWithJitter(
+              attempt - 1,
+              opts.initialDelayMs || 300,
+              4000
+            );
+            await sleep(delay);
+          }
         }
       }
     }
@@ -411,43 +440,54 @@ export async function resilientGetDocs(
     const maxRetries = opts.maxRetries ?? 3;
     const timeoutMs = opts.timeoutMs ?? 5000;
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        if (isDebugEnabled) {
-          console.debug(`[resilientGetDocs] Fetching query ${key || ""} (attempt ${attempt}/${maxRetries})`);
+    if (isFirestoreQuotaExhausted()) {
+      if (key) {
+        const staleCached = queryMemoryCache.get(key);
+        if (staleCached) {
+          return staleCached.data;
         }
-        const snap = await withTimeout(firestoreGetDocs(q), timeoutMs, "getDocs");
-        if (key) {
-          queryMemoryCache.set(key, { data: snap, timestamp: Date.now(), ttlMs });
-        }
-        return snap;
-      } catch (err: any) {
-        lastError = err;
-        if (isQuotaExceededError(err)) {
+      }
+      lastError = new Error("Firestore daily quota limit exceeded (serving cache fallback).");
+    } else {
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
           if (isDebugEnabled) {
-            console.warn(`[resilientGetDocs] Quota limit exceeded for query ${key || ""}. Switching to cache fallback immediately.`);
+            console.debug(`[resilientGetDocs] Fetching query ${key || ""} (attempt ${attempt}/${maxRetries})`);
           }
-          break; // Daily quota cap reached; do not loop retries
-        }
-        const isPerm = isPermissionError(err);
-        if (isPerm) {
-          if (auth.currentUser && isDebugEnabled) {
-            console.warn(`[resilientGetDocs] Permission denied for query ${key || ""}:`, err?.message || err);
+          const snap = await withTimeout(firestoreGetDocs(q), timeoutMs, "getDocs");
+          if (key) {
+            queryMemoryCache.set(key, { data: snap, timestamp: Date.now(), ttlMs });
           }
-          break; // Deterministic error; do not loop 3 times
-        }
+          return snap;
+        } catch (err: any) {
+          lastError = err;
+          if (isQuotaExceededError(err)) {
+            markFirestoreQuotaExceeded();
+            if (isDebugEnabled) {
+              console.warn(`[resilientGetDocs] Quota limit exceeded for query ${key || ""}. Switching to cache fallback immediately.`);
+            }
+            break; // Daily quota cap reached; do not loop retries
+          }
+          const isPerm = isPermissionError(err);
+          if (isPerm) {
+            if (auth.currentUser && isDebugEnabled) {
+              console.warn(`[resilientGetDocs] Permission denied for query ${key || ""}:`, err?.message || err);
+            }
+            break; // Deterministic error; do not loop 3 times
+          }
 
-        if (isDebugEnabled) {
-          console.debug(`[resilientGetDocs] Attempt ${attempt}/${maxRetries} failed:`, err?.message || err);
-        }
+          if (isDebugEnabled) {
+            console.debug(`[resilientGetDocs] Attempt ${attempt}/${maxRetries} failed:`, err?.message || err);
+          }
 
-        if (attempt < maxRetries) {
-          const delay = calculateExponentialBackoffWithJitter(
-            attempt - 1,
-            opts.initialDelayMs || 300,
-            4000
-          );
-          await sleep(delay);
+          if (attempt < maxRetries) {
+            const delay = calculateExponentialBackoffWithJitter(
+              attempt - 1,
+              opts.initialDelayMs || 300,
+              4000
+            );
+            await sleep(delay);
+          }
         }
       }
     }

@@ -29,7 +29,7 @@ export function useLedgerTransactions(
     {
       enabled: Boolean(business_id),
       businessId: business_id,
-      limitCount: options?.limitTo || 3000
+      limitCount: options?.limitTo || 500
     }
   );
 

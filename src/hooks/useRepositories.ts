@@ -65,7 +65,7 @@ export function useEmployees(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<Employee>(
     "employees",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
   return data;
 }
@@ -92,7 +92,7 @@ export function useAttendanceRecords(business_id: string | undefined) {
     { 
       enabled: Boolean(business_id), 
       businessId: business_id,
-      limitCount: 3000,
+      limitCount: 500,
       deps: [identity?.user_uid]
     }
   );
@@ -103,7 +103,7 @@ export function useAttendanceRecords(business_id: string | undefined) {
     { 
       enabled: Boolean(business_id), 
       businessId: business_id,
-      limitCount: 3000,
+      limitCount: 500,
       deps: [identity?.user_uid]
     }
   );
@@ -156,6 +156,7 @@ export function usePayrollRecords(business_id: string | undefined) {
     { 
       enabled: Boolean(business_id), 
       businessId: business_id,
+      limitCount: 500,
       deps: [identity?.user_uid]
     }
   );
@@ -214,7 +215,7 @@ export function useInvitations(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<Invitation>(
     "invitations",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 300 }
   );
   return data;
 }
@@ -260,7 +261,7 @@ export function useEmployeeContracts(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<EmployeeContract>(
     "employee_contracts",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
   return data;
 }
@@ -285,6 +286,7 @@ export function useLeaves(business_id: string | undefined) {
     { 
       enabled: Boolean(business_id), 
       businessId: business_id,
+      limitCount: 300,
       deps: [identity?.user_uid]
     }
   );
@@ -297,7 +299,7 @@ export function useShifts(business_id: string | undefined) {
   const { data: rawShifts } = useRealtimeSubscription<any>(
     "shifts",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
 
   const shifts = useMemo(() => {
@@ -343,7 +345,7 @@ export function useOvertimeRequests(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<OvertimeRequest>(
     "overtime_requests",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 300 }
   );
   return data;
 }
@@ -352,7 +354,7 @@ export function useAbsenceEvents(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<AbsenceEvent>(
     "absence_events",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 300 }
   );
   return data;
 }
@@ -361,7 +363,7 @@ export function useSalaryStructures(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<SalaryStructure>(
     "salary_structures",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 200 }
   );
   return data;
 }
@@ -370,7 +372,7 @@ export function usePayrollProfiles(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<PayrollProfile>(
     "payroll_profiles",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
   return data;
 }
@@ -379,7 +381,7 @@ export function useSalaryAdvances(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<SalaryAdvance>(
     "salary_advances",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 300 }
   );
   return data;
 }
@@ -388,7 +390,7 @@ export function usePayrollBonuses(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<PayrollBonus>(
     "payroll_bonuses",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 300 }
   );
   return data;
 }
@@ -397,7 +399,7 @@ export function usePayrollDeductions(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<PayrollDeduction>(
     "payroll_deductions",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 300 }
   );
   return data;
 }
@@ -406,7 +408,7 @@ export function usePayslips(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<Payslip>(
     "payslips",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
   return data;
 }
@@ -415,7 +417,7 @@ export function useEmployeeBadges(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<EmployeeBadge>(
     "employee_badges",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
   return data;
 }
