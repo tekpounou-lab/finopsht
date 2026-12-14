@@ -364,9 +364,29 @@ export function buildTillStatement(params: BuildTillStatementParams): TillStatem
 
       const categoryUpper = String(gl.category || "").toUpperCase();
       const rawVarianceType = String(meta.varianceType || meta.variance_type || "").toUpperCase();
+      const refUpper = String((gl as any).reference || (gl as any).referenceId || "").trim().toUpperCase();
+      const isExplicitInternalTransfer =
+        !rawVarianceType &&
+        categoryUpper !== "CASH_VARIANCE" &&
+        (categoryUpper.includes("TRANSFER") ||
+          Boolean(
+            meta.transferId ||
+              meta.transfer_id ||
+              meta.transferType ||
+              meta.transfer_type ||
+              meta.internalTransferId
+          ) ||
+          refUpper.startsWith("TRF-") ||
+          refUpper.startsWith("INT-TRF-"));
       const isVarianceGlAccount =
         debitCode === "2910" || creditCode === "2910" || debitCode === "1910" || creditCode === "1910";
-      if (categoryUpper === "CASH_VARIANCE" || rawVarianceType || isVarianceGlAccount) {
+
+      if (isExplicitInternalTransfer) {
+        const trfCode = inflowCents > 0 ? "STT" : "TTS";
+        moveType = trfCode;
+        sourceType = "INTERNAL_TRANSFER";
+        moveCode = trfCode;
+      } else if (categoryUpper === "CASH_VARIANCE" || rawVarianceType || isVarianceGlAccount) {
         moveType = "VARIANCE";
         sourceType = "VARIANCE";
         moveCode =

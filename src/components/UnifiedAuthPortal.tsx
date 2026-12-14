@@ -10,6 +10,7 @@ import {
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword, 
   linkWithCredential, 
+  sendEmailVerification,
   updateProfile,
   GoogleAuthProvider
 } from "firebase/auth";
@@ -17,6 +18,11 @@ import { auth } from "../lib/firebase";
 import { EnterpriseIdentityOrchestrator } from "../modules/identity/EnterpriseIdentityOrchestrator";
 import { UserProfileRepository } from "../repositories/UserProfileRepository";
 import { isNetworkError } from "../utils/resilientFirestore";
+import {
+  canResendVerificationEmail,
+  shouldRequireEmailVerification,
+  verifyAndReloadEmailState
+} from "../services/auth/emailVerificationGate";
 
 interface UnifiedAuthPortalProps {
   invitations: Invitation[];
@@ -116,6 +122,17 @@ export default function UnifiedAuthPortal({
   const [pendingLinking, setPendingLinking] = useState<{ email: string; credential: any } | null>(null);
   const [linkingPassword, setLinkingPassword] = useState("");
   const [showLinkingPassword, setShowLinkingPassword] = useState(false);
+
+  // Email verification gate states (G1-02: Email/Password & @icloud.com invitation safety)
+  const [pendingEmailVerification, setPendingEmailVerification] = useState<{
+    email: string;
+    uid: string;
+    displayName: string;
+  } | null>(null);
+  const [lastVerificationSentAtMs, setLastVerificationSentAtMs] = useState<number | null>(null);
+  const [verificationResendCount, setVerificationResendCount] = useState<number>(0);
+  const [isCheckingVerification, setIsCheckingVerification] = useState(false);
+  const [isResendingVerification, setIsResendingVerification] = useState(false);
 
   // UI state controllers
   const [isPopupOpen, setIsPopupOpen] = useState(false);
@@ -249,6 +266,37 @@ export default function UnifiedAuthPortal({
           }).catch(() => undefined);
         }
 
+        // G1-02: Always trigger Firebase email verification on manual Email/Password signup (including @icloud.com)
+        if (shouldRequireEmailVerification(userCred.user)) {
+          try {
+            await sendEmailVerification(userCred.user);
+            setLastVerificationSentAtMs(Date.now());
+            setVerificationResendCount(1);
+            setAuthSuccessMsg(
+              `Compte créé ! Un lien de vérification a été envoyé à ${emailToFind}. Veuillez vérifier votre boîte de réception (et vos courriers indésirables) avant de continuer.`
+            );
+          } catch (verifyErr: any) {
+            setAuthError({
+              title: "Vérification d'email requise",
+              message:
+                verifyErr?.message ||
+                "Votre compte a été créé mais l'envoi automatique de l'email de vérification a échoué. Cliquez sur « Renvoyer l'email »."
+            });
+          }
+          setPendingEmailVerification({
+            email: emailToFind,
+            uid: userCred.user.uid,
+            displayName: resolvedName
+          });
+          onAddEvent({
+            id: "ev_reg_" + Date.now(),
+            type: "USER_REGISTERED",
+            description: `Inscription manuelle (vérification email en attente) pour ${emailToFind}`,
+            timestamp: new Date().toISOString()
+          });
+          return;
+        }
+
         setAuthSuccessMsg("Compte créé avec succès ! Redirection en cours...");
         onAddEvent({
           id: "ev_reg_" + Date.now(),
@@ -293,6 +341,22 @@ export default function UnifiedAuthPortal({
       const userCred = await signInWithEmailAndPassword(auth, emailToLogin, password);
       console.log("[UnifiedAuthPortal] Sign-in successful. UID:", userCred.user.uid);
 
+      if (shouldRequireEmailVerification(userCred.user)) {
+        setPendingEmailVerification({
+          email: userCred.user.email || emailToLogin,
+          uid: userCred.user.uid,
+          displayName: userCred.user.displayName || emailToLogin.split("@")[0]
+        });
+        setAuthSuccessMsg(null);
+        setAuthError({
+          title: "Vérification d'email requise",
+          message:
+            "Votre adresse email n'est pas encore vérifiée. Vérifiez votre boîte de réception puis cliquez sur « J'ai vérifié mon email » pour finaliser votre connexion et accepter votre invitation."
+        });
+        setIsEmailLoading(false);
+        return;
+      }
+
       setAuthSuccessMsg("Connexion réussie ! Chargement de votre session...");
 
       if (auth.currentUser) {
@@ -326,6 +390,80 @@ export default function UnifiedAuthPortal({
       });
     } finally {
       setIsEmailLoading(false);
+    }
+  };
+
+  const handleResendVerificationEmail = async () => {
+    const currentUser = auth.currentUser;
+    if (!currentUser || isResendingVerification) return;
+    const guard = canResendVerificationEmail(lastVerificationSentAtMs, verificationResendCount);
+    if (!guard.allowed) {
+      setAuthError({
+        title: "Envoi temporairement limité",
+        message:
+          guard.reason === "MAX_ATTEMPTS"
+            ? "Nombre maximal de renvois atteint pour cette session. Veuillez vérifier vos courriers indésirables ou réessayer ultérieurement."
+            : `Veuillez patienter ${guard.remainingSeconds} seconde(s) avant de renvoyer l'email de vérification.`
+      });
+      return;
+    }
+
+    setIsResendingVerification(true);
+    setAuthError(null);
+    try {
+      await sendEmailVerification(currentUser);
+      setLastVerificationSentAtMs(Date.now());
+      setVerificationResendCount((prev) => prev + 1);
+      setAuthSuccessMsg(
+        `Un nouvel email de vérification a été envoyé à ${currentUser.email || pendingEmailVerification?.email}.`
+      );
+    } catch (err: any) {
+      setAuthError({
+        title: "Échec du renvoi",
+        message: err?.message || "Impossible de renvoyer l'email de vérification."
+      });
+    } finally {
+      setIsResendingVerification(false);
+    }
+  };
+
+  const handleConfirmEmailVerified = async () => {
+    const currentUser = auth.currentUser;
+    if (!currentUser || isCheckingVerification) return;
+    setIsCheckingVerification(true);
+    setAuthError(null);
+    try {
+      const { verified } = await verifyAndReloadEmailState(currentUser);
+      if (!verified) {
+        setAuthError({
+          title: "Email non encore vérifié",
+          message:
+            "Firebase n'a pas encore confirmé la vérification de votre adresse email. Ouvrez le lien reçu par email puis réessayez."
+        });
+        return;
+      }
+
+      const snapshot = await EnterpriseIdentityOrchestrator.orchestrate(currentUser);
+      setPendingEmailVerification(null);
+      setAuthSuccessMsg("Adresse email vérifiée ! Redirection vers votre espace...");
+      setTimeout(() => {
+        onLoginSuccess({
+          id: currentUser.uid,
+          email: currentUser.email || pendingEmailVerification?.email || "",
+          name: snapshot.displayName || pendingEmailVerification?.displayName || "",
+          role: (snapshot.role || "UNASSIGNED") as Role,
+          business_id: snapshot.business?.id || "",
+          branchId: snapshot.employee?.branchId || "",
+          departmentId: snapshot.employee?.departmentId || ""
+        });
+      }, 500);
+    } catch (err: any) {
+      setAuthError({
+        title: "Erreur d'actualisation",
+        message: err?.message || "Impossible d'actualiser le statut de vérification."
+      });
+    } finally {
+      setIsCheckingVerification(false);
     }
   };
 
@@ -620,6 +758,44 @@ export default function UnifiedAuthPortal({
                 <span className="text-xs text-cyan-700 font-mono uppercase tracking-wide">
                   Redirection vers l'authentification Google...
                 </span>
+              </div>
+            ) : pendingEmailVerification ? (
+              <div className="py-4 flex flex-col gap-4" id="email-verification-gate">
+                <div className="flex items-start gap-3 p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                  <Mail className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <h3 className="text-xs font-bold uppercase tracking-wider">
+                      Vérification d'adresse email obligatoire
+                    </h3>
+                    <p className="text-xs leading-relaxed">
+                      Pour sécuriser votre accès et activer toute invitation associée à{" "}
+                      <strong className="font-mono">{pendingEmailVerification.email}</strong>, cliquez sur le lien
+                      de vérification envoyé dans votre boîte email (y compris iCloud / Spam).
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    id="btn-confirm-email-verified"
+                    onClick={handleConfirmEmailVerified}
+                    disabled={isCheckingVerification}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${isCheckingVerification ? "animate-spin" : ""}`} />
+                    <span>{isCheckingVerification ? "Vérification..." : "J'ai vérifié mon email"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-resend-verification-email"
+                    onClick={handleResendVerificationEmail}
+                    disabled={isResendingVerification}
+                    className="py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    {isResendingVerification ? "Envoi..." : "Renvoyer l'email"}
+                  </button>
+                </div>
               </div>
             ) : (
               <>

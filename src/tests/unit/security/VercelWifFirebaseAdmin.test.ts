@@ -202,8 +202,7 @@ describe("FINOPS P0 — Vercel OIDC / Google WIF Firebase Admin Suite", () => {
 
     const grpcCredentials = CallCredentials.createFromGoogleCredential(authClient);
     const metadata = await grpcCredentials.generateMetadata({
-      service_url: "https://firestore.googleapis.com",
-      method_name: "GetDocument"
+      service_url: "https://firestore.googleapis.com"
     });
 
     expect(metadata.get("authorization")).toEqual(["Bearer mock-wif-access-token"]);
