@@ -15,7 +15,8 @@ const {
     authInitError: null as Error | null,
     firestoreInitError: null as Error | null,
     firestoreOpError: null as Error | null,
-    failOnCollection: null as string | null
+    failOnCollection: null as string | null,
+    onVerifyIdToken: null as (() => Promise<void>) | null
   },
   mockClientAuth: {
     currentUser: {
@@ -185,6 +186,9 @@ vi.mock("../../../lib/firebaseAdmin", async () => {
       if (adminControl.authInitError) throw adminControl.authInitError;
       return {
         verifyIdToken: async (token: string) => {
+          if (adminControl.onVerifyIdToken) {
+            await adminControl.onVerifyIdToken();
+          }
           const decoded = mockTokens.get(token);
           if (!decoded) {
             const err: any = new Error("Decoding Firebase ID token failed.");
@@ -246,6 +250,7 @@ describe("FINOPS P0 — Firebase Admin 503 Diagnostic, Vercel WIF & Fail-Closed 
     adminControl.firestoreInitError = null;
     adminControl.firestoreOpError = null;
     adminControl.failOnCollection = null;
+    adminControl.onVerifyIdToken = null;
 
     mockTokens.set("tok_owner_alpha", {
       uid: "usr_owner_alpha",
@@ -825,5 +830,50 @@ describe("FINOPS P0 — Firebase Admin 503 Diagnostic, Vercel WIF & Fail-Closed 
     expect(classifyFirebaseBackendError(new Error("FIREBASE_ADMIN_INVALID_KEY_FORMAT")).category).toBe(
       "FIREBASE_ADMIN_INIT_ERROR"
     );
+  });
+
+  it("13. Preserves x-vercel-oidc-token header inside Express AsyncLocalStorage for downstream WIF auth calls", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const h = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify({ sub: "als-http-test", exp: nowSec + 600 })).toString("base64url");
+    const reqOidcToken = `${h}.${p}.sig`;
+
+    const actualFirebaseAdmin = await vi.importActual<typeof import("../../../lib/firebaseAdmin")>(
+      "../../../lib/firebaseAdmin"
+    );
+    const { externalAccountConfig } = actualFirebaseAdmin.buildVercelWifExternalAccountConfig({
+      projectNumber: "231531725507",
+      poolId: "vercel-finops",
+      providerId: "vercel-finops",
+      serviceAccountEmail: "finops-backend-sa@finopsht.iam.gserviceaccount.com"
+    });
+
+    const prevSymbol = (globalThis as any)[Symbol.for("@vercel/request-context")];
+    delete (globalThis as any)[Symbol.for("@vercel/request-context")];
+    let resolvedInsideExpressRoute = "";
+
+    adminControl.onVerifyIdToken = async () => {
+      await Promise.resolve();
+      resolvedInsideExpressRoute = await externalAccountConfig.subject_token_supplier!.getSubjectToken(
+        {} as any
+      );
+    };
+
+    try {
+      const balRes = await apiRequest(
+        `/api/cash/tills/till_alpha_1/balance?businessId=${BIZ_ALPHA}`,
+        {
+          token: "tok_owner_alpha",
+          headers: { "x-vercel-oidc-token": reqOidcToken }
+        }
+      );
+      expect(balRes.status).toBe(200);
+      expect(resolvedInsideExpressRoute).toBe(reqOidcToken);
+    } finally {
+      adminControl.onVerifyIdToken = null;
+      if (prevSymbol !== undefined) {
+        (globalThis as any)[Symbol.for("@vercel/request-context")] = prevSymbol;
+      }
+    }
   });
 });

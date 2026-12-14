@@ -10,8 +10,10 @@ import {
   getAdminFirestore,
   resetFirebaseAdminStateForTests,
   resolveFirebaseAdminConfig,
+  runWithVercelOidcToken,
   VercelWifCredential
 } from "../../../lib/firebaseAdmin";
+import { classifyFirebaseBackendError, sanitizeErrorMessageForLogs } from "../../../lib/firebaseErrorClassifier";
 
 const { privateKey: TEST_PEM_PRIVATE_KEY } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
@@ -478,5 +480,117 @@ describe("FINOPS P0 — Vercel OIDC / Google WIF Firebase Admin Suite", () => {
 
     expect(allLoggedText).not.toContain(secretOidc);
     expect(allLoggedText).not.toContain(secretGcpToken);
+  });
+
+  it("13. Preserves VERCEL_WIF_OIDC_UNAVAILABLE without mislabeling it as STS exchange failure", async () => {
+    const adapter = new VercelWifCredential({
+      credentials: {},
+      getAccessToken: async () => {
+        throw new Error(
+          "VERCEL_WIF_OIDC_UNAVAILABLE: The 'x-vercel-oidc-token' header is missing from the request."
+        );
+      }
+    } as any);
+
+    await expect(adapter.getAccessToken()).rejects.toThrow(
+      /^VERCEL_WIF_OIDC_UNAVAILABLE: The 'x-vercel-oidc-token' header is missing/
+    );
+  });
+
+  it("14. Surfaces sanitized HTTP/OAuth diagnostics and strips firebase-admin wrapper prefix without leaking tokens", async () => {
+    const rawOidcJwt = "eyJhbGciOiJSUzI1NiJ9.secretClaimPayload.sigPart";
+    const rawAccessTok = "ya29.c.b0Aaekm1SecretAccessToken999";
+
+    const oauthErr: any = new Error("Error code invalid_grant: Credential rejected by attribute condition");
+    oauthErr.response = {
+      status: 400,
+      data: {
+        error: "invalid_grant",
+        error_description: `Subject token ${rawOidcJwt} rejected for Bearer ${rawAccessTok}`
+      }
+    };
+
+    const adapter = new VercelWifCredential({
+      credentials: {},
+      getAccessToken: async () => {
+        throw oauthErr;
+      }
+    } as any);
+
+    let caughtMessage = "";
+    try {
+      await adapter.getAccessToken();
+      expect.unreachable("Expected getAccessToken to fail");
+    } catch (err: any) {
+      caughtMessage = String(err?.message || "");
+    }
+
+    expect(caughtMessage).toContain("VERCEL_WIF_TOKEN_EXCHANGE_FAILED (HTTP 400 invalid_grant):");
+    expect(caughtMessage).toContain("rejected for Bearer [REDACTED_TOKEN]");
+    expect(caughtMessage).not.toContain(rawOidcJwt);
+    expect(caughtMessage).not.toContain(rawAccessTok);
+
+    // Simulate firebase-admin wrapping that error and verify classifier keeps real cause at start of log detail
+    const wrappedAdminErr = new Error(
+      `Credential implementation provided to initializeApp() via the "credential" property failed to fetch a valid Google OAuth2 access token with the following error: "${caughtMessage}". There are two likely causes: (1) clock skew...`
+    );
+    const classified = classifyFirebaseBackendError(wrappedAdminErr);
+    expect(classified.category).toBe("WIF_FAILURE");
+    expect(classified.code).toBe("VERCEL_WIF_TOKEN_EXCHANGE_FAILED");
+    expect(classified.sanitizedLogDetail.startsWith("VERCEL_WIF_TOKEN_EXCHANGE_FAILED (HTTP 400 invalid_grant):")).toBe(
+      true
+    );
+    expect(classified.sanitizedLogDetail).not.toContain(rawOidcJwt);
+    expect(classified.sanitizedLogDetail).not.toContain(rawAccessTok);
+    expect(sanitizeErrorMessageForLogs(`leaked ${rawAccessTok} and ${rawOidcJwt}`)).toBe(
+      "leaked [REDACTED_GCP_TOKEN] and [REDACTED_JWT]"
+    );
+  });
+
+  it("15. Propagates x-vercel-oidc-token via AsyncLocalStorage when @vercel/request-context symbol is absent and ignores expired ALS tokens", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const makeJwt = (expSec: number, tag: string) => {
+      const h = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+      const p = Buffer.from(JSON.stringify({ sub: tag, exp: expSec })).toString("base64url");
+      return `${h}.${p}.sig`;
+    };
+
+    const validHeaderJwt = makeJwt(nowSec + 600, "fresh-als-token");
+    const expiredHeaderJwt = makeJwt(nowSec - 60, "expired-als-token");
+    const fallbackCtxJwt = makeJwt(nowSec + 900, "ctx-fallback-token");
+
+    const { externalAccountConfig } = buildVercelWifExternalAccountConfig({
+      projectNumber: "231531725507",
+      poolId: "vercel-finops",
+      providerId: "vercel-finops",
+      serviceAccountEmail: "finops-backend-sa@finopsht.iam.gserviceaccount.com"
+    });
+
+    // No @vercel/request-context symbol set: AsyncLocalStorage request header must supply OIDC token across async await
+    const resolvedFromAls = await runWithVercelOidcToken(
+      { headers: { "x-vercel-oidc-token": validHeaderJwt } },
+      async () => {
+        await Promise.resolve();
+        return await externalAccountConfig.subject_token_supplier!.getSubjectToken({} as any);
+      }
+    );
+    expect(resolvedFromAls).toBe(validHeaderJwt);
+
+    // Visibly expired ALS token falls back to @vercel/oidc context/refresh
+    (globalThis as any)[VERCEL_REQ_CTX_SYMBOL] = {
+      get: () => ({
+        headers: {
+          "x-vercel-oidc-token": fallbackCtxJwt
+        }
+      })
+    };
+
+    const resolvedAfterExpiryFallback = await runWithVercelOidcToken(
+      { headers: { "x-vercel-oidc-token": expiredHeaderJwt } },
+      async () => {
+        return await externalAccountConfig.subject_token_supplier!.getSubjectToken({} as any);
+      }
+    );
+    expect(resolvedAfterExpiryFallback).toBe(fallbackCtxJwt);
   });
 });

@@ -49,15 +49,24 @@ const ADMIN_INIT_ERROR_CODES = [
  * so logs and sanitized error payloads never leak sensitive material.
  */
 export function sanitizeErrorMessageForLogs(raw: unknown): string {
-  const str = typeof raw === "string" ? raw : String((raw as any)?.message || raw || "");
+  let str = typeof raw === "string" ? raw : String((raw as any)?.message || raw || "");
   if (!str) return "unknown";
+
+  // Strip firebase-admin's 157-char wrapper prefix so actionable WIF / GCP causes stay visible in logs
+  const adminPrefix =
+    /^Credential implementation provided to initializeApp\(\) via the "credential" property failed to fetch a valid Google OAuth2 access token with the following error:\s*"?/i;
+  if (adminPrefix.test(str)) {
+    str = str.replace(adminPrefix, "");
+    str = str.replace(/"\.\s*(There are two likely causes:[\s\S]*)?$/i, "").trim();
+  }
 
   return str
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]")
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED_TOKEN]")
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*/g, "[REDACTED_JWT]")
+    .replace(/\bya29\.[A-Za-z0-9\-._~+/=]{6,}/g, "[REDACTED_GCP_TOKEN]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*){0,2}/g, "[REDACTED_JWT]")
     .replace(/(token|secret|private_key|password|oidc|access_token)=([^\s&"']+)/gi, "$1=[REDACTED]")
-    .slice(0, 220);
+    .slice(0, 400);
 }
 
 /**

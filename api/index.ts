@@ -3,6 +3,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 let appHandler: any = null;
+let runWithOidcContext: ((req: any, fn: () => Promise<void>) => Promise<void>) | null = null;
 let appHandlerPromise: Promise<any> | null = null;
 
 const require = createRequire(import.meta.url);
@@ -31,6 +32,8 @@ function sanitizeInitErrorSummary(err: any): string {
   const redacted = rawMsg
     .replace(/([?&](?:token|inviteId|code|key|secret)=)[^&\s]+/gi, "$1[REDACTED]")
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]")
+    .replace(/\bya29\.[A-Za-z0-9\-._~+/=]{6,}/g, "[REDACTED_GCP_TOKEN]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*){0,2}/g, "[REDACTED_JWT]")
     .replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, "[REDACTED_KEY]");
   return code ? `[${code}] ${redacted}` : redacted;
 }
@@ -44,6 +47,10 @@ async function resolveAppHandler(): Promise<any> {
     try {
       const staticMod = require("./_server.cjs");
       if (typeof staticMod?.createApp === "function") {
+        runWithOidcContext =
+          typeof staticMod?.runWithVercelOidcToken === "function"
+            ? staticMod.runWithVercelOidcToken
+            : null;
         appHandler = await staticMod.createApp();
         return appHandler;
       }
@@ -63,6 +70,10 @@ async function resolveAppHandler(): Promise<any> {
       if (fs.existsSync(bundlePath)) {
         const mod = require(bundlePath);
         if (typeof mod?.createApp === "function") {
+          runWithOidcContext =
+            typeof mod?.runWithVercelOidcToken === "function"
+              ? mod.runWithVercelOidcToken
+              : null;
           appHandler = await mod.createApp();
           return appHandler;
         }
@@ -72,6 +83,8 @@ async function resolveAppHandler(): Promise<any> {
     // 3. Development / tsx / Vitest fallback
     const devEntry = "../server.ts";
     const mod = await import(/* @vite-ignore */ devEntry);
+    runWithOidcContext =
+      typeof mod?.runWithVercelOidcToken === "function" ? mod.runWithVercelOidcToken : null;
     appHandler = await mod.createApp();
     return appHandler;
   })();
@@ -135,12 +148,18 @@ export default async function handler(req: any, res: any) {
     normalizeVercelRequest(req);
     const expressApp = await resolveAppHandler();
 
-    return await new Promise<void>((resolve, reject) => {
-      res.on("finish", () => resolve());
-      res.on("close", () => resolve());
-      res.on("error", (err: any) => reject(err));
-      expressApp(req, res);
-    });
+    const executeRequest = () =>
+      new Promise<void>((resolve, reject) => {
+        res.on("finish", () => resolve());
+        res.on("close", () => resolve());
+        res.on("error", (err: any) => reject(err));
+        expressApp(req, res);
+      });
+
+    if (runWithOidcContext) {
+      return await runWithOidcContext(req, executeRequest);
+    }
+    return await executeRequest();
   } catch (err: any) {
     if (err instanceof InvalidJsonBodyError) {
       if (!res.headersSent) {

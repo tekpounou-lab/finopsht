@@ -20,6 +20,8 @@ import {
   getAdminStorageBucket,
   invalidateStorageAvailabilityCache,
 } from "./src/lib/firebaseAdmin";
+import { runWithVercelOidcToken } from "./src/lib/vercelOidcContext";
+export { runWithVercelOidcToken };
 import { classifyFirebaseBackendError } from "./src/lib/firebaseErrorClassifier";
 import { executeGovernanceExport, GovernanceExportError } from "./src/services/governance/GovernanceExportService";
 import { AccountingPeriodService } from "./src/domains/accounting/services/AccountingPeriodService";
@@ -313,6 +315,14 @@ export function buildContentSecurityPolicy(env: NodeJS.ProcessEnv = process.env)
 export async function createApp() {
   const app = express();
 
+  // Propagate Vercel OIDC header into AsyncLocalStorage across all async middlewares and routes
+  app.use((req, _res, next) => {
+    if (typeof runWithVercelOidcToken === "function") {
+      return runWithVercelOidcToken(req, () => next());
+    }
+    return next();
+  });
+
   // CORS configuration to allow requests from localhost, cloud run, and production domains
   app.use(cors({
     origin: (origin, callback) => {
@@ -392,6 +402,14 @@ export async function createApp() {
   // Parse JSON payloads with generous limit to avoid PayloadTooLargeError for large ERP database datasets
   app.use(express.json({ limit: "100mb" }));
   app.use(express.urlencoded({ limit: "100mb", extended: true }));
+
+  // Re-bind Vercel OIDC AsyncLocalStorage after body stream parsing callbacks
+  app.use((req, _res, next) => {
+    if (typeof runWithVercelOidcToken === "function") {
+      return runWithVercelOidcToken(req, () => next());
+    }
+    return next();
+  });
 
   // Anti-CSRF Token Generation & Handshake Endpoint
   app.get("/api/auth/csrf-token", (req, res) => {

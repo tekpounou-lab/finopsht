@@ -20,10 +20,17 @@ import {
   IdentityPoolClientOptions
 } from "google-auth-library";
 import { Firestore as CloudFirestore } from "@google-cloud/firestore";
-import { getVercelOidcToken } from "@vercel/oidc";
+import { exchangeVercelOidcToken, getVercelOidcToken } from "@vercel/oidc";
 import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
+import { sanitizeErrorMessageForLogs } from "./firebaseErrorClassifier";
+import {
+  extractVercelOidcTokenFromHeaders,
+  getRequestScopedVercelOidcToken,
+  runWithVercelOidcToken
+} from "./vercelOidcContext";
+export { extractVercelOidcTokenFromHeaders, runWithVercelOidcToken };
 
 // Ensure environment variables from .env.local and .env are loaded in local dev
 dotenv.config({ path: path.resolve(process.cwd(), ".env.local") });
@@ -96,6 +103,64 @@ export const VERCEL_WIF_OAUTH_SCOPES = [
 
 export const EXPECTED_AUTH_EMULATOR_HOST = "127.0.0.1:9099";
 export const EXPECTED_FIRESTORE_EMULATOR_HOST = "127.0.0.1:8088";
+
+function isJwtVisiblyExpired(token: string, bufferMs = 5000): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const payload = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
+    if (typeof payload?.exp === "number" && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000 <= Date.now() + bufferMs;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function formatSafeWifErrorDetail(err: any): { meta: string; detail: string } {
+  const httpStatusRaw = err?.response?.status ?? err?.status ?? err?.statusCode;
+  const httpStatus =
+    typeof httpStatusRaw === "number" && Number.isFinite(httpStatusRaw) ? httpStatusRaw : undefined;
+
+  const responseData = err?.response?.data;
+  const oauthError =
+    typeof responseData?.error === "string"
+      ? responseData.error.trim()
+      : typeof responseData?.error?.status === "string"
+        ? responseData.error.status.trim()
+        : undefined;
+  const rawCode =
+    typeof err?.code === "string" && err.code.trim()
+      ? err.code.trim()
+      : typeof err?.code === "number"
+        ? String(err.code)
+        : undefined;
+
+  const metaParts: string[] = [];
+  if (httpStatus) metaParts.push(`HTTP ${httpStatus}`);
+  const primaryCode = oauthError || rawCode;
+  if (primaryCode && primaryCode !== String(httpStatus || "")) {
+    metaParts.push(primaryCode);
+  }
+
+  const rawDescription =
+    typeof responseData?.error_description === "string"
+      ? responseData.error_description
+      : typeof responseData?.error?.message === "string"
+        ? responseData.error.message
+        : typeof err?.message === "string"
+          ? err.message
+          : String(err || "unknown");
+
+  const sanitized = sanitizeErrorMessageForLogs(rawDescription);
+  return {
+    meta: metaParts.length > 0 ? ` (${metaParts.join(" ")})` : "",
+    detail: sanitized || "unknown"
+  };
+}
 
 let cachedAppletConfig: FirebaseAppletConfig | null = null;
 let adminApp: App | null = null;
@@ -221,7 +286,22 @@ export function buildVercelWifExternalAccountConfig(
 
   const audience = `//iam.googleapis.com/projects/${projectNumber}/locations/global/workloadIdentityPools/${poolId}/providers/${providerId}`;
   const impersonationUrl = `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${serviceAccountEmail}:generateAccessToken`;
-  const resolveOidcToken = oidcTokenSupplier ?? (() => getVercelOidcToken());
+  const resolveOidcToken =
+    oidcTokenSupplier ??
+    (async () => {
+      const configuredAudience = process.env.VERCEL_OIDC_AUDIENCE?.trim() || undefined;
+      const alsToken = getRequestScopedVercelOidcToken();
+      if (alsToken && !isJwtVisiblyExpired(alsToken)) {
+        if (configuredAudience) {
+          return await exchangeVercelOidcToken({
+            token: alsToken,
+            audience: configuredAudience
+          });
+        }
+        return alsToken;
+      }
+      return await getVercelOidcToken(configuredAudience ? { audience: configuredAudience } : undefined);
+    });
 
   const externalAccountConfig: IdentityPoolClientOptions = {
     type: "external_account",
@@ -245,9 +325,8 @@ export function buildVercelWifExternalAccountConfig(
           if (rawMessage.startsWith("VERCEL_WIF_OIDC_UNAVAILABLE")) {
             throw err;
           }
-          throw new Error(
-            "VERCEL_WIF_OIDC_UNAVAILABLE: Failed to retrieve Vercel OIDC token from runtime context."
-          );
+          const { meta, detail } = formatSafeWifErrorDetail(err);
+          throw new Error(`VERCEL_WIF_OIDC_UNAVAILABLE${meta}: ${detail}`);
         }
       }
     }
@@ -287,10 +366,15 @@ export class VercelWifCredential implements Credential {
     try {
       tokenResponse = await this.externalAccountClient.getAccessToken();
     } catch (err: any) {
-      const code = typeof err?.code === "string" ? ` (${err.code})` : "";
-      throw new Error(
-        `VERCEL_WIF_TOKEN_EXCHANGE_FAILED: Failed to exchange Vercel OIDC token for impersonated Google access token${code}.`
-      );
+      const rawMessage = typeof err?.message === "string" ? err.message : "";
+      if (
+        rawMessage.startsWith("VERCEL_WIF_OIDC_UNAVAILABLE") ||
+        rawMessage.startsWith("VERCEL_WIF_TOKEN_ERROR")
+      ) {
+        throw err;
+      }
+      const { meta, detail } = formatSafeWifErrorDetail(err);
+      throw new Error(`VERCEL_WIF_TOKEN_EXCHANGE_FAILED${meta}: ${detail}`);
     }
 
     const accessToken = tokenResponse?.token;
