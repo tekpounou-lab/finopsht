@@ -37,7 +37,7 @@ import { ParsedQuickBooksRow, AssociateResolution, ResolutionStatus } from '../.
 import { OrganizationalDimensionResolver, RawImportRow, ResolvedImportRow } from '../../domains/ledger/services/OrganizationalDimensionResolver';
 
 import { EventBus } from '../../modules/runtime/EventBus';
-import { normalizeCsvDate } from '../../utils/dateUtils';
+import { getHaitiDateString, normalizeCsvDate } from '../../utils/dateUtils';
 
 interface PendingMissingDepartment {
   code: string;
@@ -97,7 +97,7 @@ export default function BulkTransactionImportDialog({
   const [pendingDepartments, setPendingDepartments] = useState<PendingMissingDepartment[]>([]);
   
   // Accounting Period & Backdating States
-  const [accountingDate, setAccountingDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [accountingDate, setAccountingDate] = useState<string>(() => getHaitiDateString());
   const [extractedHeaderDate, setExtractedHeaderDate] = useState<ExtractedHeaderDateRange | null>(null);
 
   // QuickBooks Import States
@@ -686,11 +686,13 @@ export default function BulkTransactionImportDialog({
 
       const batchId = `import_${Date.now()}`;
 
+      const effectiveFallbackDate = accountingDate || getHaitiDateString();
       const normalizeImportDate = (dateStr: string, fallbackDate: string): string => {
-        return normalizeCsvDate(dateStr, fallbackDate);
+        return dateStr ? normalizeCsvDate(dateStr, fallbackDate) : fallbackDate;
       };
 
       const txsToImport: Partial<LedgerTransaction>[] = rowsToImport.map(p => {
+        const resolvedDate = normalizeImportDate(p.date, effectiveFallbackDate);
         return {
           type: p.type,
           category: p.category,
@@ -698,7 +700,8 @@ export default function BulkTransactionImportDialog({
           amount: p.amount,
           amount_cents: Math.round(p.amount * 100),
           currency: p.currency,
-          date: normalizeImportDate(p.date, accountingDate),
+          date: resolvedDate,
+          accountingDate: resolvedDate,
           branchId: p.branchId,
           branch_id: p.branchId,
           branch_code: p.branch_code,
@@ -730,7 +733,7 @@ export default function BulkTransactionImportDialog({
           pendingLinks.push({
             employeeId: tx.employee_id,
             departmentId: tx.department_id,
-            transactionDate: tx.date || new Date().toISOString(),
+            transactionDate: tx.date || effectiveFallbackDate,
             saleAmount: tx.amount_cents || 0
           });
         }
@@ -914,6 +917,15 @@ export default function BulkTransactionImportDialog({
     }
   };
 
+  const applyAccountingDateChange = (newDate: string) => {
+    setAccountingDate(newDate);
+    if (newDate && preview.length > 0) {
+      const updatedPreview = preview.map(p => ({ ...p, date: newDate }));
+      setPreview(updatedPreview);
+      setDuplicateAnalysis(analyzeGLDuplicates(updatedPreview, ledgerTransactions, current_business_id));
+    }
+  };
+
   const handleResetModal = () => {
     setFile(null);
     setPreview([]);
@@ -923,6 +935,7 @@ export default function BulkTransactionImportDialog({
     setImportSummary(null);
     setShowAnalysisModal(false);
     setSkippedSummaryRowsWarning(null);
+    setExtractedHeaderDate(null);
     setIsResolving(false);
     setResolutionMap(new Map());
     setQuickbooksRows([]);
@@ -1183,10 +1196,7 @@ export default function BulkTransactionImportDialog({
                         <button
                           type="button"
                           onClick={() => {
-                            setAccountingDate(extractedHeaderDate.startDate);
-                            if (preview.length > 0) {
-                              setPreview(prev => prev.map(p => ({ ...p, date: extractedHeaderDate.startDate })));
-                            }
+                            applyAccountingDateChange(extractedHeaderDate.startDate);
                             toast.info(`Date passée à ${extractedHeaderDate.startDate}`);
                           }}
                           className="text-[10px] text-indigo-400 hover:text-indigo-200 underline font-semibold cursor-pointer"
@@ -1202,13 +1212,7 @@ export default function BulkTransactionImportDialog({
                   <input 
                     type="date"
                     value={accountingDate}
-                    onChange={(e) => {
-                      const newDate = e.target.value;
-                      setAccountingDate(newDate);
-                      if (preview.length > 0) {
-                        setPreview(prev => prev.map(p => ({ ...p, date: newDate })));
-                      }
-                    }}
+                    onChange={(e) => applyAccountingDateChange(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs font-mono text-emerald-400 font-bold focus:ring-1 focus:ring-indigo-500"
                   />
                 </div>

@@ -9,6 +9,7 @@ import {
   PayrollSourceSnapshot,
   PayrollSnapshotEmployee
 } from "./types";
+import { ServerAttendanceService } from "../../../domains/attendance/ServerAttendanceService";
 
 export interface InitiateResult {
   instanceId: string;
@@ -44,7 +45,7 @@ export class ServerApprovalGateway {
   }): Promise<InitiateResult> {
     const { businessId, cycleId, requesterId } = params;
 
-    return await this.firestore.runTransaction(async (t: Transaction) => {
+    const result: InitiateResult = await this.firestore.runTransaction<InitiateResult>(async (t: Transaction) => {
       // 1. Read & Validate Payroll Cycle
       const cycleRef = this.firestore.collection("payroll_cycles").doc(cycleId);
       const cycleDoc = await t.get(cycleRef);
@@ -66,7 +67,8 @@ export class ServerApprovalGateway {
       const recordsQuery = this.firestore
         .collection("payroll_records")
         .where("payroll_cycle_id", "==", cycleId)
-        .where("business_id", "==", businessId);
+        .where("business_id", "==", businessId)
+        .limit(500);
       const recordsSnap = await t.get(recordsQuery);
 
       const employees: PayrollSnapshotEmployee[] = recordsSnap.docs
@@ -225,10 +227,12 @@ export class ServerApprovalGateway {
 
       return {
         instanceId,
-        status: "PENDING_APPROVAL",
+        status: "PENDING_APPROVAL" as ApprovalStatus,
         lockId
       };
     });
+    ServerAttendanceService.invalidateServerPayrollLockCache(businessId);
+    return result;
   }
 
   /**
@@ -244,7 +248,7 @@ export class ServerApprovalGateway {
   }): Promise<DecisionResult> {
     const { businessId, instanceId, actorUid, actorRole, action, comment } = params;
 
-    return await this.firestore.runTransaction(async (t: Transaction) => {
+    const result: DecisionResult = await this.firestore.runTransaction<DecisionResult>(async (t: Transaction) => {
       // 1. Read & Validate Instance
       const instanceRef = this.firestore.collection("approval_instances").doc(instanceId);
       const instanceDoc = await t.get(instanceRef);
@@ -303,7 +307,8 @@ export class ServerApprovalGateway {
       const recordsQuery = this.firestore
         .collection("payroll_records")
         .where("payroll_cycle_id", "==", instance.entityId)
-        .where("business_id", "==", businessId);
+        .where("business_id", "==", businessId)
+        .limit(500);
       const recordsSnap = await t.get(recordsQuery);
 
       const employees: PayrollSnapshotEmployee[] = recordsSnap.docs
@@ -439,7 +444,7 @@ export class ServerApprovalGateway {
 
         return {
           instanceId,
-          status: "PENDING_APPROVAL",
+          status: "PENDING_APPROVAL" as ApprovalStatus,
           currentLevel: nextLevel,
           actedLevel: currentLevel,
           finalApproved: false,
@@ -447,6 +452,8 @@ export class ServerApprovalGateway {
         };
       }
     });
+    ServerAttendanceService.invalidateServerPayrollLockCache(businessId);
+    return result;
   }
 
   /**
@@ -461,7 +468,7 @@ export class ServerApprovalGateway {
   }): Promise<CancelResult> {
     const { businessId, instanceId, actorUid, actorRole, reason } = params;
 
-    return await this.firestore.runTransaction(async (t: Transaction) => {
+    const result: CancelResult = await this.firestore.runTransaction<CancelResult>(async (t: Transaction) => {
       const instanceRef = this.firestore.collection("approval_instances").doc(instanceId);
       const instanceDoc = await t.get(instanceRef);
 
@@ -507,8 +514,10 @@ export class ServerApprovalGateway {
 
       return {
         instanceId,
-        status: "CANCELLED"
+        status: "CANCELLED" as const
       };
     });
+    ServerAttendanceService.invalidateServerPayrollLockCache(businessId);
+    return result;
   }
 }

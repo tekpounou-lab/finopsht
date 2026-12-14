@@ -10,6 +10,22 @@ import {
   normalizeRole,
   validateRoleOperationalProfileCompatibility
 } from "../../domains/rbac/operationalProfilePolicy";
+import { getAssignableRolesForActor } from "../../domains/rbac/identityLifecyclePolicy";
+
+const ROLE_LABELS: Record<string, string> = {
+  OWNER: "OWNER — Propriétaire",
+  ADMIN: "ADMIN — Administrateur",
+  MANAGER: "MANAGER — Gérant de Succursale",
+  SUPERVISOR: "SUPERVISOR — Superviseur",
+  ACCOUNTANT: "ACCOUNTANT — Comptable",
+  MASTER_HEAD_TELLER: "MASTER_HEAD_TELLER — Chef Caissier Principal",
+  HEAD_TELLER: "HEAD_TELLER — Chef Caissier",
+  SENIOR_TELLER: "SENIOR_TELLER — Caissier Senior",
+  JUNIOR_TELLER: "JUNIOR_TELLER — Caissier Junior",
+  TELLER: "TELLER — Caissier (Hérité)",
+  AUDITOR: "AUDITOR — Auditeur",
+  EMPLOYEE: "EMPLOYEE — Employé Commercial"
+};
 
 interface EditEmployeeDialogProps {
   employee: Employee;
@@ -18,6 +34,7 @@ interface EditEmployeeDialogProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (updated: Employee) => Promise<void> | void;
+  currentRole?: Role | string;
 }
 
 export default function EditEmployeeDialog({
@@ -26,7 +43,8 @@ export default function EditEmployeeDialog({
   departments,
   isOpen,
   onClose,
-  onSave
+  onSave,
+  currentRole
 }: EditEmployeeDialogProps) {
   const initialSalary = employee.baseSalary ?? employee.salaryBaseHtg ?? 0;
   const initialCommission = employee.commissionRate ?? employee.commission_rate ?? 0;
@@ -110,6 +128,35 @@ export default function EditEmployeeDialog({
 
   const isEmailModified =
     email.trim().toLowerCase() !== (employee.email || "").trim().toLowerCase();
+  const isRoleModified =
+    (normalizeRole(role) || "") !== (normalizeRole(employee.role) || "");
+
+  const assignableRoles = currentRole
+    ? getAssignableRolesForActor(currentRole)
+    : [
+        "OWNER",
+        "ADMIN",
+        "MANAGER",
+        "SUPERVISOR",
+        "ACCOUNTANT",
+        "MASTER_HEAD_TELLER",
+        "HEAD_TELLER",
+        "SENIOR_TELLER",
+        "JUNIOR_TELLER",
+        "AUDITOR",
+        "EMPLOYEE"
+      ];
+  const currentTargetNormRole = normalizeRole(employee.role) || "EMPLOYEE";
+  const canActorChangeTargetRole =
+    !currentRole || assignableRoles.includes(currentTargetNormRole);
+
+  const selectableRoles = Array.from(
+    new Set([
+      ...assignableRoles,
+      ...(normalizedSelectedRole === "TELLER" ? ["TELLER"] : []),
+      ...(!assignableRoles.includes(currentTargetNormRole) ? [currentTargetNormRole] : [])
+    ])
+  );
 
   const executeSave = async () => {
     setProfileError(null);
@@ -156,8 +203,8 @@ export default function EditEmployeeDialog({
         email: normalizedEmail,
         phone,
         role,
-        operational_profile: normalizedProf ?? undefined,
-        operationalProfile: normalizedProf ?? undefined,
+        operational_profile: (normalizedProf ?? null) as any,
+        operationalProfile: (normalizedProf ?? null) as any,
         position,
         branchId,
         departmentId,
@@ -250,22 +297,36 @@ export default function EditEmployeeDialog({
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Rôle Système</label>
-                <select required value={role} onChange={e => handleRoleChange(e.target.value as Role)} className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-200">
-                  <option value="OWNER">OWNER — Propriétaire</option>
-                  <option value="ADMIN">ADMIN — Administrateur</option>
-                  <option value="MANAGER">MANAGER — Gérant de Succursale</option>
-                  <option value="SUPERVISOR">SUPERVISOR — Superviseur</option>
-                  <option value="ACCOUNTANT">ACCOUNTANT — Comptable</option>
-                  <option value="MASTER_HEAD_TELLER">MASTER_HEAD_TELLER — Chef Caissier Principal</option>
-                  <option value="HEAD_TELLER">HEAD_TELLER — Chef Caissier</option>
-                  <option value="SENIOR_TELLER">SENIOR_TELLER — Caissier Senior</option>
-                  <option value="JUNIOR_TELLER">JUNIOR_TELLER — Caissier Junior</option>
-                  {normalizedSelectedRole === "TELLER" && (
-                    <option value="TELLER">TELLER — Caissier (Hérité)</option>
-                  )}
-                  <option value="AUDITOR">AUDITOR — Auditeur</option>
-                  <option value="EMPLOYEE">EMPLOYEE — Employé Commercial</option>
+                <select
+                  required
+                  value={role}
+                  disabled={!canActorChangeTargetRole}
+                  onChange={e => handleRoleChange(e.target.value as Role)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-200 disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {selectableRoles.map((r) => (
+                    <option
+                      key={r}
+                      value={r}
+                      disabled={Boolean(currentRole) && !assignableRoles.includes(r)}
+                    >
+                      {ROLE_LABELS[r] || r}
+                    </option>
+                  ))}
                 </select>
+                {!canActorChangeTargetRole && (
+                  <p className="mt-1 text-[10px] text-amber-400">
+                    Votre rôle ({currentRole}) ne permet pas de modifier un compte de rang supérieur ou protégé ({currentTargetNormRole}).
+                  </p>
+                )}
+                {isRoleModified && (
+                  <p className="mt-1.5 flex items-start gap-1.5 text-[10px] text-cyan-300/90 leading-relaxed">
+                    <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-cyan-400" />
+                    <span>
+                      Le changement de rôle recalculera les permissions, mettra à jour les Custom Claims, nettoiera les profils/caisses incompatibles et remplacera toute invitation en attente par une version synchronisée.
+                    </span>
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">

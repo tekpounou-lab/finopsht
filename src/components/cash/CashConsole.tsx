@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
-import { CashTill, BranchSafe, TillSession, InternalTransfer, CurrencyCode } from "../../types/cashManagement";
+import {
+  CashTill,
+  BranchSafe,
+  TillSession,
+  InternalTransfer,
+  CurrencyCode,
+  TillOperationalContext
+} from "../../types/cashManagement";
 import { CashManagementRepository } from "../../repositories/CashManagementRepository";
 import { TillSessionModal } from "./TillSessionModal";
 import { InternalTransferDialog } from "./InternalTransferDialog";
@@ -11,6 +18,8 @@ import { CashSettlementsPanel } from "./CashSettlementsPanel";
 import { FundSafeModal } from "./FundSafeModal";
 import { TellerTransactionModal } from "./TellerTransactionModal";
 import { TransferPayoutDialog } from "./TransferPayoutDialog";
+import CreateTransactionDialog from "../ledger/CreateTransactionDialog";
+import { TellerTransactionEngine } from "../../domains/cash/services/TellerTransactionEngine";
 import { EmployeeCashEligibilityService } from "../../domains/cash/services/EmployeeCashEligibilityService";
 import { seedTestTransfer } from "../../utils/seedTransfers";
 import {
@@ -44,7 +53,8 @@ import {
   Edit3,
   PauseCircle,
   PlayCircle,
-  Trash2
+  Trash2,
+  FileText
 } from "lucide-react";
 import { toast } from "sonner";
 import { Employee } from "../../types";
@@ -62,15 +72,26 @@ import { isFirestoreQuotaExhausted } from "../../utils/resilientFirestore";
 interface CashConsoleProps {
   businessId: string;
   branchId?: string;
-  currentUser: { id: string; name: string; role: string; branch_id?: string; branchId?: string };
+  currentUser: {
+    id: string;
+    name: string;
+    role: string;
+    email?: string;
+    branch_id?: string;
+    branchId?: string;
+  };
   employees?: Employee[];
+  branches?: Branch[];
+  departments?: Department[];
 }
 
 export const CashConsole: React.FC<CashConsoleProps> = ({
   businessId,
   branchId = "",
   currentUser,
-  employees = []
+  employees = [],
+  branches = [],
+  departments = []
 }) => {
   const [activeTab, setActiveTab] = useState<"OPERATIONS" | "SETTLEMENTS" | "CHART_OF_ACCOUNTS" | "TRANSACTION_TYPES" | "EXCHANGE_RATES">("OPERATIONS");
   const [tills, setTills] = useState<CashTill[]>([]);
@@ -115,34 +136,83 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     !isBranchTeller &&
     normalizedUserRole !== "MASTER_HEAD_TELLER";
 
-  // Individual till operation (open session, counter transactions, payout) is strictly reserved
-  // for an eligible TELLER explicitly assigned to that specific till. OWNER / MANAGER supervise only.
-  const canOperateSpecificTill = useCallback(
+  // Company employees, branches and departments for till & safe assignment/filtering
+  const [companyEmployees, setCompanyEmployees] = useState<Employee[]>(employees);
+  const [companyBranches, setCompanyBranches] = useState<Branch[]>(branches);
+  const [companyDepartments, setCompanyDepartments] = useState<Department[]>(departments);
+
+  // Resolve actor employee identity across both props and fetched tenant employees
+  const actorLinkedEmployeeIds = useMemo(() => {
+    const ids = new Set<string>();
+    const rawUserId = String(currentUser?.id || "").trim();
+    const normalizedEmail = String(currentUser?.email || "").trim().toLowerCase();
+    if (rawUserId) ids.add(rawUserId);
+
+    const pool = [...companyEmployees, ...employees];
+    let hasInactiveRecord = false;
+    let hasIncompatibleProfile = false;
+
+    for (const e of pool) {
+      if (!e) continue;
+      const empEmail = String(e.email || "").trim().toLowerCase();
+      const matchesActor =
+        (rawUserId &&
+          (e.id === rawUserId ||
+            e.firebase_uid === rawUserId ||
+            e.uid === rawUserId ||
+            (e as any).user_id === rawUserId)) ||
+        (normalizedEmail && empEmail && empEmail === normalizedEmail);
+
+      if (matchesActor) {
+        const empStatus = String(e.status || "ACTIVE").trim().toUpperCase();
+        if (["INACTIVE", "SUSPENDED", "TERMINATED", "ARCHIVED"].includes(empStatus)) {
+          hasInactiveRecord = true;
+        }
+        const opProfile = String((e as any).operational_profile || (e as any).operationalProfile || "")
+          .trim()
+          .toLowerCase();
+        if (opProfile && opProfile !== "teller") {
+          hasIncompatibleProfile = true;
+        }
+        if (e.id) ids.add(e.id);
+        if (e.firebase_uid) ids.add(e.firebase_uid);
+        if (e.uid) ids.add(e.uid);
+        if ((e as any).user_id) ids.add(String((e as any).user_id));
+      }
+    }
+
+    return {
+      ids,
+      hasInactiveRecord,
+      hasIncompatibleProfile
+    };
+  }, [companyEmployees, employees, currentUser?.id, currentUser?.email]);
+
+  const isAssignedTellerForTill = useCallback(
     (till: CashTill): boolean => {
       if (!canOperateCash) return false;
-      if (till.status === "LOCKED") return false;
+      if (actorLinkedEmployeeIds.hasInactiveRecord || actorLinkedEmployeeIds.hasIncompatibleProfile) {
+        return false;
+      }
       const tillBranch = (till.branch_id || (till as any).branchId || "").trim();
       if (isBranchTeller && (!actorBranchId || tillBranch !== actorBranchId)) {
         return false;
       }
       const assignedId = String(till.assigned_teller_id || "").trim();
       if (!assignedId) return false;
-
-      const linkedEmpIds = new Set<string>();
-      if (currentUser?.id) linkedEmpIds.add(currentUser.id);
-      employees.forEach((e) => {
-        if (
-          currentUser?.id &&
-          (e.id === currentUser.id || e.firebase_uid === currentUser.id || e.uid === currentUser.id)
-        ) {
-          linkedEmpIds.add(e.id);
-          if (e.firebase_uid) linkedEmpIds.add(e.firebase_uid);
-          if (e.uid) linkedEmpIds.add(e.uid);
-        }
-      });
-      return linkedEmpIds.has(assignedId);
+      return actorLinkedEmployeeIds.ids.has(assignedId);
     },
-    [canOperateCash, isBranchTeller, actorBranchId, currentUser?.id, employees]
+    [canOperateCash, actorLinkedEmployeeIds, isBranchTeller, actorBranchId]
+  );
+
+  // Individual till operation (open session, counter transactions, payout) is strictly reserved
+  // for an eligible active TELLER explicitly assigned to that specific till. OWNER / MANAGER supervise only.
+  const canOperateSpecificTill = useCallback(
+    (till: CashTill): boolean => {
+      if (till.status === "LOCKED") return false;
+      return isAssignedTellerForTill(till);
+    },
+    [isAssignedTellerForTill]
   );
 
   // Supervisors (OWNER, MANAGER, HEAD_TELLER, MASTER_HEAD_TELLER) may perform oversight closure
@@ -159,11 +229,6 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     },
     [canManageTills, hasMissingTellerBranch, isBranchTeller, normalizedUserRole, actorBranchId]
   );
-
-  // Company employees, branches and departments for till & safe assignment/filtering
-  const [companyEmployees, setCompanyEmployees] = useState<Employee[]>(employees);
-  const [companyBranches, setCompanyBranches] = useState<Branch[]>([]);
-  const [companyDepartments, setCompanyDepartments] = useState<Department[]>([]);
 
   // Organizational and Status Filters for Caisses & Coffres
   const [cashSubView, setCashSubView] = useState<"TILLS" | "SAFES" | "ALL">("TILLS");
@@ -324,11 +389,42 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   // Modals state
   const [selectedTillForSession, setSelectedTillForSession] = useState<CashTill | null>(null);
   const [selectedTillForTransaction, setSelectedTillForTransaction] = useState<CashTill | null>(null);
+  const [unifiedTxTill, setUnifiedTxTill] = useState<CashTill | null>(null);
+  const [cashierContext, setCashierContext] = useState<TillOperationalContext | null>(null);
+  const [cashierContextLoading, setCashierContextLoading] = useState(false);
+  const [cashierContextError, setCashierContextError] = useState<string | null>(null);
   const [isTransferDialogOpen, setIsTransferDialogOpen] = useState(false);
   const [isFundSafeOpen, setIsFundSafeOpen] = useState(false);
   const [preselectedSafeForFunding, setPreselectedSafeForFunding] = useState<BranchSafe | null>(null);
   const [isTransferPayoutOpen, setIsTransferPayoutOpen] = useState(false);
   const [selectedTillForPayout, setSelectedTillForPayout] = useState<CashTill | null>(null);
+
+  const openUnifiedTransactionModal = useCallback(
+    async (till: CashTill) => {
+      setUnifiedTxTill(till);
+      setCashierContext(null);
+      setCashierContextError(null);
+      setCashierContextLoading(true);
+      try {
+        const ctx = await TellerTransactionEngine.fetchTillOperationalContext(till.id, businessId);
+        setCashierContext(ctx);
+      } catch (err: any) {
+        console.error("[CashConsole] Failed to load till operational context:", err);
+        setCashierContextError(
+          err?.message || "Impossible de charger le contexte opérationnel vérifié de la caisse."
+        );
+      } finally {
+        setCashierContextLoading(false);
+      }
+    },
+    [businessId]
+  );
+
+  const retryCashierContext = useCallback(() => {
+    if (unifiedTxTill) {
+      void openUnifiedTransactionModal(unifiedTxTill);
+    }
+  }, [unifiedTxTill, openUnifiedTransactionModal]);
 
   // Reassignment state
   const [reassigningTill, setReassigningTill] = useState<CashTill | null>(null);
@@ -1707,20 +1803,29 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                               </div>
 
                               {(() => {
-                                const pendingReservedCents = transfers
-                                  .filter(
-                                    (tr) =>
-                                      tr &&
-                                      (!tr.source_type || tr.source_type === "TILL") &&
-                                      tr.source_id === till.id &&
-                                      tr.currency === till.currency &&
-                                      (tr.status === "PENDING_APPROVAL" || (tr.status as string) === "PENDING")
-                                  )
-                                  .reduce((sum, tr) => sum + Math.round(Number(tr.amount_cents || 0)), 0);
+                                const pendingOutgoingTransfers = transfers.filter(
+                                  (tr) =>
+                                    tr &&
+                                    (!tr.source_type || tr.source_type === "TILL") &&
+                                    tr.source_id === till.id &&
+                                    tr.currency === till.currency &&
+                                    (tr.status === "PENDING_APPROVAL" || (tr.status as string) === "PENDING")
+                                );
+                                const pendingReservedCents = pendingOutgoingTransfers.reduce(
+                                  (sum, tr) => sum + Math.round(Number(tr.amount_cents || 0)),
+                                  0
+                                );
                                 const availableCents = Math.max(0, (till.balance_cents || 0) - pendingReservedCents);
                                 return (
                                   <div className="bg-slate-900/80 p-3 rounded-lg border border-slate-800/80 space-y-1.5">
-                                    <div className="text-[10px] text-slate-500 font-semibold uppercase">Solde Agrégé Grand Livre</div>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="text-[10px] text-slate-500 font-semibold uppercase">Solde Agrégé Grand Livre</div>
+                                      {pendingOutgoingTransfers.length > 0 && (
+                                        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                          {pendingOutgoingTransfers.length} transfert(s) en attente
+                                        </span>
+                                      )}
+                                    </div>
                                     <div className="text-lg font-bold font-mono text-emerald-400">
                                       {(till.balance_cents / 100).toLocaleString()} {till.currency}
                                     </div>
@@ -1739,47 +1844,95 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                               })()}
 
                               {canOperateSpecificTill(till) ? (
-                                <div className="pt-2 flex flex-col sm:flex-row gap-2">
-                                  {isOpen && (
-                                    <div className="flex-1 flex flex-col gap-2">
+                                <div className="pt-2 space-y-2">
+                                  {isOpen ? (
+                                    <>
+                                      <div className="flex flex-col sm:flex-row gap-2">
+                                        <button
+                                          onClick={() => openUnifiedTransactionModal(till)}
+                                          className="flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                                          data-testid={`btn-new-till-tx-${till.id}`}
+                                        >
+                                          <Coins className="w-3.5 h-3.5" />
+                                          <span>Nouvelle transaction</span>
+                                        </button>
+                                        <button
+                                          onClick={() => {
+                                            setSelectedTillForPayout(till);
+                                            setIsTransferPayoutOpen(true);
+                                          }}
+                                          className="flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                                        >
+                                          <Banknote className="w-3.5 h-3.5" />
+                                          <span>Payer Transfert</span>
+                                        </button>
+                                      </div>
+                                      <div className="flex flex-col sm:flex-row gap-2">
+                                        <button
+                                          onClick={() => setSelectedTillForTransaction(till)}
+                                          className="flex-1 py-2 px-3 rounded-lg text-xs font-medium bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                        >
+                                          <FileText className="w-3.5 h-3.5" />
+                                          <span>Relevé & Historique</span>
+                                        </button>
+                                        <button
+                                          onClick={() => setSelectedTillForSession(till)}
+                                          className="flex-1 py-2 px-3 rounded-lg text-xs font-medium transition flex items-center justify-center gap-1.5 border cursor-pointer bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30"
+                                        >
+                                          <Lock className="w-3.5 h-3.5" />
+                                          <span>Contrôle & Clôture</span>
+                                        </button>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="flex flex-col sm:flex-row gap-2">
+                                        <button
+                                          onClick={() => setSelectedTillForSession(till)}
+                                          className="flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                        >
+                                          <Unlock className="w-3.5 h-3.5" />
+                                          <span>Ouvrir une Session</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled
+                                          title="Ouvrez une session de caisse active avant d'enregistrer une transaction."
+                                          className="flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-500 border border-slate-700/80 cursor-not-allowed flex items-center justify-center gap-1.5"
+                                        >
+                                          <Coins className="w-3.5 h-3.5" />
+                                          <span>Nouvelle transaction</span>
+                                        </button>
+                                      </div>
                                       <button
                                         onClick={() => setSelectedTillForTransaction(till)}
-                                        className="w-full py-2 px-3 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                                        className="w-full py-1.5 px-3 rounded-lg text-xs font-medium bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 transition flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        <Coins className="w-3.5 h-3.5" />
-                                        <span>Opérations Guichet</span>
+                                        <FileText className="w-3.5 h-3.5" />
+                                        <span>Relevé & Historique</span>
                                       </button>
-                                      <button
-                                        onClick={() => {
-                                          setSelectedTillForPayout(till);
-                                          setIsTransferPayoutOpen(true);
-                                        }}
-                                        className="w-full py-2 px-3 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
-                                      >
-                                        <Banknote className="w-3.5 h-3.5" />
-                                        <span>Payer Transfert</span>
-                                      </button>
-                                    </div>
+                                      <p className="text-[10px] text-amber-400/90 text-center">
+                                        Session fermée — ouvrez une session active pour saisir une transaction.
+                                      </p>
+                                    </>
                                   )}
+                                </div>
+                              ) : isAssignedTellerForTill(till) && till.status === "LOCKED" ? (
+                                <div className="pt-2 space-y-2">
                                   <button
-                                    onClick={() => setSelectedTillForSession(till)}
-                                    className={`${isOpen ? "flex-1" : "w-full"} py-2 px-3 rounded-lg text-xs font-medium transition flex items-center justify-center gap-2 border cursor-pointer ${
-                                      isOpen
-                                        ? "bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30"
-                                        : "bg-emerald-600 hover:bg-emerald-500 text-white border-transparent"
-                                    }`}
+                                    type="button"
+                                    disabled
+                                    className="w-full py-2 px-3 rounded-lg text-xs font-semibold bg-rose-950/40 text-rose-300/80 border border-rose-500/30 cursor-not-allowed flex items-center justify-center gap-1.5"
                                   >
-                                    {isOpen ? (
-                                      <>
-                                        <Lock className="w-3.5 h-3.5" />
-                                        <span>Contrôle & Clôture</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Unlock className="w-3.5 h-3.5" />
-                                        <span>Ouvrir une Session</span>
-                                      </>
-                                    )}
+                                    <Lock className="w-3.5 h-3.5" />
+                                    <span>Caisse suspendue — Transactions bloquées</span>
+                                  </button>
+                                  <button
+                                    onClick={() => setSelectedTillForTransaction(till)}
+                                    className="w-full py-1.5 px-3 rounded-lg text-xs font-medium bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                    <span>Relevé & Historique</span>
                                   </button>
                                 </div>
                               ) : canSuperviseCloseTill(till) ? (
@@ -1791,12 +1944,28 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                                     <Lock className="w-3.5 h-3.5" />
                                     <span>Contrôle & Clôture (Supervision)</span>
                                   </button>
+                                  <button
+                                    onClick={() => setSelectedTillForTransaction(till)}
+                                    className="w-full py-1.5 px-3 rounded-lg text-xs font-medium bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                    <span>Relevé & Historique</span>
+                                  </button>
                                 </div>
                               ) : (
-                                <div className="pt-2 text-[10px] text-slate-500 font-mono text-center border-t border-slate-800/60">
-                                  {canManageTills
-                                    ? "Supervision uniquement (ouverture réservée au caissier affecté)"
-                                    : "Consultation uniquement"}
+                                <div className="pt-2 space-y-2 border-t border-slate-800/60">
+                                  <button
+                                    onClick={() => setSelectedTillForTransaction(till)}
+                                    className="w-full py-1.5 px-3 rounded-lg text-xs font-medium bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                    <span>Relevé & Historique</span>
+                                  </button>
+                                  <div className="text-[10px] text-slate-500 font-mono text-center">
+                                    {canManageTills
+                                      ? "Supervision uniquement (ouverture et saisie réservées au caissier affecté)"
+                                      : "Consultation uniquement"}
+                                  </div>
                                 </div>
                               )}
                             </div>
@@ -2181,18 +2350,47 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
           </div>
 
           {/* MODALS */}
-          {selectedTillForSession && canOperateSpecificTill(selectedTillForSession) && (
-            <TillSessionModal
-              isOpen={Boolean(selectedTillForSession)}
-              onClose={() => setSelectedTillForSession(null)}
-              till={selectedTillForSession}
-              currentSession={sessions.find((s) => s.id === selectedTillForSession.active_session_id)}
-              currentUser={{ ...currentUser, branch_id: actorBranchId || currentUser.branch_id }}
-              onSessionUpdated={loadData}
+          {selectedTillForSession &&
+            (canOperateSpecificTill(selectedTillForSession) || canSuperviseCloseTill(selectedTillForSession)) && (
+              <TillSessionModal
+                isOpen={Boolean(selectedTillForSession)}
+                onClose={() => setSelectedTillForSession(null)}
+                till={selectedTillForSession}
+                currentSession={sessions.find((s) => s.id === selectedTillForSession.active_session_id)}
+                currentUser={{ ...currentUser, branch_id: actorBranchId || currentUser.branch_id }}
+                onSessionUpdated={loadData}
+              />
+            )}
+
+          {unifiedTxTill && (
+            <CreateTransactionDialog
+              isOpen={Boolean(unifiedTxTill)}
+              onClose={() => {
+                setUnifiedTxTill(null);
+                setCashierContext(null);
+                setCashierContextError(null);
+              }}
+              branches={companyBranches}
+              departments={companyDepartments}
+              employees={companyEmployees}
+              current_business_id={businessId}
+              onSave={async () => {
+                // Handled exclusively by postUnifiedCashierTransaction in CASHIER_TILL mode
+              }}
+              currentRole={currentUser.role}
+              currentOperationalProfile="teller"
+              mode="CASHIER_TILL"
+              cashierContext={cashierContext}
+              cashierContextLoading={cashierContextLoading}
+              cashierContextError={cashierContextError}
+              onRetryCashierContext={retryCashierContext}
+              onCashierTransactionSuccess={() => {
+                void loadData();
+              }}
             />
           )}
 
-          {selectedTillForTransaction && canOperateSpecificTill(selectedTillForTransaction) && (
+          {selectedTillForTransaction && (
             <TellerTransactionModal
               isOpen={Boolean(selectedTillForTransaction)}
               onClose={() => setSelectedTillForTransaction(null)}
@@ -2200,6 +2398,8 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               currentSession={sessions.find((s) => s.id === selectedTillForTransaction.active_session_id)}
               currentUser={{ ...currentUser, branch_id: actorBranchId || currentUser.branch_id }}
               onTransactionSuccess={loadData}
+              initialTab="STATEMENT"
+              statementOnly={true}
             />
           )}
 

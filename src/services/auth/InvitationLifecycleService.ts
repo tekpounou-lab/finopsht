@@ -15,6 +15,10 @@ import { EmployeeRepository } from "../../repositories/EmployeeRepository";
 import { EmployeeAuditService } from "../audit/EmployeeAuditService";
 import { extractRawOperationalProfileFromRecord } from "../../domains/rbac/operationalProfilePolicy";
 import { validateInviteRoleAssignment } from "../../domains/rbac/invitationRolePolicy";
+import { isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
+
+const QUOTA_EXCEEDED_FR_MESSAGE =
+  "Le quota journalier de lectures Firestore (offre gratuite) est atteint. Réessayez après la réinitialisation quotidienne (minuit heure du Pacifique) ou mettez à niveau le plan de votre base Firestore.";
 
 function generateSecureClientToken(): string {
   const bytes = new Uint8Array(24);
@@ -186,27 +190,37 @@ export const InvitationLifecycleService = {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
-    await runTransaction(db, async (transaction) => {
-      const snap = await transaction.get(invRef);
-      if (!snap.exists()) throw new Error("Invitation introuvable.");
+    try {
+      await runTransaction(db, async (transaction) => {
+        const snap = await transaction.get(invRef);
+        if (!snap.exists()) throw new Error("Invitation introuvable.");
 
-      beforeState = snap.data() as Invitation;
-      const updates: Partial<Invitation> = {
-        token,
-        status: "PENDING",
-        invitedAt: new Date().toISOString(),
-        expiresAt: expiresAt.toISOString()
-      };
+        beforeState = snap.data() as Invitation;
+        const updates: Partial<Invitation> = {
+          token,
+          status: "PENDING",
+          invitedAt: new Date().toISOString(),
+          expiresAt: expiresAt.toISOString()
+        };
 
-      transaction.update(invRef, updates);
-      afterState = { ...beforeState, ...updates };
+        transaction.update(invRef, updates);
+        afterState = { ...beforeState, ...updates };
 
-      // Make sure the linked employee status is also INVITED
-      if (beforeState.employeeId) {
-        const empRef = doc(db, "employees", beforeState.employeeId);
-        transaction.update(empRef, { status: "INVITED" });
+        // Make sure the linked employee status is also INVITED
+        if (beforeState.employeeId) {
+          const empRef = doc(db, "employees", beforeState.employeeId);
+          transaction.update(empRef, { status: "INVITED" });
+        }
+      });
+    } catch (err: any) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        const quotaErr: any = new Error(QUOTA_EXCEEDED_FR_MESSAGE);
+        quotaErr.code = "resource-exhausted";
+        throw quotaErr;
       }
-    });
+      throw err;
+    }
 
     if (beforeState && afterState) {
       await EmployeeAuditService.logTransition({
@@ -235,21 +249,31 @@ export const InvitationLifecycleService = {
     const invRef = doc(db, "invitations", invitationId);
     let beforeState: Invitation | null = null;
 
-    await runTransaction(db, async (transaction) => {
-      const snap = await transaction.get(invRef);
-      if (!snap.exists()) throw new Error("Invitation introuvable.");
+    try {
+      await runTransaction(db, async (transaction) => {
+        const snap = await transaction.get(invRef);
+        if (!snap.exists()) throw new Error("Invitation introuvable.");
 
-      beforeState = snap.data() as Invitation;
-      transaction.update(invRef, {
-        status: "REVOKED",
-        updatedAt: new Date().toISOString()
+        beforeState = snap.data() as Invitation;
+        transaction.update(invRef, {
+          status: "REVOKED",
+          updatedAt: new Date().toISOString()
+        });
+
+        if (beforeState.employeeId) {
+          const empRef = doc(db, "employees", beforeState.employeeId);
+          transaction.update(empRef, { status: "DRAFT" }); // revert back to draft
+        }
       });
-
-      if (beforeState.employeeId) {
-        const empRef = doc(db, "employees", beforeState.employeeId);
-        transaction.update(empRef, { status: "DRAFT" }); // revert back to draft
+    } catch (err: any) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        const quotaErr: any = new Error(QUOTA_EXCEEDED_FR_MESSAGE);
+        quotaErr.code = "resource-exhausted";
+        throw quotaErr;
       }
-    });
+      throw err;
+    }
 
     if (beforeState) {
       await EmployeeAuditService.logTransition({

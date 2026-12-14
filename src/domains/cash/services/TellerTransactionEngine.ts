@@ -4,8 +4,12 @@ import {
   TellerTransaction,
   TellerTransactionType,
   CashTill,
-  CurrencyCode
+  CurrencyCode,
+  TillOperationalContext,
+  UnifiedCashierTransactionResult
 } from "../../../types/cashManagement";
+import { safeFetchJson } from "../../../utils/safeFetch";
+import { clearResilientCache } from "../../../utils/resilientFirestore";
 import { CurrencyRateRepository, RateTypology, getHaitiDateString } from "../../../repositories/CurrencyRateRepository";
 import { LedgerRepository } from "../../../repositories/LedgerRepository";
 import { CashManagementRepository } from "../../../repositories/CashManagementRepository";
@@ -602,6 +606,100 @@ export class TellerTransactionEngine {
       ledgerTransaction: res.ledgerTransactions[0],
       ledgerTransactions: res.ledgerTransactions,
       till: updatedTill
+    };
+  }
+
+  /**
+   * Fetches the authoritative server-verified operational context for a physical till
+   * (role, operational_profile, active session, available balance, allowed catalog & accounting preview).
+   */
+  public static async fetchTillOperationalContext(
+    tillId: string,
+    businessId: string
+  ): Promise<TillOperationalContext> {
+    if (!tillId) {
+      throw new FinopsException("MISSING_TILL_ID", "L'identifiant de la caisse est requis.");
+    }
+    const qs = businessId ? `?businessId=${encodeURIComponent(businessId)}` : "";
+    const resp = await safeFetchJson<{ success: boolean; context: TillOperationalContext }>(
+      `/api/cash/tills/${encodeURIComponent(tillId)}/operational-context${qs}`,
+      { method: "GET" }
+    );
+    if (!resp?.context) {
+      throw new FinopsException(
+        "TILL_OPERATIONAL_CONTEXT_FAILED",
+        "Réponse invalide lors du chargement du contexte opérationnel de caisse."
+      );
+    }
+    return resp.context;
+  }
+
+  /**
+   * Executes a unified operational cashier transaction via the authoritative backend engine
+   * (POST /api/cash/teller-transactions). Never sends client-edited debit/credit accounts;
+   * all accounting legs, session validation, balance checks, GL entry, and audit trail are server-owned.
+   */
+  public static async postUnifiedCashierTransaction(params: {
+    businessId: string;
+    branchId: string;
+    tillId: string;
+    sessionId: string;
+    transactionTypeId: string;
+    transactionTypeCode: string;
+    amountCents: number;
+    currency: CurrencyCode;
+    description: string;
+    businessReference?: string;
+    departmentId?: string;
+    customerName?: string;
+    exchangeRate?: number;
+    idempotencyKey: string;
+  }): Promise<UnifiedCashierTransactionResult> {
+    if (!params.idempotencyKey || !params.idempotencyKey.trim()) {
+      throw new FinopsException("MISSING_IDEMPOTENCY_KEY", "Clé d'idempotence requise.");
+    }
+
+    const resp = await safeFetchJson<{ success: boolean } & UnifiedCashierTransactionResult>(
+      "/api/cash/teller-transactions",
+      {
+        method: "POST",
+        headers: {
+          "x-idempotency-key": params.idempotencyKey.trim()
+        },
+        body: JSON.stringify({
+          businessId: params.businessId,
+          branchId: params.branchId,
+          tillId: params.tillId,
+          sessionId: params.sessionId,
+          transactionTypeId: params.transactionTypeId,
+          transactionTypeCode: params.transactionTypeCode,
+          amountCents: params.amountCents,
+          currency: params.currency,
+          description: params.description,
+          businessReference: params.businessReference,
+          ...(params.departmentId ? { departmentId: params.departmentId } : {}),
+          ...(params.customerName ? { customerName: params.customerName } : {}),
+          ...(params.exchangeRate !== undefined ? { exchangeRate: params.exchangeRate } : {})
+        })
+      }
+    );
+
+    clearResilientCache(params.businessId || "cash_tills");
+    return {
+      replayed: Boolean(resp.replayed),
+      transactionId: resp.transactionId,
+      ledgerTransactionId: resp.ledgerTransactionId,
+      newBalanceCents: resp.newBalanceCents,
+      availableBalanceCents: resp.availableBalanceCents,
+      debitAccountCode: resp.debitAccountCode,
+      creditAccountCode: resp.creditAccountCode,
+      flowBehavior: resp.flowBehavior,
+      currency: resp.currency,
+      sessionId: resp.sessionId,
+      transactionTypeCode: resp.transactionTypeCode,
+      transactionTypeName: resp.transactionTypeName,
+      businessReference: resp.businessReference,
+      postedAt: resp.postedAt
     };
   }
 }

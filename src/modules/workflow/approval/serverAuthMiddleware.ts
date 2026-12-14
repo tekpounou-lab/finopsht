@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { getAdminAuth, getAdminFirestore } from "../../../lib/firebaseAdmin";
+import { classifyFirebaseBackendError } from "../../../lib/firebaseErrorClassifier";
 import { isServerSuperAdminEmail as isSuperAdminEmail } from "../../../config/superadminConstants";
 
 export interface AuthenticatedUser {
@@ -55,31 +56,27 @@ export function isInvalidTenantId(rawBizId: unknown): boolean {
   return INVALID_TENANT_IDS.has(normalized);
 }
 
-const ADMIN_CONFIG_ERROR_CODES = [
-  "FIREBASE_ADMIN_NOT_CONFIGURED",
-  "FIREBASE_ADMIN_INCOMPLETE_ENV",
-  "FIREBASE_ADMIN_INVALID_KEY_FORMAT",
-  "FIREBASE_ADMIN_INVALID_SERVICE_ACCOUNT_KEY",
-  "FIREBASE_ADMIN_PROJECT_MISMATCH",
-  "ADC_INITIALIZATION_FAILED"
-] as const;
-
 function mapTokenErrorToResponse(err: any, res: Response) {
   const errMsg = typeof err?.message === "string" ? err.message : "";
-  const matchedAdminCode = ADMIN_CONFIG_ERROR_CODES.find((code) => errMsg.includes(code));
+  const classified = classifyFirebaseBackendError(err);
+
   if (
-    matchedAdminCode ||
-    err?.code === "app/no-app" ||
-    err?.code === "app/invalid-credential" ||
-    errMsg.includes("Could not load the default credentials") ||
-    errMsg.includes("DECODER routines")
+    classified.isInfrastructureError &&
+    (classified.category === "WIF_FAILURE" ||
+      classified.category === "CREDENTIALS_UNAVAILABLE" ||
+      classified.category === "FIREBASE_ADMIN_INIT_ERROR" ||
+      classified.category === "NETWORK_ERROR" ||
+      classified.category === "PERMISSION_DENIED" ||
+      classified.category === "RESOURCE_EXHAUSTED")
   ) {
-    const code = matchedAdminCode || "ADMIN_AUTH_UNAVAILABLE";
-    console.error(`[ServerAuth] Firebase Admin unavailable (${code})`);
+    console.error(
+      `[ServerAuth] Firebase Admin unavailable category=${classified.category} code=${classified.code} detail=${classified.sanitizedLogDetail}`
+    );
     return res.status(503).json({
       error: "ADMIN_AUTH_UNAVAILABLE",
-      code,
-      message: "Server authentication service is temporarily unavailable."
+      code: classified.code,
+      category: classified.category,
+      message: classified.message
     });
   }
 
@@ -100,6 +97,24 @@ function mapTokenErrorToResponse(err: any, res: Response) {
   return res.status(401).json({
     error: "INVALID_TOKEN",
     message: "Firebase ID token verification failed."
+  });
+}
+
+function respondAuthVerificationUnavailable(context: string, dbErr: unknown, res: Response) {
+  const classified = classifyFirebaseBackendError(dbErr);
+  const diagnosticCode =
+    classified.category === "UNKNOWN_ERROR" ? "AUTH_VERIFICATION_UNAVAILABLE" : classified.code;
+  console.error(
+    `[AuthMiddleware] ${context} failed category=${classified.category} code=${diagnosticCode} detail=${classified.sanitizedLogDetail}`
+  );
+  return res.status(503).json({
+    error: "AUTH_VERIFICATION_UNAVAILABLE",
+    code: diagnosticCode,
+    category: classified.category,
+    message:
+      classified.category === "UNKNOWN_ERROR"
+        ? "Unable to verify user authorization state against Firestore."
+        : classified.message
   });
 }
 
@@ -271,14 +286,7 @@ export async function authenticateIdentityOnly(
         docBranchId = docBranchSnake || docBranchCamel || "";
       }
     } catch (dbErr: any) {
-      const code = dbErr?.code !== undefined ? `code=${dbErr.code} ` : "";
-      console.error(
-        `[AuthMiddleware] Identity-only Firestore verification failed (${code}${String(dbErr?.message || "unknown").slice(0, 200)})`
-      );
-      return res.status(503).json({
-        error: "AUTH_VERIFICATION_UNAVAILABLE",
-        message: "Unable to verify user authorization state against Firestore."
-      });
+      return respondAuthVerificationUnavailable("Identity-only Firestore verification", dbErr, res);
     }
 
     if (claimBranchId && docBranchId && claimBranchId !== docBranchId) {
@@ -485,14 +493,7 @@ export async function authenticateToken(
         docBranchId = docBranchSnake || docBranchCamel || "";
       }
     } catch (dbErr: any) {
-      const code = dbErr?.code !== undefined ? `code=${dbErr.code} ` : "";
-      console.error(
-        `[AuthMiddleware] Firestore verification failed (${code}${String(dbErr?.message || "unknown").slice(0, 200)})`
-      );
-      return res.status(503).json({
-        error: "AUTH_VERIFICATION_UNAVAILABLE",
-        message: "Unable to verify user authorization state against Firestore."
-      });
+      return respondAuthVerificationUnavailable("Firestore user verification", dbErr, res);
     }
 
     if (claimBranchId && docBranchId && claimBranchId !== docBranchId) {
@@ -571,11 +572,8 @@ export async function authenticateToken(
             message: "Unprovisioned synthetic tenant identifier rejected."
           });
         }
-      } catch (_bizErr) {
-        return res.status(503).json({
-          error: "AUTH_VERIFICATION_UNAVAILABLE",
-          message: "Unable to verify tenant status against Firestore."
-        });
+      } catch (bizErr) {
+        return respondAuthVerificationUnavailable("Tenant status verification", bizErr, res);
       }
     }
 
@@ -626,11 +624,8 @@ export async function authenticateToken(
             empBranchId = ebSnake || ebCamel || "";
           }
         }
-      } catch (_empErr) {
-        return res.status(503).json({
-          error: "AUTH_VERIFICATION_UNAVAILABLE",
-          message: "Unable to verify employee branch binding against Firestore."
-        });
+      } catch (empErr) {
+        return respondAuthVerificationUnavailable("Employee branch binding verification", empErr, res);
       }
     }
 

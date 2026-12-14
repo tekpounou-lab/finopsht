@@ -40,6 +40,8 @@ interface TellerTransactionModalProps {
   currentSession?: TillSession;
   currentUser: { id: string; name: string; role: string; branch_id?: string; branchId?: string };
   onTransactionSuccess: () => void;
+  initialTab?: "TRANSACTION" | "STATEMENT";
+  statementOnly?: boolean;
 }
 
 export const TellerTransactionModal: React.FC<TellerTransactionModalProps> = ({
@@ -48,10 +50,20 @@ export const TellerTransactionModal: React.FC<TellerTransactionModalProps> = ({
   till,
   currentSession,
   currentUser,
-  onTransactionSuccess
+  onTransactionSuccess,
+  initialTab = "TRANSACTION",
+  statementOnly = false
 }) => {
-  const [activeTab, setActiveTab] = useState<"TRANSACTION" | "STATEMENT">("TRANSACTION");
+  const [activeTab, setActiveTab] = useState<"TRANSACTION" | "STATEMENT">(
+    statementOnly ? "STATEMENT" : initialTab
+  );
   const [txType, setTxType] = useState<"ENCAISSEMENT" | "DECAISSEMENT" | "FX">("ENCAISSEMENT");
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(statementOnly ? "STATEMENT" : initialTab);
+    }
+  }, [isOpen, initialTab, statementOnly]);
 
   // Form State
   const [amountStr, setAmountStr] = useState("");
@@ -348,7 +360,9 @@ export const TellerTransactionModal: React.FC<TellerTransactionModalProps> = ({
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-base sm:text-lg font-bold text-white">Guichet & Opérations de Caisse</h2>
+              <h2 className="text-base sm:text-lg font-bold text-white">
+                {statementOnly ? "Relevé & Historique de Caisse" : "Guichet & Opérations de Caisse"}
+              </h2>
               <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
                 {till.currency}
               </span>
@@ -357,7 +371,7 @@ export const TellerTransactionModal: React.FC<TellerTransactionModalProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Guichetier : <span className="text-slate-200 font-semibold">{currentUser.name}</span> • Session :{" "}
+              {statementOnly ? "Consultant" : "Guichetier"} : <span className="text-slate-200 font-semibold">{currentUser.name}</span> • Session :{" "}
               <span className="font-mono text-cyan-400">{currentSession ? currentSession.id.slice(0, 16) + "..." : "Aucune"}</span>
             </p>
           </div>
@@ -380,31 +394,33 @@ export const TellerTransactionModal: React.FC<TellerTransactionModalProps> = ({
         </div>
 
         {/* NAVIGATION TABS */}
-        <div className="flex items-center gap-2 border-b border-slate-800 pb-3 mb-4 shrink-0">
-          <button
-            onClick={() => setActiveTab("TRANSACTION")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-              activeTab === "TRANSACTION"
-                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
-                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
-            }`}
-          >
-            <Coins className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Nouvelle Transaction Guichet</span>
-          </button>
+        {!statementOnly && (
+          <div className="flex items-center gap-2 border-b border-slate-800 pb-3 mb-4 shrink-0">
+            <button
+              onClick={() => setActiveTab("TRANSACTION")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === "TRANSACTION"
+                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
+              }`}
+            >
+              <Coins className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Nouvelle Transaction Guichet</span>
+            </button>
 
-          <button
-            onClick={() => setActiveTab("STATEMENT")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-              activeTab === "STATEMENT"
-                ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/30"
-                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Relevé de Caisse & Mouvements</span>
-          </button>
-        </div>
+            <button
+              onClick={() => setActiveTab("STATEMENT")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === "STATEMENT"
+                  ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/30"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Relevé de Caisse & Mouvements</span>
+            </button>
+          </div>
+        )}
 
         {errorMessage && (
           <div className="mb-4 p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 text-xs flex items-center gap-2 shrink-0">
@@ -414,7 +430,7 @@ export const TellerTransactionModal: React.FC<TellerTransactionModalProps> = ({
         )}
 
         {/* TAB 1: NEW TRANSACTION */}
-        {activeTab === "TRANSACTION" ? (
+        {!statementOnly && activeTab === "TRANSACTION" ? (
           <form onSubmit={handleSubmit} className="space-y-4 overflow-y-auto pr-1 flex-1">
             {/* OPERATION TYPE SELECTOR */}
             <div>

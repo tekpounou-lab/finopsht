@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { useObservability } from "../../contexts/ObservabilityContext";
 import { Gauge, Layers, ShieldCheck, RefreshCw, PlayCircle, AlertTriangle, CheckCircle, Info } from "lucide-react";
-import { runTransaction, doc, collection, addDoc, getDocs, deleteDoc, serverTimestamp } from "firebase/firestore";
+import { runTransaction, doc, collection, query, limit, addDoc, getDocs, deleteDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "../../lib/firebase";
 import { MessageQueue, IdempotencyGuardian, OutboxMetricsTracker } from "../../modules/runtime/EnterpriseMessageQueue";
 import { EventBus } from "../../modules/runtime/EventBus";
@@ -165,7 +165,7 @@ export function OutboxMetricsDashboard() {
   const handleClearOutboxQueue = async () => {
     addLog("Pruning outbox simulated events from collection...");
     try {
-      const outboxCol = collection(db, "businesses", "biz_default", "event_outbox");
+      const outboxCol = query(collection(db, "businesses", "biz_default", "event_outbox"), limit(200));
       const snap = await getDocs(outboxCol);
       let count = 0;
       for (const docSnap of snap.docs) {

@@ -27,7 +27,8 @@ import {
 import { stripUndefinedFields } from "../domains/organization/services/orgResolutionShared";
 import {
   UserEmailSyncClient,
-  ChangeUserEmailClientResult
+  ChangeUserEmailClientResult,
+  ChangeUserIdentityRoleClientResult
 } from "../services/identity/UserEmailSyncClient";
 
 export class EmployeeRepository {
@@ -291,17 +292,22 @@ export class EmployeeRepository {
   }
 
   /**
-   * Updates an employee record and returns explicit server-side email/invitation synchronization details.
+   * Updates an employee record and returns explicit server-side identity, role, email,
+   * and versioned invitation synchronization details.
    */
   static async updateEmployeeWithEmailSync(
     employeeId: string,
     updates: Partial<Employee>,
     actor?: any
-  ): Promise<{ employee: Employee; emailSyncResult: ChangeUserEmailClientResult | null }> {
+  ): Promise<{
+    employee: Employee;
+    emailSyncResult: ChangeUserEmailClientResult | null;
+    identitySyncResult: ChangeUserIdentityRoleClientResult | null;
+  }> {
     const batch = writeBatch(db);
     const empRef = doc(db, "employees", employeeId);
 
-    // Fetch existing employee data to detect email change and validate role/profile compatibility
+    // Fetch existing employee data to detect identity/role/profile/org changes
     const existingSnap = await getDoc(empRef);
     const existingData = existingSnap.exists() ? (existingSnap.data() as Employee) : null;
 
@@ -312,15 +318,75 @@ export class EmployeeRepository {
       typeof updates.email === "string" ? updates.email.toLowerCase().trim() : "";
     const isEmailChanging = Boolean(incomingCleanEmail && incomingCleanEmail !== oldCleanEmail);
 
-    // 1. Server-authoritative email + Firebase Auth + invitation sync BEFORE non-email field updates
-    let emailSyncResult: ChangeUserEmailClientResult | null = null;
-    if (isEmailChanging) {
-      const targetUid =
-        String(existingData?.firebase_uid || (existingData as any)?.uid || "").trim() || undefined;
-      const businessId =
-        String(existingData?.business_id || (existingData as any)?.businessId || "").trim() ||
-        undefined;
+    const existingRole = normalizeRole(existingData?.role) || "";
+    const incomingRole = updates.role !== undefined ? normalizeRole(updates.role) || "" : "";
+    const isRoleChanging = Boolean(incomingRole && incomingRole !== existingRole);
 
+    const hasExplicitProfileKey =
+      "operational_profile" in updates || "operationalProfile" in (updates as any);
+    const updateProfileInfo = extractRawOperationalProfileFromRecord(updates);
+    if (hasExplicitProfileKey && updateProfileInfo.conflict) {
+      throw new Error(
+        "CONFLICTING_OPERATIONAL_PROFILE_FIELDS: Incohérence entre operational_profile et operationalProfile."
+      );
+    }
+    const existingProfileInfo = extractRawOperationalProfileFromRecord(existingData);
+    const oldProfileStr = String(existingProfileInfo.rawValue || "").trim().toLowerCase();
+    const newProfileStr = hasExplicitProfileKey
+      ? String(updateProfileInfo.rawValue || "").trim().toLowerCase()
+      : oldProfileStr;
+    const isProfileChanging = hasExplicitProfileKey && newProfileStr !== oldProfileStr;
+
+    const existingBranch = String(existingData?.branchId || existingData?.branch_id || "").trim();
+    const incomingBranch =
+      updates.branchId !== undefined
+        ? String(updates.branchId || "").trim()
+        : (updates as any).branch_id !== undefined
+          ? String((updates as any).branch_id || "").trim()
+          : "";
+    const isBranchChanging = Boolean(incomingBranch && incomingBranch !== existingBranch);
+
+    const existingDept = String(
+      existingData?.departmentId || existingData?.department_id || ""
+    ).trim();
+    const incomingDept =
+      updates.departmentId !== undefined
+        ? String(updates.departmentId || "").trim()
+        : (updates as any).department_id !== undefined
+          ? String((updates as any).department_id || "").trim()
+          : "";
+    const isDepartmentChanging = Boolean(incomingDept && incomingDept !== existingDept);
+
+    const isRoleOrStructureChanging =
+      isRoleChanging || isProfileChanging || isBranchChanging || isDepartmentChanging;
+
+    // 1. Server-authoritative identity/role/email/invitation sync BEFORE non-identity HR fields
+    let emailSyncResult: ChangeUserEmailClientResult | null = null;
+    let identitySyncResult: ChangeUserIdentityRoleClientResult | null = null;
+
+    const targetUid =
+      String(existingData?.firebase_uid || (existingData as any)?.uid || "").trim() || undefined;
+    const businessId =
+      String(existingData?.business_id || (existingData as any)?.businessId || "").trim() ||
+      undefined;
+
+    if (isRoleOrStructureChanging) {
+      identitySyncResult = await UserEmailSyncClient.changeUserIdentityAndRole({
+        targetUid,
+        employeeId,
+        businessId,
+        newEmail: isEmailChanging ? incomingCleanEmail : undefined,
+        newRole: isRoleChanging ? incomingRole : undefined,
+        hasOperationalProfileInput: hasExplicitProfileKey,
+        newOperationalProfile: hasExplicitProfileKey
+          ? (updateProfileInfo.rawValue as string | null) ?? null
+          : undefined,
+        newBranchId: isBranchChanging ? incomingBranch : undefined,
+        newDepartmentId: isDepartmentChanging ? incomingDept : undefined,
+        displayName: typeof updates.name === "string" ? updates.name : undefined,
+        position: typeof updates.position === "string" ? updates.position : undefined
+      });
+    } else if (isEmailChanging) {
       emailSyncResult = await UserEmailSyncClient.changeUserEmail({
         targetUid,
         employeeId,
@@ -330,11 +396,30 @@ export class EmployeeRepository {
     }
 
     const sanitizedClientUpdates: Record<string, any> = { ...updates };
-    if (isEmailChanging) {
-      // Email, normalizedEmail, and email_history were persisted atomically by the server
+    if (isEmailChanging || isRoleOrStructureChanging) {
+      // Identity fields persisted atomically on the server — never overwrite with stale client copies
       delete sanitizedClientUpdates.email;
       delete sanitizedClientUpdates.normalizedEmail;
       delete sanitizedClientUpdates.email_history;
+    }
+    if (isRoleOrStructureChanging) {
+      delete sanitizedClientUpdates.role;
+      delete sanitizedClientUpdates.operational_profile;
+      delete sanitizedClientUpdates.operationalProfile;
+      delete sanitizedClientUpdates.permissions;
+      delete sanitizedClientUpdates.identityVersion;
+      delete sanitizedClientUpdates.identitySyncState;
+      delete sanitizedClientUpdates.identitySyncError;
+      delete sanitizedClientUpdates.lastIdentitySyncAt;
+      delete sanitizedClientUpdates.lastOperationId;
+      if (isBranchChanging) {
+        delete sanitizedClientUpdates.branchId;
+        delete sanitizedClientUpdates.branch_id;
+      }
+      if (isDepartmentChanging) {
+        delete sanitizedClientUpdates.departmentId;
+        delete sanitizedClientUpdates.department_id;
+      }
     }
 
     const finalUpdates: any = {
@@ -343,21 +428,13 @@ export class EmployeeRepository {
     };
 
     const touchesRoleOrProfile =
-      updates.role !== undefined ||
-      "operational_profile" in updates ||
-      "operationalProfile" in (updates as any);
+      !isRoleOrStructureChanging &&
+      (updates.role !== undefined ||
+        "operational_profile" in updates ||
+        "operationalProfile" in (updates as any));
 
     if (touchesRoleOrProfile) {
-      const updateProfileInfo = extractRawOperationalProfileFromRecord(updates);
-      if (updateProfileInfo.conflict) {
-        throw new Error(
-          "CONFLICTING_OPERATIONAL_PROFILE_FIELDS: Incohérence entre operational_profile et operationalProfile."
-        );
-      }
       const effectiveRole = normalizeRole(updates.role ?? existingData?.role);
-      const hasExplicitProfileKey =
-        "operational_profile" in updates || "operationalProfile" in (updates as any);
-      const existingProfileInfo = extractRawOperationalProfileFromRecord(existingData);
       const rawTargetProfile = hasExplicitProfileKey
         ? updateProfileInfo.rawValue
         : existingProfileInfo.rawValue;
@@ -381,16 +458,20 @@ export class EmployeeRepository {
       }
     }
 
-    if (updates.branchId !== undefined) {
-      finalUpdates.branch_id = updates.branchId;
-    } else if ((updates as any).branch_id !== undefined) {
-      finalUpdates.branchId = (updates as any).branch_id;
+    if (!isBranchChanging) {
+      if (updates.branchId !== undefined) {
+        finalUpdates.branch_id = updates.branchId;
+      } else if ((updates as any).branch_id !== undefined) {
+        finalUpdates.branchId = (updates as any).branch_id;
+      }
     }
 
-    if (updates.departmentId !== undefined) {
-      finalUpdates.department_id = updates.departmentId;
-    } else if ((updates as any).department_id !== undefined) {
-      finalUpdates.departmentId = (updates as any).department_id;
+    if (!isDepartmentChanging) {
+      if (updates.departmentId !== undefined) {
+        finalUpdates.department_id = updates.departmentId;
+      } else if ((updates as any).department_id !== undefined) {
+        finalUpdates.departmentId = (updates as any).department_id;
+      }
     }
 
     const resolvedSalary = updates.baseSalary !== undefined 
@@ -514,7 +595,7 @@ export class EmployeeRepository {
       payload: { employeeId, updates }
     }));
 
-    return { employee: updatedEmp, emailSyncResult };
+    return { employee: updatedEmp, emailSyncResult, identitySyncResult };
   }
 
   static async listAll(businessId?: string): Promise<Employee[]> {

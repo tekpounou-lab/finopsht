@@ -2,6 +2,7 @@ import type { Firestore } from "firebase-admin/firestore";
 import { ForensicLog, PayrollCycle, PayrollRecord } from "../../types";
 import { FinopsException } from "../../modules/runtime/FinopsException";
 import { EventBus } from "../../modules/runtime/EventBus";
+import { ServerAttendanceService } from "../../domains/attendance/ServerAttendanceService";
 import { createPayrollJournalEntry } from "../accounting/PayrollJournalBuilder";
 import { computeHMACSignature, getForensicHMACSecretKey } from "../../utils/forensicSignature";
 import { hasPermission } from "../../permissions/role.permissions";
@@ -161,6 +162,7 @@ export async function sealPayrollCycleWithAdmin(
   });
 
   await batch.commit();
+  ServerAttendanceService.invalidateServerPayrollLockCache(businessId);
 
   EventBus.publish(
     EventBus.createEvent({

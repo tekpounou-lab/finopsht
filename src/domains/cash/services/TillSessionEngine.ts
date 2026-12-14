@@ -344,8 +344,28 @@ export class TillSessionEngine {
   }
 
   /**
+   * Narrow detector for AI Studio preview environments where Firebase Admin SDK credentials (WIF)
+   * are absent and the preview proxy intercepts HTTP 503 on Admin-protected routes.
+   * Never matches 401/403/404/429/500 or quota errors.
+   */
+  private static isPreviewAdminUnavailableError(err: unknown): boolean {
+    const msg = String((err as any)?.message || err || "");
+    if (!msg) return false;
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes("503 intercepté par le proxy d'aperçu") ||
+      lower.includes("non authentifié sur firestore admin") ||
+      lower.includes("auth_verification_unavailable") ||
+      lower.includes("admin_service_unavailable")
+    );
+  }
+
+  /**
    * Reconstructs the authoritative Till Statement via the server API with deterministic pagination (>1,000 rows),
    * independent display source filtering, America/Port-au-Prince dates, and optional period comparison.
+   * In preview environments lacking Firebase Admin SDK credentials (HTTP 503 intercepted by proxy),
+   * falls back strictly to tenant-scoped read-only Client Firestore reads (enforced by firestore.rules)
+   * using the identical deterministic `buildTillStatement` domain engine. Never silently returns 0.
    */
   public static async getTillStatement(
     tillId: string,
@@ -371,20 +391,54 @@ export class TillSessionEngine {
     if (options?.cursor) qs.set("cursor", options.cursor);
     if (options?.includePeriodComparison) qs.set("includePeriodComparison", "true");
 
-    const res = await safeFetchJson<{ success: boolean; statement: TillStatement; message?: string; code?: string }>(
-      `/api/cash/tills/${encodeURIComponent(tillId)}/statement${qs.toString() ? `?${qs.toString()}` : ""}`,
-      {
-        method: "GET",
-        headers: businessId ? { "x-business-id": businessId } : undefined
-      }
-    );
-    if (!res || res.success !== true || !res.statement) {
-      throw new FinopsException(
-        res?.code || "TILL_STATEMENT_CALCULATION_FAILED",
-        res?.message || "Impossible de récupérer le relevé de caisse autoritaire."
+    try {
+      const res = await safeFetchJson<{ success: boolean; statement: TillStatement; message?: string; code?: string }>(
+        `/api/cash/tills/${encodeURIComponent(tillId)}/statement${qs.toString() ? `?${qs.toString()}` : ""}`,
+        {
+          method: "GET",
+          headers: businessId ? { "x-business-id": businessId } : undefined
+        }
       );
+      if (!res || res.success !== true || !res.statement) {
+        throw new FinopsException(
+          res?.code || "TILL_STATEMENT_CALCULATION_FAILED",
+          res?.message || "Impossible de récupérer le relevé de caisse autoritaire."
+        );
+      }
+      return res.statement;
+    } catch (err: any) {
+      if (!this.isPreviewAdminUnavailableError(err)) {
+        throw err;
+      }
+
+      try {
+        const [{ CashManagementRepository }, { buildTillStatement }] = await Promise.all([
+          import("../../../repositories/CashManagementRepository"),
+          import("./TillStatementService")
+        ]);
+        const sources = await CashManagementRepository.getTillStatementSources(tillId, businessId);
+        return buildTillStatement({
+          till: sources.till,
+          ledgerTransactions: sources.ledgerTransactions,
+          tellerTransactions: sources.tellerTransactions,
+          internalTransfers: sources.internalTransfers,
+          sessions: sources.sessions,
+          startDate,
+          endDate,
+          sourceFilter: options?.sourceFilter,
+          page: options?.page,
+          pageSize: options?.pageSize,
+          cursor: options?.cursor,
+          includePeriodComparison: options?.includePeriodComparison
+        });
+      } catch (fallbackErr: any) {
+        if (fallbackErr instanceof FinopsException) throw fallbackErr;
+        throw new FinopsException(
+          "TILL_STATEMENT_CALCULATION_FAILED",
+          fallbackErr?.message || err?.message || "Impossible de récupérer le relevé de caisse."
+        );
+      }
     }
-    return res.statement;
   }
 }
 

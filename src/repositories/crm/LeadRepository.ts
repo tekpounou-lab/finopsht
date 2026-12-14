@@ -1,5 +1,6 @@
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, orderBy, onSnapshot } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, limit, getDocs, onSnapshot } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../../lib/firebase";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 import { Lead, LeadStatus } from "../../types/crm";
 
 export const LeadRepository = {
@@ -43,10 +44,11 @@ export const LeadRepository = {
   async listLeadsByBusiness(businessId: string, status?: LeadStatus): Promise<Lead[]> {
     const path = `businesses/${businessId}/leads`;
     try {
+      if (isFirestoreQuotaExhausted()) return [];
       const colRef = collection(db, "businesses", businessId, "leads");
-      let q = query(colRef);
+      let q = query(colRef, limit(500));
       if (status) {
-        q = query(colRef, where("status", "==", status));
+        q = query(colRef, where("status", "==", status), limit(500));
       }
       const snap = await getDocs(q);
       const leads: Lead[] = [];
@@ -55,19 +57,24 @@ export const LeadRepository = {
       });
       return leads.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     } catch (error) {
+      if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
       handleFirestoreError(error, OperationType.LIST, path);
       return [];
     }
   },
 
   /**
-   * Realtime subscription for leads in a business
+   * Realtime subscription for leads in a business (bounded)
    */
   subscribeToLeads(businessId: string, onUpdate: (leads: Lead[]) => void, onError?: (err: Error) => void) {
+    if (!businessId || isFirestoreQuotaExhausted()) {
+      return () => {};
+    }
     const path = `businesses/${businessId}/leads`;
     const colRef = collection(db, "businesses", businessId, "leads");
+    const q = query(colRef, limit(200));
     return onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const leads: Lead[] = [];
         snapshot.forEach((d) => {
@@ -77,6 +84,7 @@ export const LeadRepository = {
         onUpdate(leads);
       },
       (error) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
         handleFirestoreError(error, OperationType.GET, path);
         if (onError) onError(error as Error);
       }

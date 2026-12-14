@@ -1,10 +1,8 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import { Employee, LedgerTransaction, EmployeeContract, PayrollCycle, EmployeeSalesSummary } from "../../types";
 import { EmployeeSalesSummaryService } from "../../services/workforce/EmployeeSalesSummaryService";
 import { useBusinessContext } from "../../contexts/BusinessContext";
 import { Loader2, AlertCircle, X, ChevronDown, Calendar } from "lucide-react";
-import { collection, query, where, orderBy, getDocs } from "firebase/firestore";
-import { db } from "../../lib/firebase";
 
 interface Props {
   employees: Employee[];
@@ -21,10 +19,9 @@ export default function PerformanceAndCommissionsTab({
   activeCycle,
   language = "fr"
 }: Props) {
-  const { business } = useBusinessContext();
+  const { business, payrollCycles } = useBusinessContext();
   const [summaries, setSummaries] = useState<EmployeeSalesSummary[]>([]);
   const [loading, setLoading] = useState(true);
-  const [availableCycles, setAvailableCycles] = useState<PayrollCycle[]>([activeCycle]);
   const [selectedCycleId, setSelectedCycleId] = useState<string>(activeCycle.id);
   
   const [selectedSummary, setSelectedSummary] = useState<EmployeeSalesSummary | null>(null);
@@ -46,42 +43,39 @@ export default function PerformanceAndCommissionsTab({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [selectedSummary]);
 
-  // Fetch Historical Cycles
-  useEffect(() => {
-    async function fetchCycles() {
-      if (!business?.id) return;
-      try {
-        const q = query(
-          collection(db, "payroll_cycles"),
-          where("business_id", "==", business.id),
-          orderBy("start_date", "desc")
-        );
-        const snap = await getDocs(q);
-        const cycles = snap.docs
-          .map(d => ({ id: d.id, ...d.data() } as PayrollCycle))
-          .filter(c => !(c as any).deleted && (c as any).deleted !== "true");
-        
-        // Ensure activeCycle is in the list if it's a live un-persisted one
-        if (!cycles.find(c => c.id === activeCycle.id)) {
-          setAvailableCycles([activeCycle, ...cycles]);
-        } else {
-          setAvailableCycles(cycles);
-        }
-      } catch (err) {
-        console.warn("Could not fetch historical cycles", err);
-      }
+  // Reuse SSOT payrollCycles from BusinessContext (0 extra Firestore reads)
+  const availableCycles = useMemo(() => {
+    const filtered = (payrollCycles || [])
+      .filter((c: any) => !c.deleted && c.deleted !== "true")
+      .sort((a: any, b: any) =>
+        String(b.startDate || b.start_date || "").localeCompare(String(a.startDate || a.start_date || ""))
+      ) as PayrollCycle[];
+    if (!filtered.some((c) => c.id === activeCycle.id)) {
+      return [activeCycle, ...filtered];
     }
-    fetchCycles();
-  }, [business?.id, activeCycle]);
+    return filtered;
+  }, [payrollCycles, activeCycle]);
 
   const currentCycle = availableCycles.find(c => c.id === selectedCycleId) || activeCycle;
 
-  // Load Summaries
+  // Load Summaries with 1 batch query per cycle instead of N+1 getDoc + setDoc storm
   useEffect(() => {
+    let cancelled = false;
     async function loadSummaries() {
       if (!business?.id) return;
       setLoading(true);
       try {
+        const existingList = await EmployeeSalesSummaryService.getCycleSalesSummaries(
+          business.id,
+          currentCycle.id
+        );
+        if (cancelled) return;
+        const preloadedMap = new Map<string, EmployeeSalesSummary>();
+        for (const item of existingList) {
+          if (item.id) preloadedMap.set(item.id, item);
+          if (item.employee_id) preloadedMap.set(item.employee_id, item);
+        }
+
         const results = await Promise.all(
           employees.map(async (emp) => {
             const contract = employeeContracts.find(c => c.employeeId === emp.id && c.status === "active");
@@ -91,19 +85,25 @@ export default function PerformanceAndCommissionsTab({
               employee: emp,
               transactions: ledgerTransactions,
               contract,
-              activePlans: []
+              activePlans: [],
+              preloadedSummaries: preloadedMap,
+              persist: false,
             });
           })
         );
-        // Only show employees that have some activity or commission
-        setSummaries(results.filter(r => r.calculated_commission > 0 || r.gross_sales > 0));
+        if (!cancelled) {
+          setSummaries(results.filter(r => r.calculated_commission > 0 || r.gross_sales > 0));
+        }
       } catch (err) {
         console.error("Failed to load commissions:", err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     loadSummaries();
+    return () => {
+      cancelled = true;
+    };
   }, [business?.id, employees, ledgerTransactions, employeeContracts, currentCycle]);
 
   // Warning for late imports: un-commissioned transactions before current cycle start date

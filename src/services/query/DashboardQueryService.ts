@@ -1,7 +1,9 @@
-import { collection, query, where, getDocs } from "firebase/firestore";
+import { collection, query, where, getDocs, limit } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../../lib/firebase";
 import { PerformanceService } from "../performance/PerformanceService";
 import { isOperationalEmployee } from "../workforce/EmployeeEligibilityService";
+import { FirestoreReadTelemetry } from "../observability/FirestoreReadTelemetry";
+import { isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 
 export interface DashboardMetricsDTO {
   activeEmployeesCount: number;
@@ -17,18 +19,22 @@ interface CacheEntry {
 
 export class DashboardQueryService {
   private static cache = new Map<string, CacheEntry>();
-  private static TTL_MS = 15000; // 15s
+  private static inFlight = new Map<string, Promise<DashboardMetricsDTO>>();
+  private static TTL_MS = 60_000; // 60s
 
   public static invalidateCache(businessId?: string) {
     if (businessId) {
       this.cache.delete(businessId);
+      this.inFlight.delete(businessId);
     } else {
       this.cache.clear();
+      this.inFlight.clear();
     }
   }
 
   /**
    * Fetches high-level counts and totals for executive dashboard cards.
+   * Deduplicates concurrent identical requests and enforces bounded query limits.
    */
   public static async queryMetrics(businessId: string): Promise<DashboardMetricsDTO> {
     if (!businessId) {
@@ -40,47 +46,84 @@ export class DashboardQueryService {
       };
     }
 
+    const started = Date.now();
     const cached = this.cache.get(businessId);
     if (cached && cached.expiry > Date.now()) {
+      FirestoreReadTelemetry.record({
+        operation: "dashboard.queryMetrics",
+        collection: "dashboard_metrics",
+        outcome: "FRESH_CACHE_HIT",
+        firestoreQueries: 0,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+      });
       return cached.data;
     }
 
-    return PerformanceService.trackExecution("query", `DashboardMetrics:${businessId}`, async () => {
+    const existing = this.inFlight.get(businessId);
+    if (existing) {
+      const res = await existing;
+      FirestoreReadTelemetry.record({
+        operation: "dashboard.queryMetrics",
+        collection: "dashboard_metrics",
+        outcome: "IN_FLIGHT_COALESCED",
+        firestoreQueries: 0,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+      });
+      return res;
+    }
+
+    const fetchPromise = PerformanceService.trackExecution("query", `DashboardMetrics:${businessId}`, async () => {
       try {
-        // 1. Query Active Employees
         const qEmps = query(
           collection(db, "employees"),
           where("business_id", "==", businessId),
-          where("status", "==", "ACTIVE")
+          where("status", "==", "ACTIVE"),
+          limit(500)
         );
 
-        // 2. Query Pending Leaves
         const qLeaves = query(
           collection(db, "leaves"),
           where("business_id", "==", businessId),
-          where("status", "==", "PENDING")
+          where("status", "==", "PENDING"),
+          limit(300)
         );
 
-        // 3. Query Payroll Cycles
         const qCycles = query(
           collection(db, "payroll_cycles"),
-          where("business_id", "==", businessId)
+          where("business_id", "==", businessId),
+          limit(200)
         );
 
-        // 4. Query Invitations
         const qInvites = query(
           collection(db, "invitations"),
           where("business_id", "==", businessId),
-          where("status", "==", "PENDING")
+          where("status", "==", "PENDING"),
+          limit(300)
         );
 
-        // Batch execution in parallel
         const [empsSnap, leavesSnap, cyclesSnap, invitesSnap] = await Promise.all([
           getDocs(qEmps),
           getDocs(qLeaves),
           getDocs(qCycles),
           getDocs(qInvites)
         ]);
+
+        const totalDocs =
+          empsSnap.docs.length +
+          leavesSnap.docs.length +
+          cyclesSnap.docs.length +
+          invitesSnap.docs.length;
+
+        FirestoreReadTelemetry.record({
+          operation: "dashboard.queryMetrics",
+          collection: "dashboard_metrics",
+          outcome: "FIRESTORE_READ",
+          firestoreQueries: 4,
+          docsRead: totalDocs,
+          durationMs: Date.now() - started,
+        });
 
         const metrics: DashboardMetricsDTO = {
           activeEmployeesCount: empsSnap.docs.filter((d) => isOperationalEmployee(d.data())).length,
@@ -96,9 +139,28 @@ export class DashboardQueryService {
 
         return metrics;
       } catch (error) {
+        const isQuota = isQuotaExceededError(error);
+        if (isQuota) markFirestoreQuotaExceeded();
+        FirestoreReadTelemetry.record({
+          operation: "dashboard.queryMetrics",
+          collection: "dashboard_metrics",
+          outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+          firestoreQueries: 4,
+          docsRead: 0,
+          durationMs: Date.now() - started,
+        });
         handleFirestoreError(error, OperationType.LIST, "dashboard_metrics");
         throw error;
       }
     });
+
+    this.inFlight.set(businessId, fetchPromise);
+    try {
+      return await fetchPromise;
+    } finally {
+      if (this.inFlight.get(businessId) === fetchPromise) {
+        this.inFlight.delete(businessId);
+      }
+    }
   }
 }

@@ -1,13 +1,16 @@
 import { db } from "../../lib/firebase";
-import { doc, getDoc, setDoc, getDocs, collection, query, where } from "firebase/firestore";
+import { doc, getDoc, setDoc, getDocs, collection, query, where, limit } from "firebase/firestore";
 import { Employee, LedgerTransaction, PayrollCycle, EmployeeSalesSummary } from "../../types";
 import { SalesAggregator } from "./SalesAggregator";
 import { CommissionEngine } from "../CommissionEngine";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 
 export const EmployeeSalesSummaryService = {
   /**
    * Generates or fetches an EmployeeSalesSummary for a specific employee & payroll cycle.
    * If an existing frozen summary exists, it returns the frozen state to preserve SSOT.
+   * Callers rendering lists across many employees should pass `preloadedSummaries` fetched once
+   * via `getCycleSalesSummaries` and set `persist: false` for read-only previews to avoid N+1 reads/writes.
    */
   async generateOrFetchSummary(params: {
     businessId: string;
@@ -16,22 +19,41 @@ export const EmployeeSalesSummaryService = {
     transactions: LedgerTransaction[];
     contract?: any;
     activePlans?: any[];
+    preloadedSummaries?: Map<string, EmployeeSalesSummary>;
+    persist?: boolean;
   }): Promise<EmployeeSalesSummary> {
-    const { businessId, cycle, employee, transactions, contract, activePlans = [] } = params;
+    const {
+      businessId,
+      cycle,
+      employee,
+      transactions,
+      contract,
+      activePlans = [],
+      preloadedSummaries,
+      persist = true
+    } = params;
     const summaryId = `ess_${businessId}_${cycle.id}_${employee.id}`;
 
-    // 1. Check if frozen summary already exists in Firestore
-    try {
-      const snapRef = doc(db, "employee_sales_summary", summaryId);
-      const snap = await getDoc(snapRef);
-      if (snap.exists()) {
-        const existing = snap.data() as EmployeeSalesSummary;
-        if (existing.is_frozen) {
-          return existing;
-        }
+    // 1. Check preloaded cycle summary map first (0 Firestore reads), then fall back to single getDoc
+    if (preloadedSummaries) {
+      const preloaded = preloadedSummaries.get(summaryId) || preloadedSummaries.get(employee.id);
+      if (preloaded && preloaded.is_frozen) {
+        return preloaded;
       }
-    } catch (e) {
-      console.warn("Could not check employee_sales_summary from Firestore, computing dynamically:", e);
+    } else if (!isFirestoreQuotaExhausted()) {
+      try {
+        const snapRef = doc(db, "employee_sales_summary", summaryId);
+        const snap = await getDoc(snapRef);
+        if (snap.exists()) {
+          const existing = snap.data() as EmployeeSalesSummary;
+          if (existing.is_frozen) {
+            return existing;
+          }
+        }
+      } catch (e) {
+        if (isQuotaExceededError(e)) markFirestoreQuotaExceeded();
+        console.warn("Could not check employee_sales_summary from Firestore, computing dynamically:", e);
+      }
     }
 
     const startDate = cycle.startDate || cycle.start_date || "2000-01-01";
@@ -84,7 +106,7 @@ export const EmployeeSalesSummaryService = {
     const grossSales = Object.values(salesByDept).reduce((sum, s) => sum + s.salesAmount, 0);
     const transactionCount = eligibleTxs.length;
 
-    const isFrozen = cycle.status === "LOCKED" || cycle.status === "PAID";
+    const isFrozen = cycle.status === "LOCKED" || cycle.status === "PAID" || cycle.status === "SEALED";
 
     const summary: EmployeeSalesSummary = {
       id: summaryId,
@@ -102,33 +124,35 @@ export const EmployeeSalesSummaryService = {
       is_frozen: isFrozen
     };
 
-    // Save summary asynchronously to Firestore
-    try {
-      await setDoc(doc(db, "employee_sales_summary", summaryId), summary);
-      
-      // If cycle is frozen, we should ideally mark these specific transactions as claimed in the Ledger.
-      // In this version, we will assume a separate job or the LedgerRepository updates `commission_claimed`.
-      // The `included_transaction_ids` allows us to securely know which ones to mark.
-    } catch (e) {
-      console.warn("Failed saving employee_sales_summary to Firestore:", e);
+    // Save summary to Firestore only when explicitly requested and quota circuit is clear
+    if (persist && !isFirestoreQuotaExhausted()) {
+      try {
+        await setDoc(doc(db, "employee_sales_summary", summaryId), summary);
+      } catch (e) {
+        if (isQuotaExceededError(e)) markFirestoreQuotaExceeded();
+        console.warn("Failed saving employee_sales_summary to Firestore:", e);
+      }
     }
 
     return summary;
   },
 
   /**
-   * Batch fetches sales summaries for all employees in a cycle
+   * Batch fetches sales summaries for all employees in a cycle (bounded)
    */
   async getCycleSalesSummaries(businessId: string, cycleId: string): Promise<EmployeeSalesSummary[]> {
+    if (!businessId || !cycleId || isFirestoreQuotaExhausted()) return [];
     try {
       const q = query(
         collection(db, "employee_sales_summary"),
         where("business_id", "==", businessId),
-        where("payroll_cycle_id", "==", cycleId)
+        where("payroll_cycle_id", "==", cycleId),
+        limit(500)
       );
       const snap = await getDocs(q);
       return snap.docs.map(d => d.data() as EmployeeSalesSummary);
-    } catch {
+    } catch (e) {
+      if (isQuotaExceededError(e)) markFirestoreQuotaExceeded();
       return [];
     }
   }

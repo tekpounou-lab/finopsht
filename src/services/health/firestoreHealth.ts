@@ -1,5 +1,6 @@
-import { db } from "../../lib/firebase";
+import { db, auth } from "../../lib/firebase";
 import { onSnapshotsInSync, doc, getDoc } from "firebase/firestore";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 
 export interface FirestoreHealthState {
   status: "CONNECTED" | "DISCONNECTED";
@@ -50,38 +51,55 @@ export function incrementFailedStreams() {
   notifyCallbacks();
 }
 
-// Latency tracker & live status checking with timeout protection
+// On-demand latency check with strict quota, auth, tab visibility, and 5-minute cooldown protection.
+// Background 30-second heartbeat polling was removed to eliminate 2,880 unnecessary reads/day/tab.
+const MIN_LATENCY_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 let isChecking = false;
-export async function checkFirestoreLatency() {
+let lastLatencyCheckAt = 0;
+
+export async function checkFirestoreLatency(force = false) {
   if (isChecking || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+  if (isFirestoreQuotaExhausted()) return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (!auth?.currentUser) return;
+
+  const now = Date.now();
+  if (!force && now - lastLatencyCheckAt < MIN_LATENCY_CHECK_INTERVAL_MS) return;
+
   isChecking = true;
+  lastLatencyCheckAt = now;
   const start = performance.now();
   try {
-    // Perform a lightweight metadata-only read with an 8-second graceful fallback
     const testRef = doc(db, "_health_heartbeat_", "ping");
-    const getDocPromise = getDoc(testRef).catch(() => null);
-    const timeoutPromise = new Promise<null>((resolve) => 
+    const getDocPromise = getDoc(testRef).catch((err) => {
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+      }
+      return null;
+    });
+    const timeoutPromise = new Promise<null>((resolve) =>
       setTimeout(() => resolve(null), 8000)
     );
-    
+
     const snap = await Promise.race([getDocPromise, timeoutPromise]);
     const end = performance.now();
-    
+
     if (snap && typeof snap.exists === "function") {
       const oldStatus = healthState.status;
       healthState.status = "CONNECTED";
       healthState.latency = Math.round(end - start);
-      
+
       if (oldStatus === "DISCONNECTED") {
         healthState.reconnects++;
       }
     } else {
-      // Soft fallback without throwing or polluting console
       healthState.status = "DISCONNECTED";
       healthState.failedStreams++;
     }
   } catch (error) {
-    // Soft fallback without polluting console
+    if (isQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded();
+    }
     healthState.status = "DISCONNECTED";
     healthState.failedStreams++;
   } finally {
@@ -90,20 +108,12 @@ export async function checkFirestoreLatency() {
   }
 }
 
-// Set up periodic connection checks (every 30 seconds, deferred on start)
+// Zero-read connectivity signals: browser online/offline events + Firestore onSnapshotsInSync
 if (typeof window !== "undefined") {
-  setTimeout(() => {
-    setInterval(() => {
-      checkFirestoreLatency();
-    }, 30000);
-  }, 5000);
-
-  // Use online/offline browser events as instant signals
   window.addEventListener("online", () => {
     healthState.status = "CONNECTED";
     healthState.reconnects++;
     notifyCallbacks();
-    checkFirestoreLatency();
   });
 
   window.addEventListener("offline", () => {
@@ -111,17 +121,15 @@ if (typeof window !== "undefined") {
     notifyCallbacks();
   });
 
-  // Track Firestore sync events to confirm server syncing
   try {
     onSnapshotsInSync(db, () => {
-      // Every time local changes sync with server
       if (healthState.status === "DISCONNECTED") {
         healthState.status = "CONNECTED";
         healthState.reconnects++;
       }
       notifyCallbacks();
     });
-  } catch (err) {
+  } catch {
     // Gracefully ignore sync hook error
   }
 }

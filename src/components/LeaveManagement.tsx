@@ -22,7 +22,7 @@ import {
   CheckCircle2,
   AlertCircle
 } from "lucide-react";
-import { doc, setDoc, collection, query, where, onSnapshot } from "firebase/firestore";
+import { doc, setDoc, collection, query, where, limit, onSnapshot } from "firebase/firestore";
 import { getDbCollection, auth } from "../lib/firebase";
 import { realtimeManager, tenantQuery } from "../services/firestore/realtimeManager";
 
@@ -216,13 +216,14 @@ export default function LeaveManagement({
       return;
     }
 
-    // 1. Subscribe to Overtime Requests for this tenant
+    // 1. Subscribe to Overtime Requests for this tenant (bounded)
     const otQuery = tenantQuery(
       getDbCollection("overtime_requests"),
-      current_business_id
+      current_business_id,
+      limit(200)
     );
     const unsubscribeOt = realtimeManager.subscribe(
-      `overtime_requests:${current_business_id}`,
+      `overtime_requests:${current_business_id}:limit_200`,
       otQuery,
       (snapshot) => {
         const list = snapshot.docs.map(doc => doc.data() as OvertimeRequest);
@@ -233,13 +234,14 @@ export default function LeaveManagement({
       }
     );
 
-    // 2. Subscribe to Absences/Lateness events for this tenant
+    // 2. Subscribe to Absences/Lateness events for this tenant (bounded)
     const absQuery = tenantQuery(
       getDbCollection("absence_events"),
-      current_business_id
+      current_business_id,
+      limit(200)
     );
     const unsubscribeAbs = realtimeManager.subscribe(
-      `absence_events:${current_business_id}`,
+      `absence_events:${current_business_id}:limit_200`,
       absQuery,
       (snapshot) => {
         const list = snapshot.docs.map(doc => doc.data() as AbsenceEvent);

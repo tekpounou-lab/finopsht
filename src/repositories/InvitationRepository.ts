@@ -3,6 +3,7 @@ import {
   doc, 
   query, 
   where, 
+  limit,
   getDocs, 
   getDoc,
   onSnapshot, 
@@ -11,6 +12,7 @@ import {
   updateDoc
 } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
 import { Invitation, Employee } from "../types";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 import { NotificationEngine } from "../modules/workflow/NotificationEngine";
@@ -208,43 +210,68 @@ export const InvitationRepository = {
     email: string, 
     callback: (invitations: Invitation[]) => void
   ): () => void {
-    if (!email) {
+    if (!email || isFirestoreQuotaExhausted()) {
       callback([]);
       return () => {};
     }
 
     const emailLower = email.toLowerCase().trim();
+    let isDisposed = false;
+    let fallbackUnsub: (() => void) | null = null;
 
     const q = query(
       collection(db, "invitations"),
       where("email", "==", emailLower),
-      where("status", "in", ["PENDING", "SENT"])
+      where("status", "in", ["PENDING", "SENT"]),
+      limit(50)
     );
 
-    return onSnapshot(
+    const primaryUnsub = onSnapshot(
       q,
       (snapshot) => {
+        if (isDisposed) return;
         const invites = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Invitation));
         callback(invites);
       },
       (error) => {
+        if (isDisposed) return;
+        if (isQuotaExceededError(error)) {
+          markFirestoreQuotaExceeded();
+          console.warn("[InvitationRepository] Quota limit reached; skipping fallback listener.");
+          callback([]);
+          return;
+        }
         console.warn(`[InvitationRepository] Listener error for email ${emailLower}:`, error);
-        // Fallback: try querying without status composite filter if index missing
+        // Fallback: try querying without status composite filter if index missing (bounded & properly cleaned up)
         const fallbackQ = query(
           collection(db, "invitations"),
-          where("email", "==", emailLower)
+          where("email", "==", emailLower),
+          limit(50)
         );
-        onSnapshot(fallbackQ, (snap) => {
+        fallbackUnsub = onSnapshot(fallbackQ, (snap) => {
+          if (isDisposed) return;
           const filtered = snap.docs
             .map(d => ({ id: d.id, ...d.data() } as Invitation))
             .filter(inv => inv.status === "PENDING" || inv.status === "SENT");
           callback(filtered);
         }, (err2) => {
+          if (isQuotaExceededError(err2)) {
+            markFirestoreQuotaExceeded();
+          }
           console.error("[InvitationRepository] Fallback listener also failed:", err2);
           callback([]);
         });
       }
     );
+
+    return () => {
+      isDisposed = true;
+      try { primaryUnsub(); } catch {}
+      if (fallbackUnsub) {
+        try { fallbackUnsub(); } catch {}
+        fallbackUnsub = null;
+      }
+    };
   },
 
   /**

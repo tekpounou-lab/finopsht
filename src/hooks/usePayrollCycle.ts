@@ -9,6 +9,7 @@ export function usePayrollCycle(businessId?: string) {
     { 
       enabled: Boolean(businessId), 
       businessId,
+      limitCount: 150,
     }
   );
 

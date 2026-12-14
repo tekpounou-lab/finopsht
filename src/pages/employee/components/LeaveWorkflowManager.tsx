@@ -22,7 +22,7 @@ import { Employee, LeaveRecord } from "../../../types";
 import { LeaveManagementService, LEAVE_TYPES_CONFIG } from "../../../services/workforce/LeaveManagementService";
 import { OvertimeService, OvertimeRequest } from "../../../services/workforce/OvertimeService";
 import { AttendanceIntegrationService, AbsenceEvent } from "../../../services/workforce/AttendanceIntegrationService";
-import { collection, query, where, onSnapshot } from "firebase/firestore";
+import { collection, query, where, limit, onSnapshot } from "firebase/firestore";
 import { db } from "../../../lib/firebase";
 import { realtimeManager } from "../../../services/firestore/realtimeManager";
 import { isQuotaExceededError } from "../../../utils/resilientFirestore";
@@ -80,11 +80,12 @@ export const LeaveWorkflowManager: React.FC<LeaveWorkflowManagerProps> = ({
       return;
     }
 
-    // 1. Subscribe to Overtime Requests
+    // 1. Subscribe to Overtime Requests (bounded)
     const otQuery = query(
       collection(db, "overtime_requests"),
       where("business_id", "==", employee.business_id),
-      where("employeeId", "==", employee.id)
+      where("employeeId", "==", employee.id),
+      limit(100)
     );
     const unsubscribeOt = realtimeManager.subscribe(
       `overtime_emp:${employee.id}`,
@@ -102,11 +103,12 @@ export const LeaveWorkflowManager: React.FC<LeaveWorkflowManagerProps> = ({
       }
     );
 
-    // 2. Subscribe to Absence/Delay Events
+    // 2. Subscribe to Absence/Delay Events (bounded)
     const absQuery = query(
       collection(db, "absence_events"),
       where("businessId", "==", employee.business_id),
-      where("employeeId", "==", employee.id)
+      where("employeeId", "==", employee.id),
+      limit(100)
     );
     const unsubscribeAbs = realtimeManager.subscribe(
       `absence_emp:${employee.id}`,
@@ -124,11 +126,12 @@ export const LeaveWorkflowManager: React.FC<LeaveWorkflowManagerProps> = ({
       }
     );
 
-    // 3. Subscribe to Leave Requests
+    // 3. Subscribe to Leave Requests (bounded)
     const leaveQuery = query(
       collection(db, "leave_requests"),
       where("business_id", "==", employee.business_id),
-      where("employeeId", "==", employee.id)
+      where("employeeId", "==", employee.id),
+      limit(100)
     );
     const unsubscribeLeaves = realtimeManager.subscribe(
       `leaves_emp:${employee.id}`,

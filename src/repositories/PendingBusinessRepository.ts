@@ -7,10 +7,12 @@ import {
   getDocs, 
   query, 
   where, 
+  limit,
   onSnapshot, 
   serverTimestamp 
 } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
 import { PendingBusiness } from "../types";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 import { WorkspaceProvisioningService } from "../services/business/WorkspaceProvisioningService";
@@ -152,7 +154,7 @@ export const PendingBusinessRepository = {
     ownerUid: string, 
     onUpdate: (data: PendingBusiness | null) => void
   ): () => void {
-    if (!ownerUid || !auth.currentUser) {
+    if (!ownerUid || !auth.currentUser || isFirestoreQuotaExhausted()) {
       onUpdate(null);
       return () => {};
     }
@@ -163,11 +165,12 @@ export const PendingBusinessRepository = {
       (docSnap) => {
         if (docSnap.exists()) {
           onUpdate({ id: docSnap.id, ...docSnap.data() } as PendingBusiness);
-        } else {
-          // If direct document not found, listen via query
+        } else if (!isFirestoreQuotaExhausted()) {
+          // If direct document not found, query bounded to 1 record
           const q = query(
             collection(db, "pending_businesses"), 
-            where("ownerUid", "==", ownerUid)
+            where("ownerUid", "==", ownerUid),
+            limit(1)
           );
           getDocs(q).then((qSnap) => {
             if (!qSnap.empty) {
@@ -176,9 +179,12 @@ export const PendingBusinessRepository = {
               onUpdate(null);
             }
           }).catch(() => onUpdate(null));
+        } else {
+          onUpdate(null);
         }
       },
       (error) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
         console.warn(`[PendingBusinessRepository] Listener error for owner ${ownerUid}:`, error);
         onUpdate(null);
       }
@@ -186,34 +192,37 @@ export const PendingBusinessRepository = {
   },
 
   /**
-   * Retrieves all pending businesses with status "PENDING" for Super Admin review.
+   * Retrieves all pending businesses with status "PENDING" for Super Admin review (bounded).
    */
   async getAllPending(): Promise<PendingBusiness[]> {
-    if (!auth.currentUser) return [];
+    if (!auth.currentUser || isFirestoreQuotaExhausted()) return [];
     try {
       const q = query(
         collection(db, "pending_businesses"), 
-        where("status", "==", "PENDING")
+        where("status", "==", "PENDING"),
+        limit(100)
       );
       const snap = await getDocs(q);
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingBusiness));
     } catch (error) {
+      if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
       throw handleFirestoreError(error, OperationType.LIST, "pending_businesses");
     }
   },
 
   /**
-   * Listens in real-time to all pending business applications (for Super Admin dashboard).
+   * Listens in real-time to pending business applications (bounded, for Super Admin dashboard).
    */
   listenAllPending(onUpdate: (data: PendingBusiness[]) => void): () => void {
-    if (!auth.currentUser) {
+    if (!auth.currentUser || isFirestoreQuotaExhausted()) {
       onUpdate([]);
       return () => {};
     }
     console.debug("[PendingBusinessRepository] Starting listenAllPending query on collection 'pending_businesses' with filter status == 'PENDING'");
     const q = query(
       collection(db, "pending_businesses"), 
-      where("status", "==", "PENDING")
+      where("status", "==", "PENDING"),
+      limit(100)
     );
 
     return onSnapshot(
@@ -224,7 +233,9 @@ export const PendingBusinessRepository = {
         onUpdate(records);
       },
       (error) => {
-        if (error?.code === "permission-denied") {
+        if (isQuotaExceededError(error)) {
+          markFirestoreQuotaExceeded();
+        } else if (error?.code === "permission-denied") {
           console.warn("[PendingBusinessRepository] listenAllPending permission-denied (non-fatal, user lacks SUPER_ADMIN or session is in transition):", error);
         } else {
           console.error("[PendingBusinessRepository] listenAllPending query error:", error);

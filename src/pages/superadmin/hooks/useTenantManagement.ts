@@ -1,8 +1,9 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { db } from "../../../lib/firebase";
-import { collection, onSnapshot, doc, updateDoc, setDoc, deleteDoc, addDoc, serverTimestamp } from "firebase/firestore";
+import { collection, query, limit, onSnapshot, doc, updateDoc, setDoc, deleteDoc, addDoc, serverTimestamp } from "firebase/firestore";
 import { Business } from "../../../types";
 import { toast } from "sonner";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../../utils/resilientFirestore";
 
 export interface TenantWithStats extends Business {
   plan?: string;
@@ -126,17 +127,22 @@ export function useTenantManagement() {
       setLoading(false);
     };
 
+    if (isFirestoreQuotaExhausted()) {
+      setLoading(false);
+      return;
+    }
+
     const unsubBiz = onSnapshot(
-      collection(db, "businesses"),
+      query(collection(db, "businesses"), limit(200)),
       (snapshot) => {
         bizTenants = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
           ...docSnap.data(),
         } as TenantWithStats));
-        console.log("[useTenantManagement] Fetched bizTenants:", bizTenants.length, bizTenants);
         mergeTenants(bizTenants, userPendingTenants);
       },
       (error: any) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
         console.error("Error loading businesses:", error);
         setError(error.message || String(error));
         toast.error("Erreur de chargement des organisations.");
@@ -145,7 +151,7 @@ export function useTenantManagement() {
     );
 
     const unsubUsers = onSnapshot(
-      collection(db, "users"),
+      query(collection(db, "users"), limit(300)),
       (snapshot) => {
         const userDocs = snapshot.docs.map(d => ({ uid: d.id, id: d.id, ...d.data() }));
         currentUsers = userDocs;
@@ -173,12 +179,13 @@ export function useTenantManagement() {
         mergeTenants(bizTenants, userPendingTenants);
       },
       (error) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
         console.warn("[useTenantManagement] Users snapshot listener warning:", error);
       }
     );
 
     const unsubEmployees = onSnapshot(
-      collection(db, "employees"),
+      query(collection(db, "employees"), limit(300)),
       (snapshot) => {
         const empDocs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
         currentEmployees = empDocs;
@@ -186,6 +193,7 @@ export function useTenantManagement() {
         mergeTenants(bizTenants, userPendingTenants);
       },
       (error) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
         console.warn("[useTenantManagement] Employees snapshot listener warning:", error);
       }
     );

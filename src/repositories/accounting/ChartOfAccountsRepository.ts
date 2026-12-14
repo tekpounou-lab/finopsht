@@ -257,44 +257,76 @@ export class ChartOfAccountsRepository {
   public static async upsertAccount(
     businessId: string,
     account: Partial<ChartOfAccountItem> & { code: string; name: string; classId: AccountClassId; type: "HEADER" | "POSTING" },
-    actor: { uid: string; name?: string; role?: string }
+    actor: { uid: string; name?: string; role?: string },
+    options?: { createOnly?: boolean; existingCodes?: string[] }
   ): Promise<ChartOfAccountItem> {
-    const codeVal = this.validateAccountCode(account.code, account.classId);
+    const cleanCode = String(account.code || "").trim();
+    const cleanName = String(account.name || "").trim();
+
+    const codeVal = this.validateAccountCode(cleanCode, account.classId);
     if (!codeVal.isValid) {
       throw new Error(codeVal.error);
     }
 
-    if (account.type === "POSTING" && isSensitiveLiquidityAccount(account.code) && (!account.currency || account.currency === "ANY")) {
+    if (cleanName.length < 3) {
+      throw new Error("L'intitulé du compte doit comporter au moins 3 caractères.");
+    }
+
+    if (account.type === "POSTING" && isSensitiveLiquidityAccount(cleanCode) && (!account.currency || account.currency === "ANY")) {
       throw new Error(
-        `Le compte sensible [${account.code} - ${account.name}] exige une devise explicite (HTG ou USD) pour l'étanchéité bidevise.`
+        `Le compte sensible [${cleanCode} - ${cleanName}] exige une devise explicite (HTG ou USD) pour l'étanchéité bidevise.`
       );
     }
 
-    const docId = `acc_${businessId}_${account.code}`;
+    const cleanParentCode = account.parentCode ? String(account.parentCode).trim() : "";
+    if (cleanParentCode && cleanParentCode === cleanCode) {
+      throw new Error(`Le compte [${cleanCode}] ne peut pas être son propre compte parent.`);
+    }
+    if (cleanParentCode && cleanParentCode.charAt(0) !== account.classId) {
+      throw new Error(
+        `Le compte parent [${cleanParentCode}] doit appartenir à la même classe [Classe ${account.classId}].`
+      );
+    }
+
+    if (options?.createOnly && options.existingCodes?.some((c) => String(c).trim() === cleanCode)) {
+      throw new Error(
+        `Un compte avec le code [${cleanCode}] existe déjà dans votre Plan Comptable. Utilisez un code différent ou éditez le compte existant.`
+      );
+    }
+
+    const docId = `acc_${businessId}_${cleanCode}`;
     const now = new Date().toISOString();
     const classInfo = ACCOUNT_CLASS_NAMES[account.classId];
 
     const fullItem: ChartOfAccountItem = {
       id: docId,
       businessId,
-      code: account.code,
-      name: account.name,
+      code: cleanCode,
+      name: cleanName,
       classId: account.classId,
       className: classInfo.name,
       type: account.type,
       currency: account.currency || (account.type === "POSTING" ? "HTG" : "ANY"),
       normalBalance: account.normalBalance || classInfo.normalBalance,
-      smartUsage: classifySmartUsage(account.type, account.code, account.name),
+      smartUsage: classifySmartUsage(account.type, cleanCode, cleanName),
       isActive: account.isActive !== false,
       isSystemAccount: account.isSystemAccount || false,
       description: account.description || "",
-      parentCode: account.parentCode || `${account.code.substring(0, 2)}00`,
+      parentCode: cleanParentCode || `${cleanCode.substring(0, 2)}00`,
       createdAt: account.createdAt || now,
       updatedAt: now
     };
 
     if (db) {
       const ref = doc(db, this.COLLECTION_NAME, docId);
+      if (options?.createOnly) {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) {
+          throw new Error(
+            `Un compte avec le code [${cleanCode}] existe déjà dans votre Plan Comptable. Utilisez un code différent ou éditez le compte existant.`
+          );
+        }
+      }
       await setDoc(ref, fullItem, { merge: true });
 
       // Audit Log
@@ -303,7 +335,7 @@ export class ChartOfAccountsRepository {
         actorId: actor.uid,
         userName: actor.name || "Manager",
         userRole: actor.role || "MANAGER",
-        action: "CHART_OF_ACCOUNTS_ITEM_SAVED",
+        action: options?.createOnly ? "CHART_OF_ACCOUNTS_ITEM_CREATED" : "CHART_OF_ACCOUNTS_ITEM_SAVED",
         details: `Compte [${fullItem.code} - ${fullItem.name}] enregistré (${fullItem.type}, Devise: ${fullItem.currency}).`,
         afterState: fullItem,
         timestamp: now

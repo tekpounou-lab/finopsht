@@ -50,6 +50,8 @@ export interface LedgerEntryValidationInput {
   source?: LedgerTransaction["source"];
   tillId?: string;
   tillSessionId?: string;
+  accountingDate?: unknown;
+  allowClientAccountingDate?: boolean;
 }
 
 export interface ValidatedLedgerBlueprint {
@@ -66,6 +68,23 @@ export interface ValidatedLedgerBlueprint {
   source: LedgerTransaction["source"];
   tillId?: string;
   tillSessionId?: string;
+  accountingDate?: string;
+}
+
+function isValidStrictIsoDate(val: unknown): val is string {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  const match = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(trimmed);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() + 1 === month &&
+    dt.getUTCDate() === day
+  );
 }
 
 /**
@@ -94,6 +113,18 @@ export class AccountingValidator {
           "La date comptable officielle doit être déterminée côté serveur."
         );
       }
+      if (
+        !input.allowClientAccountingDate &&
+        (("accountingDate" in input.rawClientPayload &&
+          input.rawClientPayload.accountingDate !== undefined) ||
+          ("accounting_date" in input.rawClientPayload &&
+            input.rawClientPayload.accounting_date !== undefined))
+      ) {
+        throw new FinopsException(
+          "CLIENT_DATE_INJECTION_FORBIDDEN",
+          "La date comptable officielle doit être déterminée côté serveur."
+        );
+      }
       for (const field of CLIENT_FORBIDDEN_SYSTEM_FIELDS) {
         if (field in input.rawClientPayload && input.rawClientPayload[field] !== undefined) {
           throw new FinopsException(
@@ -102,6 +133,23 @@ export class AccountingValidator {
           );
         }
       }
+    }
+
+    let validatedAccountingDate: string | undefined;
+    if (input.accountingDate !== undefined) {
+      if (!input.allowClientAccountingDate) {
+        throw new FinopsException(
+          "CLIENT_DATE_INJECTION_FORBIDDEN",
+          "La date comptable officielle doit être déterminée côté serveur."
+        );
+      }
+      if (!isValidStrictIsoDate(input.accountingDate)) {
+        throw new FinopsException(
+          "INVALID_ACCOUNTING_DATE",
+          `Date comptable d'imputation invalide [${String(input.accountingDate ?? "")}]. Format YYYY-MM-DD attendu.`
+        );
+      }
+      validatedAccountingDate = input.accountingDate.trim();
     }
 
     // 2. Tenant consistency
@@ -227,7 +275,8 @@ export class AccountingValidator {
       category: String(input.category || "GENERAL").trim(),
       source: input.source || "SYSTEM",
       ...(input.tillId ? { tillId: input.tillId.trim() } : {}),
-      ...(input.tillSessionId ? { tillSessionId: input.tillSessionId.trim() } : {})
+      ...(input.tillSessionId ? { tillSessionId: input.tillSessionId.trim() } : {}),
+      ...(validatedAccountingDate ? { accountingDate: validatedAccountingDate } : {})
     };
   }
 
@@ -241,6 +290,7 @@ export class AccountingValidator {
   }): LedgerTransaction {
     const { blueprint, id, signerId, serverIsoDate } = params;
     const amountUnits = Math.round(blueprint.amountCents) / 100;
+    const effectiveAccountingDate = blueprint.accountingDate || serverIsoDate.slice(0, 10);
     return {
       id,
       business_id: blueprint.businessId,
@@ -252,7 +302,13 @@ export class AccountingValidator {
       amount_cents: blueprint.amountCents,
       amountCents: blueprint.amountCents,
       description: blueprint.description,
-      date: serverIsoDate.slice(0, 10),
+      date: effectiveAccountingDate,
+      ...(blueprint.accountingDate
+        ? {
+            accountingDate: blueprint.accountingDate,
+            accounting_date: blueprint.accountingDate
+          }
+        : {}),
       transaction_date: serverIsoDate,
       category: blueprint.category,
       isImmutable: true,

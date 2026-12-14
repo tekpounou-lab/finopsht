@@ -10,6 +10,8 @@ import { TaxPolicyEngine } from "../services/payroll/TaxPolicyEngine";
 import { useBusinessContext } from "../contexts/BusinessContext";
 import { BusinessAdministrationRepository as BusinessAdminService } from "../services/business/BusinessAdministrationRepository";
 import { BusinessAdministrationRepository as BusinessAdminRepo } from "../repositories/BusinessAdministrationRepository";
+import { UserEmailSyncClient } from "../services/identity/UserEmailSyncClient";
+import { toast } from "sonner";
 import { 
   User, 
   MapPin, 
@@ -35,7 +37,8 @@ import {
   Edit,
   History,
   ShieldAlert,
-  Info
+  Info,
+  RefreshCw
 } from "lucide-react";
 
 interface EmployeeTechnicalSheetProps {
@@ -71,6 +74,13 @@ export default function EmployeeTechnicalSheet({
   const [activeTab, setActiveTab] = useState<"identity" | "structure" | "payroll" | "attendance" | "security" | "ledger">("identity");
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
   const [isTogglingTax, setIsTogglingTax] = useState(false);
+  const [isReconciling, setIsReconciling] = useState(false);
+  const [reconcileSummary, setReconcileSummary] = useState<{
+    identityVersion?: number;
+    identitySyncState?: string;
+    repairedCount: number;
+    message: string;
+  } | null>(null);
 
   // Connect to Business Context to get authoritative company tax settings
   const { businessSettings, currentBusiness } = useBusinessContext();
@@ -244,6 +254,7 @@ export default function EmployeeTechnicalSheet({
             employee={employee}
             branches={branches}
             departments={departments}
+            currentRole={currentRole}
             isOpen={isEditDialogOpen}
             onClose={() => setIsEditDialogOpen(false)}
             onSave={async (updated) => {
@@ -416,6 +427,100 @@ export default function EmployeeTechnicalSheet({
                 </div>
 
               </div>
+
+              {/* Identity & Role Synchronization Panel */}
+              {(() => {
+                const effectiveSyncState =
+                  reconcileSummary?.identitySyncState ||
+                  employee.identitySyncState ||
+                  "SYNCED";
+                const effectiveVersion =
+                  reconcileSummary?.identityVersion ?? employee.identityVersion ?? 1;
+                const effectiveProfile =
+                  employee.operational_profile || employee.operationalProfile || null;
+                const canReconcile =
+                  currentRole === "OWNER" ||
+                  currentRole === "ADMIN" ||
+                  currentRole === "MANAGER" ||
+                  currentRole === "SUPER_ADMIN";
+
+                const badgeTone =
+                  effectiveSyncState === "SYNCED"
+                    ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+                    : effectiveSyncState === "REQUIRES_RECONCILIATION" ||
+                        effectiveSyncState === "FAILED"
+                      ? "bg-rose-500/10 text-rose-400 border-rose-500/30"
+                      : "bg-amber-500/10 text-amber-400 border-amber-500/30";
+
+                const handleReconcile = async () => {
+                  if (isReconciling) return;
+                  setIsReconciling(true);
+                  try {
+                    const res = await UserEmailSyncClient.reconcileUserIdentity({
+                      targetUid: employee.firebase_uid || (employee as any).uid || undefined,
+                      employeeId: employee.id,
+                      businessId: employee.business_id || employee.businessId || undefined
+                    });
+                    setReconcileSummary({
+                      identityVersion: res.identityVersion,
+                      identitySyncState: res.identitySyncState,
+                      repairedCount: res.repairedFields.length,
+                      message: res.message
+                    });
+                    toast.success(res.message);
+                  } catch (err: any) {
+                    toast.error(err?.message || "Échec de la réconciliation d'identité.");
+                  } finally {
+                    setIsReconciling(false);
+                  }
+                };
+
+                return (
+                  <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-900 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <ShieldCheck className="w-4 h-4 text-cyan-400" />
+                        <div>
+                          <span className="text-xs font-bold text-slate-200 uppercase block">
+                            Synchronisation Identité, Rôle & Invitations
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            Version v{effectiveVersion} • Profil opérationnel :{" "}
+                            <strong className="text-slate-200">
+                              {effectiveProfile || "Aucun (autorité RBAC pure)"}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] font-black uppercase px-2.5 py-1 rounded border ${badgeTone}`}
+                        >
+                          {effectiveSyncState}
+                        </span>
+                        {canReconcile && (
+                          <button
+                            type="button"
+                            disabled={isReconciling}
+                            onClick={() => void handleReconcile()}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-cyan-300 uppercase transition disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${isReconciling ? "animate-spin" : ""}`} />
+                            {isReconciling ? "Réconciliation..." : "Réconcilier l'identité"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {(employee.identitySyncError || reconcileSummary?.message) && (
+                      <div className="text-[10px] text-slate-400 border-t border-slate-900 pt-2">
+                        {reconcileSummary?.message || employee.identitySyncError}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Haiti Onboarding Progress */}
               <div className="bg-slate-950/40 p-4 rounded-xl border border-slate-900 flex items-center justify-between gap-4">

@@ -18,33 +18,24 @@ import { EmployeeAuditService } from "../services/audit/EmployeeAuditService";
 import { EventBus } from "../modules/runtime/EventBus";
 import { TransactionEngine } from "../modules/runtime/TransactionEngine";
 import { PlanningDomainService } from "../domains/planning/services/PlanningDomainService";
+import { PayrollLockService } from "../services/payroll/PayrollLockService";
 
 export const ScheduleRepository = {
   /**
-   * Checks if a target date is inside a LOCKED, SEALED, or PAID payroll cycle.
-   * Throws an error if period is locked to enforce immutability of historical shifts.
+   * Checks if a target date is inside a LOCKED, PESSIMISTIC_LOCKED, SEALED, or PAID payroll cycle.
+   * Throws an error if period is locked or if verification fails (fail-closed).
    */
   async verifyPeriodLock(businessId: string, dateStr: string): Promise<void> {
-    if (!businessId || !dateStr) return;
-
-    const q = query(
-      collection(db, "payroll_cycles"),
-      where("business_id", "==", businessId),
-      where("status", "in", ["LOCKED", "PESSIMISTIC_LOCKED", "SEALED", "PAID"])
-    );
-
-    const snapshot = await getDocs(q);
-    for (const docSnap of snapshot.docs) {
-      const cycle = docSnap.data();
-      const startDate = cycle.period_start || cycle.startDate || "";
-      const endDate = cycle.period_end || cycle.endDate || "";
-
-      if (startDate && endDate && dateStr >= startDate && dateStr <= endDate) {
-        throw new Error(
-          `Impossible de modifier la planification : la période de paie du ${dateStr} est verrouillée/scellée (${cycle.status}).`
-        );
-      }
+    if (!businessId || !dateStr) {
+      throw new Error(
+        "Vérification du verrouillage de paie impossible (fail-closed): entreprise ou date manquante."
+      );
     }
+
+    await PayrollLockService.verifyDateUnlocked(businessId, dateStr, {
+      operation: "schedule.verifyPeriodLock",
+      errorPrefix: "Impossible de modifier la planification",
+    });
   },
 
   /**
@@ -206,11 +197,15 @@ export const ScheduleRepository = {
     const beforeState = snap.data() as Shift;
     const businessId = beforeState.business_id;
 
-    // Period Lock Check for original date and new date (if changed)
-    await this.verifyPeriodLock(businessId, beforeState.date);
-    if (updates.date && updates.date !== beforeState.date) {
-      await this.verifyPeriodLock(businessId, updates.date);
-    }
+    // Period Lock Check for original date and new date (single cached lookup via PayrollLockService)
+    const datesToCheck =
+      updates.date && updates.date !== beforeState.date
+        ? [beforeState.date, updates.date]
+        : [beforeState.date];
+    await PayrollLockService.verifyDatesUnlocked(businessId, datesToCheck, {
+      operation: "schedule.updateShift.verifyPeriodLock",
+      errorPrefix: "Impossible de modifier la planification",
+    });
 
     await TransactionEngine.execute("updateShift", "PENDING", async (transaction) => {
       transaction.update(shiftRef, updates);
@@ -343,11 +338,19 @@ export const ScheduleRepository = {
   ): Promise<void> {
     if (!shifts || shifts.length === 0) return;
 
-    // 1. Period Lock Check for all unique (business_id, date) pairs
-    const uniqueLockPairs = Array.from(new Set(shifts.map(s => `${s.business_id}:::${s.date}`)));
-    for (const pair of uniqueLockPairs) {
-      const [bizId, dateStr] = pair.split(":::");
-      await this.verifyPeriodLock(bizId, dateStr);
+    // 1. Period Lock Check grouped by business_id (1 Firestore lookup per tenant instead of 1 per date)
+    const datesByBusiness = new Map<string, Set<string>>();
+    for (const s of shifts) {
+      if (!datesByBusiness.has(s.business_id)) {
+        datesByBusiness.set(s.business_id, new Set<string>());
+      }
+      datesByBusiness.get(s.business_id)!.add(s.date);
+    }
+    for (const [bizId, dateSet] of datesByBusiness.entries()) {
+      await PayrollLockService.verifyDatesUnlocked(bizId, Array.from(dateSet), {
+        operation: "schedule.bulkSaveShifts.verifyPeriodLock",
+        errorPrefix: "Impossible de modifier la planification",
+      });
     }
 
     // 2. Role validation for all target employees

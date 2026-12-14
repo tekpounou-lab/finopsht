@@ -1,12 +1,15 @@
 import crypto from "crypto";
 import { AuthenticatedUser } from "../../../modules/workflow/approval/serverAuthMiddleware";
 import { FinopsException } from "../../../modules/runtime/FinopsException";
+import { classifyFirebaseBackendError } from "../../../lib/firebaseErrorClassifier";
 import { BackendAuthorizationService } from "../../accounting/security/BackendAuthorizationService";
 import { AccountingValidator } from "../../accounting/security/AccountingValidator";
 import { FinancialTransactionContext } from "../../accounting/security/FinancialTransactionContext";
 import { CashAccountMapping } from "../validation/cashAccountMapping";
 import {
   TELLER_ROLES,
+  canApproveInternalTransferRole,
+  canSuperviseTillLifecycleRole,
   isBranchScopedTellerRole,
   normalizeRole
 } from "../../rbac/operationalProfilePolicy";
@@ -21,9 +24,23 @@ import {
   InternalTransfer,
   TellerTransaction,
   TillStatement,
-  TillStatementSourceFilter
+  TillStatementSourceFilter,
+  CashierAllowedOperation,
+  TillOperationalContext,
+  TillOperationalContextRecentTx,
+  UnifiedCashierTransactionResult
 } from "../../../types/cashManagement";
 import { Employee, LedgerTransaction } from "../../../types";
+import { TransactionTypeItem } from "../../../types/transactionTypes";
+import {
+  DEFAULT_SYSTEM_TRANSACTION_TYPES,
+  TransactionMappingEngine
+} from "../../../services/cash/transactionMappingEngine";
+import {
+  ACCOUNTING_PERIODS_COLLECTION,
+  buildAccountingPeriodDocId,
+  resolvePeriodKeyFromIsoDate
+} from "../../accounting/services/AccountingPeriodService";
 import { EmployeeCashEligibilityService } from "./EmployeeCashEligibilityService";
 import { MAX_CLOSING_AMOUNT_CENTS } from "./TillSessionDomain";
 import { getHaitiDateString } from "../../../utils/dateUtils";
@@ -984,7 +1001,477 @@ export class CashContainerAdminService {
   }
 
   /**
-   * P0-2.3: Atomic Teller Cash Operation (WP-B16) — writes GL + teller_transactions + updates till balance_cents in ONE transaction.
+   * Loads tenant transaction_types from Admin Firestore merged with missing system defaults
+   * (single source of truth shared with TransactionTypeRepository & TransactionMappingEngine).
+   */
+  private static async loadTenantTransactionTypes(
+    adminDb: any,
+    businessId: string
+  ): Promise<TransactionTypeItem[]> {
+    const byCode = new Map<string, TransactionTypeItem>();
+
+    if (adminDb && typeof adminDb.collection === "function" && businessId) {
+      try {
+        const col = adminDb.collection("transaction_types");
+        if (col && typeof col.where === "function") {
+          const snap = await col.where("business_id", "==", businessId).get();
+          const docs = snap?.docs || [];
+          for (const d of docs) {
+            const raw = typeof d.data === "function" ? d.data() : d.data;
+            if (!raw || typeof raw.code !== "string" || !raw.code.trim()) continue;
+            byCode.set(raw.code.trim(), { id: d.id, ...raw } as TransactionTypeItem);
+          }
+        }
+      } catch (err) {
+        // Fallback safely to DEFAULT_SYSTEM_TRANSACTION_TYPES if collection is not indexed/present in mock
+        console.warn("[CashContainerAdminService] transaction_types query fallback:", (err as any)?.message);
+      }
+    }
+
+    for (const def of DEFAULT_SYSTEM_TRANSACTION_TYPES) {
+      if (!byCode.has(def.code)) {
+        byCode.set(def.code, {
+          ...def,
+          business_id: businessId,
+          id: `tt_${businessId}_${def.code}`
+        });
+      }
+    }
+
+    return Array.from(byCode.values()).sort((a, b) => a.code.localeCompare(b.code));
+  }
+
+  private static isInternalTransferOrClearingType(op: Partial<TransactionTypeItem>): boolean {
+    const code = String(op.code || "").trim();
+    const cat = String(op.category || "").trim().toLowerCase();
+    return (
+      code === "1910" ||
+      code === "2910" ||
+      cat === "internal transfers" ||
+      cat === "clearing"
+    );
+  }
+
+  private static isPhysicalCashAccountCode(code: string, tillCashAccount: string): boolean {
+    const c = (code || "").trim();
+    return (
+      c === tillCashAccount ||
+      c === "1111" ||
+      c === "1121" ||
+      c === "1010" ||
+      c === "1020" ||
+      c === "1100"
+    );
+  }
+
+  /**
+   * Authoritatively resolves double-entry debit/credit accounts & cash flow behavior for a
+   * catalog operation on a specific mono-currency physical till using TransactionMappingEngine
+   * and CashAccountMapping (single source of truth).
+   */
+  private static resolveTillOperationAccounting(
+    op: TransactionTypeItem,
+    till: CashTill
+  ): {
+    valid: boolean;
+    errorCode?: string;
+    error?: string;
+    debitAccountCode: string;
+    debitAccountName: string;
+    creditAccountCode: string;
+    creditAccountName: string;
+    flowBehavior: 1 | -1;
+    requiresExchangeRate: boolean;
+  } {
+    const tillCurrency = (String(till.currency || "HTG").trim().toUpperCase() === "USD" ? "USD" : "HTG") as "HTG" | "USD";
+    const fallbackCash = CashAccountMapping.resolveTillAccount(tillCurrency);
+    const tillCashCode = (till.linked_account_code || "").trim() || fallbackCash.accountCode;
+    const tillCashName = `${fallbackCash.accountName} (${till.name || till.id})`;
+
+    const dynamic = TransactionMappingEngine.resolveDynamicCashAccounts({
+      debitAccountCode: String(op.debit_account_code || "").trim(),
+      creditAccountCode: String(op.credit_account_code || "").trim(),
+      tillCurrency,
+      tillId: till.id
+    });
+
+    const isFx =
+      String(op.category || "").trim() === "Currency Exchange" ||
+      String(op.code || "").trim() === "80001";
+
+    let resolvedDebit = dynamic.debitAccountCode;
+    let resolvedCredit = dynamic.creditAccountCode;
+    let resolvedDebitName = op.debit_account_name || resolvedDebit;
+    let resolvedCreditName = op.credit_account_name || resolvedCredit;
+
+    if (isFx) {
+      // Mono-currency till leg of an FX exchange settles against FX Clearing (1920)
+      if (op.behavior === -1) {
+        resolvedDebit = CashAccountMapping.ACCOUNTS.FX_CLEARING.code;
+        resolvedDebitName = CashAccountMapping.ACCOUNTS.FX_CLEARING.name;
+        resolvedCredit = tillCashCode;
+        resolvedCreditName = tillCashName;
+      } else {
+        resolvedDebit = tillCashCode;
+        resolvedDebitName = tillCashName;
+        resolvedCredit = CashAccountMapping.ACCOUNTS.FX_CLEARING.code;
+        resolvedCreditName = CashAccountMapping.ACCOUNTS.FX_CLEARING.name;
+      }
+    } else {
+      const debitTouchesCash = this.isPhysicalCashAccountCode(resolvedDebit, tillCashCode);
+      const creditTouchesCash = this.isPhysicalCashAccountCode(resolvedCredit, tillCashCode);
+      if (debitTouchesCash && !creditTouchesCash) {
+        resolvedDebit = tillCashCode;
+        resolvedDebitName = tillCashName;
+      } else if (!debitTouchesCash && creditTouchesCash) {
+        resolvedCredit = tillCashCode;
+        resolvedCreditName = tillCashName;
+      }
+    }
+
+    if (!resolvedDebit || !resolvedCredit || resolvedDebit === resolvedCredit) {
+      return {
+        valid: false,
+        errorCode: "INVALID_CASH_OPERATION_MAPPING",
+        error: `Le mapping comptable de l'opération [${op.code}] est invalide (Débit=${resolvedDebit}, Crédit=${resolvedCredit}).`,
+        debitAccountCode: resolvedDebit,
+        debitAccountName: resolvedDebitName,
+        creditAccountCode: resolvedCredit,
+        creditAccountName: resolvedCreditName,
+        flowBehavior: 1,
+        requiresExchangeRate: isFx
+      };
+    }
+
+    const debitIsTill = resolvedDebit === tillCashCode;
+    const creditIsTill = resolvedCredit === tillCashCode;
+    if (debitIsTill === creditIsTill) {
+      return {
+        valid: false,
+        errorCode: "INVALID_CASH_OPERATION_MAPPING",
+        error: `L'opération [${op.code} - ${op.name}] doit impacter exactement un côté du compte caisse [${tillCashCode}].`,
+        debitAccountCode: resolvedDebit,
+        debitAccountName: resolvedDebitName,
+        creditAccountCode: resolvedCredit,
+        creditAccountName: resolvedCreditName,
+        flowBehavior: 1,
+        requiresExchangeRate: isFx
+      };
+    }
+
+    return {
+      valid: true,
+      debitAccountCode: resolvedDebit,
+      debitAccountName: resolvedDebitName,
+      creditAccountCode: resolvedCredit,
+      creditAccountName: resolvedCreditName,
+      flowBehavior: debitIsTill ? 1 : -1,
+      requiresExchangeRate: isFx
+    };
+  }
+
+  /**
+   * Builds the server-authoritative operational context for a physical till so the unified
+   * CreateTransactionDialog can operate directly from the cashier workspace without duplicating
+   * business rules, catalog filtering, or accounting mappings on the client.
+   */
+  public static async getTillOperationalContext(params: {
+    adminDb: any;
+    actor: AuthenticatedUser | null | undefined;
+    tillId: string;
+    businessId?: string;
+  }): Promise<TillOperationalContext> {
+    const { auth, till } = await this.authorizeTillRead(params);
+    const scopedBizId = till.business_id || auth.businessId;
+    const roleNorm = normalizeRole(auth.role) || "";
+    const tillCurrency = (String(till.currency || "HTG").trim().toUpperCase() === "USD" ? "USD" : "HTG") as "HTG" | "USD";
+    const linkedAccountCode =
+      (till.linked_account_code || "").trim() || CashAccountMapping.resolveTillAccount(tillCurrency).accountCode;
+
+    let verifiedEmployeeId: string | null = null;
+    let verifiedOperationalProfile: "teller" | "vendeur" | "polyvalent" | null = null;
+    let profileBlockCode: string | null = null;
+    let profileBlockReason: string | null = null;
+
+    const isTeller = TELLER_ROLES.has(roleNorm);
+    if (isTeller && !auth.isSuperAdmin) {
+      try {
+        const verified = await verifyServerEmployeeOperationalProfile({
+          adminDb: params.adminDb,
+          uid: auth.uid,
+          email: params.actor?.email,
+          businessId: scopedBizId,
+          actorBranchId: (params.actor?.branch_id || params.actor?.branchId || "").trim() || undefined,
+          actorRole: roleNorm,
+          isSuperAdmin: auth.isSuperAdmin,
+          capability: "cash"
+        });
+        verifiedEmployeeId = verified.employeeId || null;
+        verifiedOperationalProfile = verified.operationalProfile;
+      } catch (err: any) {
+        if (err instanceof ServerProfileVerificationError) {
+          profileBlockCode = err.code;
+          profileBlockReason = err.message;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // Check active session, pending outgoing transfers, recent teller transactions, and tenant catalog
+    let activeSession: TillSession | null = null;
+    if (till.active_session_id && params.adminDb && typeof params.adminDb.collection === "function") {
+      try {
+        const sessSnap = await params.adminDb.collection("till_sessions").doc(till.active_session_id).get();
+        if (sessSnap && sessSnap.exists) {
+          const sessData = { id: sessSnap.id || till.active_session_id, ...sessSnap.data() } as TillSession;
+          if (sessData.business_id === scopedBizId && sessData.till_id === till.id) {
+            activeSession = sessData;
+          }
+        }
+      } catch {
+        activeSession = null;
+      }
+    }
+
+    let pendingReservedCents = 0;
+    let pendingTransfersCount = 0;
+    if (params.adminDb && typeof params.adminDb.collection === "function") {
+      try {
+        const trfCol = params.adminDb.collection("internal_transfers");
+        if (trfCol && typeof trfCol.where === "function") {
+          const trfSnap = await trfCol.where("business_id", "==", scopedBizId).get();
+          for (const d of trfSnap?.docs || []) {
+            const tr = typeof d.data === "function" ? d.data() : d.data;
+            if (!tr) continue;
+            const st = String(tr.status || "").toUpperCase();
+            if (st !== "PENDING_APPROVAL" && st !== "PENDING") continue;
+            const isOutSrc =
+              (!tr.source_type || String(tr.source_type).toUpperCase() === "TILL") &&
+              tr.source_id === till.id;
+            const isInDest =
+              String(tr.destination_type || "").toUpperCase() === "TILL" &&
+              tr.destination_id === till.id;
+            if (isOutSrc || isInDest) {
+              pendingTransfersCount += 1;
+            }
+            if (isOutSrc && String(tr.currency || "").toUpperCase() === tillCurrency) {
+              pendingReservedCents += Math.round(Number(tr.amount_cents || 0));
+            }
+          }
+        }
+      } catch {
+        // Non-fatal for read context; transaction endpoint re-verifies inside atomic tx
+      }
+    }
+
+    const recentTransactions: TillOperationalContextRecentTx[] = [];
+    if (params.adminDb && typeof params.adminDb.collection === "function") {
+      try {
+        const ttxCol = params.adminDb.collection("teller_transactions");
+        if (ttxCol && typeof ttxCol.where === "function") {
+          const ttxSnap = await ttxCol
+            .where("business_id", "==", scopedBizId)
+            .where("till_id", "==", till.id)
+            .get();
+          const rows = (ttxSnap?.docs || [])
+            .map((d: any) => ({ id: d.id, ...(typeof d.data === "function" ? d.data() : d.data) }))
+            .filter((r: any) => String(r.status || "").toUpperCase() === "POSTED")
+            .sort((a: any, b: any) => String(b.created_at || "").localeCompare(String(a.created_at || "")))
+            .slice(0, 5);
+          for (const r of rows) {
+            recentTransactions.push({
+              id: r.id,
+              createdAt: r.created_at || "",
+              businessDate: r.business_date || getHaitiDateString(),
+              transactionTypeCode: r.transaction_type_code,
+              transactionTypeName: r.transaction_type_name,
+              description: r.description || r.transaction_type_name || "Opération guichet",
+              amountCents: Math.round(Number(r.amount_cents || 0)),
+              currency: (String(r.currency || tillCurrency).toUpperCase() === "USD" ? "USD" : "HTG") as "HTG" | "USD",
+              flowBehavior: r.flow_behavior === -1 ? -1 : 1,
+              ledgerTransactionId: r.ledger_transaction_id
+            });
+          }
+        }
+      } catch {
+        // Best-effort recent history preview
+      }
+    }
+
+    // Verify individual till assignment ownership (same strict logic as postTellerCashOperation)
+    const assignedTellerId = String(till.assigned_teller_id || "").trim();
+    let actorOwnsTill = false;
+    if (auth.isSuperAdmin) {
+      actorOwnsTill = true;
+    } else if (assignedTellerId) {
+      if (assignedTellerId === auth.uid || (verifiedEmployeeId && assignedTellerId === verifiedEmployeeId)) {
+        actorOwnsTill = true;
+      } else if (params.adminDb && typeof params.adminDb.collection === "function") {
+        try {
+          const empSnap = await params.adminDb.collection("employees").doc(assignedTellerId).get();
+          if (empSnap && empSnap.exists) {
+            const empData = empSnap.data() || {};
+            const linkedUid = String(empData.firebase_uid || empData.uid || empData.userId || "").trim();
+            const empEmail = String(empData.email || "").trim().toLowerCase();
+            const actorEmail = String(params.actor?.email || "").trim().toLowerCase();
+            if ((linkedUid && linkedUid === auth.uid) || (actorEmail && empEmail && actorEmail === empEmail)) {
+              actorOwnsTill = true;
+              if (!verifiedEmployeeId) verifiedEmployeeId = assignedTellerId;
+            }
+          }
+        } catch {
+          actorOwnsTill = false;
+        }
+      }
+    }
+
+    // Load & filter operational catalog server-side via TransactionMappingEngine (Single Source of Truth)
+    const allCatalog = await this.loadTenantTransactionTypes(params.adminDb, scopedBizId);
+    const allowedOperations: CashierAllowedOperation[] = [];
+    const effectiveProfileForCatalog = verifiedOperationalProfile || (isTeller ? "teller" : null);
+
+    if (effectiveProfileForCatalog === "teller" && !profileBlockCode) {
+      for (const op of allCatalog) {
+        if (op.isActive === false) continue;
+        if (this.isInternalTransferOrClearingType(op)) continue;
+        const opCurr = String(op.currency || "ALL").trim().toUpperCase();
+        if (opCurr !== "ALL" && opCurr !== tillCurrency) continue;
+
+        const profileCheck = TransactionMappingEngine.isOperationAllowedForProfile(
+          op,
+          "teller",
+          roleNorm
+        );
+        if (!profileCheck.isAllowed) continue;
+
+        const accounting = this.resolveTillOperationAccounting(op, till);
+        if (!accounting.valid) continue;
+
+        allowedOperations.push({
+          id: op.id,
+          code: op.code,
+          name: op.name,
+          category: op.category,
+          behavior: accounting.flowBehavior,
+          currency: (opCurr === "HTG" || opCurr === "USD" ? opCurr : "ALL") as "HTG" | "USD" | "ALL",
+          description: op.description || "",
+          resolvedDebitAccountCode: accounting.debitAccountCode,
+          resolvedDebitAccountName: accounting.debitAccountName,
+          resolvedCreditAccountCode: accounting.creditAccountCode,
+          resolvedCreditAccountName: accounting.creditAccountName,
+          requiresExchangeRate: accounting.requiresExchangeRate
+        });
+      }
+    }
+
+    // Determine authoritative canCreateTransaction & blockReason
+    let canCreateTransaction = true;
+    let blockCode: string | null = null;
+    let blockReason: string | null = null;
+
+    if (!auth.isSuperAdmin && !isTeller) {
+      canCreateTransaction = false;
+      blockCode = "FORBIDDEN_ROLE";
+      blockReason = `Le rôle [${roleNorm}] dispose de droits de supervision/administration mais n'est pas autorisé à exécuter des opérations de guichet individuel (réservé au caissier affecté).`;
+    } else if (profileBlockCode) {
+      canCreateTransaction = false;
+      blockCode = profileBlockCode;
+      blockReason = profileBlockReason || "Profil opérationnel 'teller' requis pour opérer une caisse.";
+    } else if (till.status === "LOCKED") {
+      canCreateTransaction = false;
+      blockCode = "TILL_LOCKED";
+      blockReason = `La caisse "${till.name}" est actuellement suspendue ou verrouillée.`;
+    } else if (!assignedTellerId) {
+      canCreateTransaction = false;
+      blockCode = "TILL_UNASSIGNED";
+      blockReason = `La caisse "${till.name}" n'est affectée à aucun caissier.`;
+    } else if (!actorOwnsTill) {
+      canCreateTransaction = false;
+      blockCode = "TILL_ASSIGNED_TO_ANOTHER_TELLER";
+      blockReason = `Cette caisse est affectée à un autre caissier (${till.assigned_teller_name || assignedTellerId}).`;
+    } else if (till.status !== "OPEN" || !till.active_session_id) {
+      canCreateTransaction = false;
+      blockCode = "TILL_NOT_OPEN";
+      blockReason = `Aucune session active n'est ouverte sur la caisse "${till.name}". Ouvrez d'abord une session de caisse.`;
+    } else if (activeSession && activeSession.status !== "ACTIVE") {
+      canCreateTransaction = false;
+      blockCode = "TILL_SESSION_INACTIVE";
+      blockReason = `La session [${activeSession.id}] n'est pas active (statut: ${activeSession.status}).`;
+    } else if (allowedOperations.length === 0) {
+      canCreateTransaction = false;
+      blockCode = "NO_ALLOWED_OPERATIONS";
+      blockReason = `Aucune opération du catalogue n'est autorisée pour votre profil sur cette caisse ${tillCurrency}.`;
+    }
+
+    const balanceCents = Math.round(Number(till.balance_cents || 0));
+    const availableBalanceCents = Math.max(0, balanceCents - pendingReservedCents);
+    const employeeName =
+      till.assigned_teller_name ||
+      params.actor?.email ||
+      auth.uid;
+
+    return {
+      businessId: scopedBizId,
+      actorUid: auth.uid,
+      employeeId: verifiedEmployeeId,
+      employeeName,
+      effectiveRole: roleNorm,
+      operationalProfile: verifiedOperationalProfile,
+      businessDate: getHaitiDateString(),
+      till: {
+        id: till.id,
+        name: till.name,
+        currency: tillCurrency,
+        branchId: till.branch_id,
+        departmentId: (till as any).department_id || (till as any).departmentId || null,
+        status: till.status,
+        linkedAccountCode,
+        balanceCents,
+        pendingReservedCents,
+        availableBalanceCents,
+        assignedTellerId: assignedTellerId || null,
+        assignedTellerName: till.assigned_teller_name || null
+      },
+      session: activeSession
+        ? {
+            id: activeSession.id,
+            status: activeSession.status,
+            openedAt: activeSession.opened_at,
+            businessDate: activeSession.business_date,
+            openingBalanceCents: Math.round(Number(activeSession.opening_balance_cents || 0)),
+            totalInflowsCents: Math.round(Number(activeSession.total_inflows_cents || 0)),
+            totalOutflowsCents: Math.round(Number(activeSession.total_outflows_cents || 0)),
+            expectedClosingCents: Math.round(Number(activeSession.expected_closing_cents || balanceCents))
+          }
+        : null,
+      canCreateTransaction,
+      blockCode,
+      blockReason,
+      allowedOperations,
+      permissions: {
+        canSwitchProfile: false,
+        canEditAccounts: false,
+        canSelectTill: false,
+        canSelectCurrency: false,
+        canInitiateTransfers:
+          auth.isSuperAdmin ||
+          ["OWNER", "ADMIN", "MANAGER", "MASTER_HEAD_TELLER", "HEAD_TELLER", "SENIOR_TELLER", "JUNIOR_TELLER", "TELLER"].includes(roleNorm),
+        canApproveTransfers: auth.isSuperAdmin || canApproveInternalTransferRole(roleNorm),
+        canSuperviseTill: auth.isSuperAdmin || canSuperviseTillLifecycleRole(roleNorm),
+        isReadOnly: roleNorm === "AUDITOR" || !canCreateTransaction
+      },
+      recentTransactions,
+      pendingTransfersCount
+    };
+  }
+
+  /**
+   * P0-2.3 + Unified Operational Cashier Engine:
+   * Atomic Teller Cash Operation — resolves catalog & double-entry mapping server-side,
+   * validates active till session & open accounting period, enforces available liquidity,
+   * and writes ONE balanced GL entry + teller_transactions + cash_tills balance + till_sessions totals
+   * + forensic audit log + idempotency key in a SINGLE Firestore transaction.
    */
   public static async postTellerCashOperation(params: {
     adminDb: any;
@@ -992,10 +1479,9 @@ export class CashContainerAdminService {
     idempotencyKey: string;
     body: Record<string, any>;
     nowMs?: number;
-  }): Promise<{ replayed: boolean; transactionId: string; ledgerTransactionId: string; newBalanceCents: number }> {
+  }): Promise<UnifiedCashierTransactionResult> {
     const body = params.body || {};
     const tillId = typeof body.tillId === "string" ? body.tillId.trim() : "";
-    const flowBehavior = body.flowBehavior === -1 ? -1 : 1;
     const amountCents = body.amountCents;
     if (!tillId) {
       throw new FinopsException("MISSING_TILL_ID", "L'identifiant de la caisse est requis.");
@@ -1024,7 +1510,7 @@ export class CashContainerAdminService {
 
     let verifiedActorEmployeeId: string | undefined;
     let verifiedActorBranchId: string | undefined;
-    let verifiedOperationalProfile: string | undefined;
+    let verifiedOperationalProfile: "teller" | "vendeur" | "polyvalent" | undefined;
     try {
       const verified = await verifyServerEmployeeOperationalProfile({
         adminDb: params.adminDb,
@@ -1059,9 +1545,124 @@ export class CashContainerAdminService {
       claimedBusinessId: body.businessId ?? body.business_id
     });
 
+    // Detect Unified Catalog Mode (when transactionTypeCode or transactionTypeId is provided)
+    const requestedTypeCode =
+      typeof body.transactionTypeCode === "string" && body.transactionTypeCode.trim()
+        ? body.transactionTypeCode.trim()
+        : typeof body.transaction_type_code === "string" && body.transaction_type_code.trim()
+        ? body.transaction_type_code.trim()
+        : "";
+    const requestedTypeId =
+      typeof body.transactionTypeId === "string" && body.transactionTypeId.trim()
+        ? body.transactionTypeId.trim()
+        : typeof body.transaction_type_id === "string" && body.transaction_type_id.trim()
+        ? body.transaction_type_id.trim()
+        : "";
+    const isUnifiedCatalogMode = Boolean(requestedTypeCode || requestedTypeId);
+
+    // Pre-resolve catalog operation server-side before starting transaction
+    let resolvedCatalogOp: TransactionTypeItem | null = null;
+    if (isUnifiedCatalogMode) {
+      const catalog = await this.loadTenantTransactionTypes(params.adminDb, authPre.businessId);
+      resolvedCatalogOp =
+        catalog.find(
+          (item) =>
+            (requestedTypeId && item.id === requestedTypeId) ||
+            (requestedTypeCode && item.code === requestedTypeCode)
+        ) || null;
+
+      if (!resolvedCatalogOp) {
+        throw new FinopsException(
+          "TRANSACTION_TYPE_NOT_FOUND",
+          `Type de transaction introuvable dans le catalogue entreprise (${requestedTypeCode || requestedTypeId}).`
+        );
+      }
+      if (resolvedCatalogOp.isActive === false) {
+        throw new FinopsException(
+          "TRANSACTION_TYPE_INACTIVE",
+          `Le type de transaction [${resolvedCatalogOp.code} - ${resolvedCatalogOp.name}] est désactivé.`
+        );
+      }
+      if (this.isInternalTransferOrClearingType(resolvedCatalogOp)) {
+        throw new FinopsException(
+          "INTERNAL_TRANSFER_WORKFLOW_REQUIRED",
+          `Les transferts internes et comptes de compensation (${resolvedCatalogOp.code}) doivent impérativement passer par le workflow Transfert Interne avec approbation Maker-Checker.`
+        );
+      }
+      const profileCheck = TransactionMappingEngine.isOperationAllowedForProfile(
+        resolvedCatalogOp,
+        verifiedOperationalProfile || "teller",
+        roleNorm
+      );
+      if (!profileCheck.isAllowed) {
+        throw new FinopsException(
+          "OPERATION_FORBIDDEN_FOR_PROFILE",
+          profileCheck.reason || `L'opération [${resolvedCatalogOp.code}] n'est pas autorisée pour votre profil opérationnel.`
+        );
+      }
+
+      // Reject client attempt to supply custom/forged debit or credit account codes in unified cashier mode
+      const clientDebit = typeof body.debitAccountCode === "string" ? body.debitAccountCode.trim() : typeof body.debit_account_code === "string" ? body.debit_account_code.trim() : "";
+      const clientCredit = typeof body.creditAccountCode === "string" ? body.creditAccountCode.trim() : typeof body.credit_account_code === "string" ? body.credit_account_code.trim() : "";
+      if ((clientDebit || clientCredit) && !authPre.isSuperAdmin) {
+        throw new FinopsException(
+          "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN",
+          "Les comptes comptables Débit/Crédit sont déterminés automatiquement par le serveur et ne peuvent pas être modifiés par le caissier."
+        );
+      }
+    } else if (
+      (typeof body.category === "string" && body.category.trim().toLowerCase() === "internal transfers") ||
+      String(body.debitAccountCode || "").trim() === "1910" ||
+      String(body.creditAccountCode || "").trim() === "1910"
+    ) {
+      throw new FinopsException(
+        "INTERNAL_TRANSFER_WORKFLOW_REQUIRED",
+        "Les transferts internes (compte 1910) doivent passer par le module Transfert Interne avec approbation Maker-Checker."
+      );
+    }
+
+    // Validate optional exchange rate strictly for FX operations (never accept <= 0 or NaN)
+    const rawExchangeRate = body.exchangeRate ?? body.exchange_rate;
+    let validatedExchangeRate: number | undefined;
+    if (rawExchangeRate !== undefined && rawExchangeRate !== null && rawExchangeRate !== "") {
+      const parsedRate = Number(rawExchangeRate);
+      if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
+        throw new FinopsException(
+          "INVALID_EXCHANGE_RATE",
+          "Le taux de change appliqué doit être un nombre strictement positif."
+        );
+      }
+      validatedExchangeRate = parsedRate;
+    }
+
+    const legacyFlowBehavior: 1 | -1 = body.flowBehavior === -1 ? -1 : 1;
+    const requestedSessionId =
+      typeof body.sessionId === "string" && body.sessionId.trim()
+        ? body.sessionId.trim()
+        : typeof body.session_id === "string" && body.session_id.trim()
+        ? body.session_id.trim()
+        : "";
+    const periodKey = resolvePeriodKeyFromIsoDate(undefined, params.nowMs);
+
     const execRes = await FinancialTransactionContext.execute<
-      { till: CashTill; tillRef: any; pendingReservedCents: number },
-      { transactionId: string; ledgerTransactionId: string; newBalanceCents: number }
+      {
+        till: CashTill;
+        tillRef: any;
+        session: TillSession | null;
+        sessionRef: any | null;
+        pendingReservedCents: number;
+        periodClosed: boolean;
+        periodKey: string;
+        accounting: {
+          debitAccountCode: string;
+          debitAccountName: string;
+          creditAccountCode: string;
+          creditAccountName: string;
+          flowBehavior: 1 | -1;
+          requiresExchangeRate: boolean;
+        };
+      },
+      Omit<UnifiedCashierTransactionResult, "replayed">
     >({
       adminDb: params.adminDb,
       authorization: {
@@ -1075,12 +1676,17 @@ export class CashContainerAdminService {
       idempotencyKey: params.idempotencyKey,
       requestPayload: {
         tillId,
+        sessionId: requestedSessionId || undefined,
         amountCents,
-        flowBehavior,
+        flowBehavior: isUnifiedCatalogMode ? resolvedCatalogOp?.behavior : legacyFlowBehavior,
+        transactionTypeCode: resolvedCatalogOp?.code,
+        transactionTypeId: resolvedCatalogOp?.id,
         currency: body.currency,
-        debitAccountCode: body.debitAccountCode,
-        creditAccountCode: body.creditAccountCode,
-        businessReference: body.businessReference
+        debitAccountCode: isUnifiedCatalogMode ? undefined : body.debitAccountCode,
+        creditAccountCode: isUnifiedCatalogMode ? undefined : body.creditAccountCode,
+        businessReference: body.businessReference,
+        description: typeof body.description === "string" ? body.description.trim() : undefined,
+        exchangeRate: validatedExchangeRate
       },
       nowMs: params.nowMs,
       prepareReads: async (transaction, auth) => {
@@ -1093,9 +1699,19 @@ export class CashContainerAdminService {
         if (till.business_id !== auth.businessId) {
           throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Accès inter-tenant interdit.");
         }
-        if (till.status !== "OPEN" || !till.active_session_id) {
-          throw new FinopsException("TILL_NOT_OPEN", "La caisse doit être ouverte pour cette opération.");
+        if (till.status === "LOCKED") {
+          throw new FinopsException("TILL_LOCKED", `La caisse "${till.name}" est suspendue ou verrouillée.`);
         }
+        if (till.status !== "OPEN" || !till.active_session_id) {
+          throw new FinopsException("TILL_NOT_OPEN", "La caisse doit être ouverte avec une session active pour cette opération.");
+        }
+        if (requestedSessionId && requestedSessionId !== till.active_session_id) {
+          throw new FinopsException(
+            "TILL_SESSION_CONFLICT",
+            `Conflit de session de caisse : la session demandée [${requestedSessionId}] ne correspond plus à la session active [${till.active_session_id}].`
+          );
+        }
+
         if (!auth.isSuperAdmin && isBranchScopedTellerRole(auth.role)) {
           const actorBranch = (verifiedActorBranchId || params.actor?.branch_id || params.actor?.branchId || "").trim();
           if (!actorBranch || actorBranch !== (till.branch_id || "").trim()) {
@@ -1133,9 +1749,109 @@ export class CashContainerAdminService {
           }
         }
 
+        // Verify till_sessions/{active_session_id} inside the atomic transaction
+        const sessionRef = params.adminDb.collection("till_sessions").doc(till.active_session_id);
+        const sessionSnap = await transaction.get(sessionRef);
+        let session: TillSession | null = null;
+        if (sessionSnap && sessionSnap.exists) {
+          session = { id: till.active_session_id, ...sessionSnap.data() } as TillSession;
+          if (session.business_id !== auth.businessId || session.till_id !== till.id) {
+            throw new FinopsException(
+              "TILL_SESSION_CONFLICT",
+              `Incohérence sur la session active [${till.active_session_id}] de la caisse.`
+            );
+          }
+          if (String(session.status || "").toUpperCase() !== "ACTIVE") {
+            throw new FinopsException(
+              "TILL_SESSION_INACTIVE",
+              `La session de caisse [${till.active_session_id}] n'est plus active (statut: ${session.status}).`
+            );
+          }
+          if (session.currency && String(session.currency).toUpperCase() !== String(till.currency).toUpperCase()) {
+            throw new FinopsException(
+              "CURRENCY_MISMATCH",
+              `Incohérence de devise entre la session (${session.currency}) et la caisse (${till.currency}).`
+            );
+          }
+        } else if (isUnifiedCatalogMode || requestedSessionId) {
+          throw new FinopsException(
+            "TILL_SESSION_NOT_FOUND",
+            `Session de caisse active [${till.active_session_id}] introuvable. Veuillez rouvrir une session valide.`
+          );
+        }
+
+        // Verify accounting period is open (fail-closed against closed periods)
+        const periodRef = params.adminDb
+          .collection(ACCOUNTING_PERIODS_COLLECTION)
+          .doc(buildAccountingPeriodDocId(auth.businessId, periodKey));
+        const periodSnap = await transaction.get(periodRef);
+        const periodClosed = Boolean(
+          periodSnap && periodSnap.exists && String(periodSnap.data()?.status || "").toUpperCase() === "CLOSED"
+        );
+
+        // Authoritative accounting resolution
+        const tillCurrency = (String(till.currency || "HTG").trim().toUpperCase() === "USD" ? "USD" : "HTG") as "HTG" | "USD";
+        const tillCashAccount =
+          (till.linked_account_code || "").trim() || CashAccountMapping.resolveTillAccount(tillCurrency).accountCode;
+
+        let accounting: {
+          debitAccountCode: string;
+          debitAccountName: string;
+          creditAccountCode: string;
+          creditAccountName: string;
+          flowBehavior: 1 | -1;
+          requiresExchangeRate: boolean;
+        };
+
+        if (isUnifiedCatalogMode && resolvedCatalogOp) {
+          const opCurr = String(resolvedCatalogOp.currency || "ALL").trim().toUpperCase();
+          if (opCurr !== "ALL" && opCurr !== tillCurrency) {
+            throw new FinopsException(
+              "CURRENCY_MISMATCH",
+              `L'opération [${resolvedCatalogOp.code}] est restreinte à la devise ${opCurr} et ne peut pas être exécutée sur une caisse ${tillCurrency}.`
+            );
+          }
+          const resolved = this.resolveTillOperationAccounting(resolvedCatalogOp, till);
+          if (!resolved.valid) {
+            throw new FinopsException(
+              resolved.errorCode || "INVALID_CASH_OPERATION_MAPPING",
+              resolved.error || "Mapping comptable invalide pour cette opération."
+            );
+          }
+          accounting = {
+            debitAccountCode: resolved.debitAccountCode,
+            debitAccountName: resolved.debitAccountName,
+            creditAccountCode: resolved.creditAccountCode,
+            creditAccountName: resolved.creditAccountName,
+            flowBehavior: resolved.flowBehavior,
+            requiresExchangeRate: resolved.requiresExchangeRate
+          };
+        } else {
+          const debitCode =
+            typeof body.debitAccountCode === "string" && body.debitAccountCode.trim()
+              ? body.debitAccountCode.trim()
+              : legacyFlowBehavior === 1
+              ? tillCashAccount
+              : "2010";
+          const creditCode =
+            typeof body.creditAccountCode === "string" && body.creditAccountCode.trim()
+              ? body.creditAccountCode.trim()
+              : legacyFlowBehavior === 1
+              ? "4010"
+              : tillCashAccount;
+          accounting = {
+            debitAccountCode: debitCode,
+            debitAccountName: debitCode,
+            creditAccountCode: creditCode,
+            creditAccountName: creditCode,
+            flowBehavior: legacyFlowBehavior,
+            requiresExchangeRate: false
+          };
+        }
+
         // Compute pending_reserved from outgoing PENDING_APPROVAL internal_transfers so reserved funds cannot be double-spent
         let pendingReservedCents = 0;
-        if (flowBehavior === -1) {
+        if (accounting.flowBehavior === -1) {
           const transfersCol = params.adminDb.collection("internal_transfers");
           if (typeof transfersCol?.where === "function") {
             const q = transfersCol
@@ -1156,13 +1872,31 @@ export class CashContainerAdminService {
           }
         }
 
-        return { till, tillRef, pendingReservedCents };
+        return {
+          till,
+          tillRef,
+          session,
+          sessionRef: session ? sessionRef : null,
+          pendingReservedCents,
+          periodClosed,
+          periodKey,
+          accounting
+        };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
+        if (reads.periodClosed) {
+          throw new FinopsException(
+            "ACCOUNTING_PERIOD_CLOSED",
+            `Opération refusée : la période comptable [${reads.periodKey}] est clôturée.`
+          );
+        }
+
         const till = reads.till;
-        const currentBalance = till.balance_cents ?? 0;
+        const { debitAccountCode, creditAccountCode, flowBehavior } = reads.accounting;
+        const currentBalance = Math.round(Number(till.balance_cents ?? 0));
         const delta = flowBehavior === 1 ? amountCents : -amountCents;
         const newBalanceCents = currentBalance + delta;
+
         if (flowBehavior === -1) {
           const availableBalanceCents = Math.max(0, currentBalance - (reads.pendingReservedCents || 0));
           if (amountCents > availableBalanceCents) {
@@ -1179,6 +1913,16 @@ export class CashContainerAdminService {
           );
         }
 
+        const effectiveDescription =
+          typeof body.description === "string" && body.description.trim()
+            ? body.description.trim()
+            : resolvedCatalogOp?.name || "Opération guichet";
+        const effectiveCategory = resolvedCatalogOp?.category || (typeof body.category === "string" ? body.category : "CASH_OPERATION");
+        const businessReference =
+          typeof body.businessReference === "string" && body.businessReference.trim()
+            ? body.businessReference.trim()
+            : `TTX_${till.id}_${Date.now()}`;
+
         const blueprint = AccountingValidator.validateLedgerIntent({
           rawClientPayload: body,
           businessId: auth.businessId,
@@ -1186,56 +1930,165 @@ export class CashContainerAdminService {
           currency: body.currency || till.currency,
           expectedCurrency: till.currency,
           amountCents,
-          debitAccountCode: body.debitAccountCode || (flowBehavior === 1 ? till.linked_account_code : "2010"),
-          creditAccountCode: body.creditAccountCode || (flowBehavior === 1 ? "4010" : till.linked_account_code),
-          businessReference: body.businessReference || `TTX_${till.id}_${Date.now()}`,
+          debitAccountCode,
+          creditAccountCode,
+          businessReference,
           type: flowBehavior === 1 ? "INCOME" : "EXPENSE",
-          description: typeof body.description === "string" && body.description.trim() ? body.description.trim() : "Opération guichet",
-          category: typeof body.category === "string" ? body.category : "CASH_OPERATION",
+          description: effectiveDescription,
+          category: effectiveCategory,
           source: "SYSTEM",
           tillId: till.id,
           tillSessionId: till.active_session_id
         });
 
         const glId = `tx_ttx_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-        const glEntry = AccountingValidator.buildOfficialLedgerEntry({
+        const ttxId = `ttx_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+        const businessDate = getHaitiDateString(new Date(serverIsoDate));
+        const operatorName =
+          till.assigned_teller_name ||
+          (typeof body.operatorName === "string" && body.operatorName.trim() ? body.operatorName.trim() : "") ||
+          params.actor?.email ||
+          auth.uid;
+        const departmentId =
+          typeof body.departmentId === "string" && body.departmentId.trim()
+            ? body.departmentId.trim()
+            : typeof body.department_id === "string" && body.department_id.trim()
+            ? body.department_id.trim()
+            : undefined;
+        const customerName =
+          typeof body.customerName === "string" && body.customerName.trim()
+            ? body.customerName.trim()
+            : typeof body.customer_name === "string" && body.customer_name.trim()
+            ? body.customer_name.trim()
+            : undefined;
+
+        const baseGlEntry = AccountingValidator.buildOfficialLedgerEntry({
           id: glId,
           blueprint,
           signerId: auth.uid,
           serverIsoDate
         });
-        const ttxId = `ttx_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
 
-        transaction.set(params.adminDb.collection("ledger_transactions").doc(glId), glEntry);
-        transaction.set(params.adminDb.collection("teller_transactions").doc(ttxId), {
+        const enrichedGlEntry: Record<string, any> = {
+          ...baseGlEntry,
+          postedAt: serverIsoDate,
+          teller_transaction_id: ttxId,
+          ...(resolvedCatalogOp
+            ? {
+                transaction_type_id: resolvedCatalogOp.id,
+                transaction_type_code: resolvedCatalogOp.code,
+                transaction_type_name: resolvedCatalogOp.name
+              }
+            : {}),
+          ...(verifiedActorEmployeeId ? { employeeId: verifiedActorEmployeeId } : {}),
+          employeeName: operatorName,
+          ...(departmentId ? { departmentId, department_id: departmentId } : {}),
+          ...(verifiedOperationalProfile ? { operational_profile: verifiedOperationalProfile } : {}),
+          ...(validatedExchangeRate !== undefined ? { exchange_rate: validatedExchangeRate } : {}),
+          metadata: {
+            ...(baseGlEntry.metadata || {}),
+            tellerTransactionId: ttxId,
+            tillId: till.id,
+            tillName: till.name,
+            sessionId: till.active_session_id,
+            ...(resolvedCatalogOp ? { transactionTypeCode: resolvedCatalogOp.code } : {}),
+            ...(customerName ? { customerName } : {}),
+            ...(validatedExchangeRate !== undefined ? { exchangeRate: validatedExchangeRate } : {})
+          }
+        };
+
+        const tellerTxRecord: Record<string, any> = {
           id: ttxId,
           business_id: auth.businessId,
           branch_id: till.branch_id,
           till_id: till.id,
           session_id: till.active_session_id,
           operator_id: auth.uid,
+          operator_name: operatorName,
+          ...(verifiedActorEmployeeId ? { employee_id: verifiedActorEmployeeId } : {}),
+          ...(departmentId ? { department_id: departmentId } : {}),
+          ...(resolvedCatalogOp
+            ? {
+                transaction_type_id: resolvedCatalogOp.id,
+                transaction_type_code: resolvedCatalogOp.code,
+                transaction_type_name: resolvedCatalogOp.name
+              }
+            : {}),
+          category: effectiveCategory,
+          description: effectiveDescription,
           amount_cents: amountCents,
           currency: blueprint.currency,
           flow_behavior: flowBehavior,
+          debit_account_code: debitAccountCode,
+          credit_account_code: creditAccountCode,
           ledger_transaction_id: glId,
+          business_date: businessDate,
+          business_reference: blueprint.businessReference,
+          ...(customerName ? { customer_name: customerName } : {}),
+          ...(validatedExchangeRate !== undefined ? { exchange_rate: validatedExchangeRate } : {}),
           status: "POSTED",
           created_at: serverIsoDate
-        });
+        };
+
+        transaction.set(params.adminDb.collection("ledger_transactions").doc(glId), enrichedGlEntry);
+        transaction.set(params.adminDb.collection("teller_transactions").doc(ttxId), tellerTxRecord);
         transaction.set(
           reads.tillRef,
           { balance_cents: newBalanceCents, updated_at: serverIsoDate },
           { merge: true }
         );
 
+        // Keep active till_sessions running totals atomically synchronized with till movements
+        if (reads.session && reads.sessionRef) {
+          const prevIn = Math.round(Number(reads.session.total_inflows_cents || 0));
+          const prevOut = Math.round(Number(reads.session.total_outflows_cents || 0));
+          const nextIn = flowBehavior === 1 ? prevIn + amountCents : prevIn;
+          const nextOut = flowBehavior === -1 ? prevOut + amountCents : prevOut;
+          const openingBal = Math.round(Number(reads.session.opening_balance_cents || 0));
+          transaction.set(
+            reads.sessionRef,
+            {
+              total_inflows_cents: nextIn,
+              total_outflows_cents: nextOut,
+              expected_closing_cents: openingBal + nextIn - nextOut,
+              updated_at: serverIsoDate
+            },
+            { merge: true }
+          );
+        }
+
+        const newAvailableBalanceCents = Math.max(0, newBalanceCents - (reads.pendingReservedCents || 0));
+
         return {
-          result: { transactionId: ttxId, ledgerTransactionId: glId, newBalanceCents },
+          result: {
+            transactionId: ttxId,
+            ledgerTransactionId: glId,
+            newBalanceCents,
+            availableBalanceCents: newAvailableBalanceCents,
+            debitAccountCode,
+            creditAccountCode,
+            flowBehavior,
+            currency: blueprint.currency,
+            sessionId: till.active_session_id,
+            transactionTypeCode: resolvedCatalogOp?.code,
+            transactionTypeName: resolvedCatalogOp?.name,
+            businessReference: blueprint.businessReference,
+            postedAt: serverIsoDate
+          },
           audit: {
             action: "TELLER_CASH_OPERATION_POSTED",
             referenceId: ttxId,
             status: "SUCCESS",
-            details: `Opération guichet ${ttxId} (${flowBehavior === 1 ? "+" : "-"}${amountCents}c ${blueprint.currency})`,
+            details: `Opération guichet ${ttxId} [${resolvedCatalogOp?.code || "CASH"}] (${flowBehavior === 1 ? "+" : "-"}${amountCents}c ${blueprint.currency}, D:${debitAccountCode}/C:${creditAccountCode})`,
             beforeState: { balance_cents: currentBalance },
-            afterState: { balance_cents: newBalanceCents, ledgerTransactionId: glId }
+            afterState: {
+              balance_cents: newBalanceCents,
+              ledgerTransactionId: glId,
+              sessionId: till.active_session_id,
+              transactionTypeCode: resolvedCatalogOp?.code || null,
+              debitAccountCode,
+              creditAccountCode
+            }
           }
         };
       }
@@ -1416,6 +2269,19 @@ export class CashContainerAdminService {
     };
   }
 
+  private static mapCashInfrastructureError(
+    err: any,
+    fallbackCode: string,
+    fallbackMessage: string
+  ): FinopsException {
+    if (err instanceof FinopsException) return err;
+    const classified = classifyFirebaseBackendError(err, { quotaHttpStatus: 429 });
+    if (classified.isInfrastructureError) {
+      return new FinopsException(classified.code, classified.message);
+    }
+    return new FinopsException(fallbackCode, fallbackMessage);
+  }
+
   /**
    * Shared strict read-authorization guard for Till Balance & Till Statement endpoints.
    * Enforces authentication, active membership, tenant isolation, role whitelist,
@@ -1432,7 +2298,16 @@ export class CashContainerAdminService {
       throw new FinopsException("MISSING_TILL_ID", "L'identifiant de la caisse est requis.");
     }
 
-    const tillSnap = await params.adminDb.collection("cash_tills").doc(cleanTillId).get();
+    let tillSnap: any;
+    try {
+      tillSnap = await params.adminDb.collection("cash_tills").doc(cleanTillId).get();
+    } catch (err: any) {
+      throw this.mapCashInfrastructureError(
+        err,
+        "TILL_AUTHORIZATION_UNAVAILABLE",
+        `Impossible de vérifier la caisse [${cleanTillId}] auprès de Firestore : ${err?.message || "service indisponible"}`
+      );
+    }
     if (!tillSnap || !tillSnap.exists) {
       throw new FinopsException("TILL_NOT_FOUND", `La caisse [${cleanTillId}] est introuvable.`);
     }
@@ -1486,7 +2361,16 @@ export class CashContainerAdminService {
       const assignedId = String(till.assigned_teller_id || "").trim();
       let ownsTill = assignedId !== "" && assignedId === auth.uid;
       if (!ownsTill && assignedId) {
-        const empSnap = await params.adminDb.collection("employees").doc(assignedId).get();
+        let empSnap: any;
+        try {
+          empSnap = await params.adminDb.collection("employees").doc(assignedId).get();
+        } catch (err: any) {
+          throw this.mapCashInfrastructureError(
+            err,
+            "TILL_AUTHORIZATION_UNAVAILABLE",
+            `Impossible de vérifier l'affectation du guichetier auprès de Firestore : ${err?.message || "service indisponible"}`
+          );
+        }
         if (empSnap?.exists) {
           const emp = empSnap.data() || {};
           const linkedUid = String(emp.firebase_uid || emp.uid || emp.userId || "").trim();
@@ -1572,8 +2456,8 @@ export class CashContainerAdminService {
         calculated_at: now.toISOString()
       };
     } catch (err: any) {
-      if (err instanceof FinopsException) throw err;
-      throw new FinopsException(
+      throw this.mapCashInfrastructureError(
+        err,
         "TILL_BALANCE_CALCULATION_FAILED",
         `Impossible de calculer le solde comptable autoritaire de la caisse [${till.id}] : ${err?.message || "erreur interne"}`
       );
@@ -1636,8 +2520,8 @@ export class CashContainerAdminService {
         includePeriodComparison: params.includePeriodComparison
       });
     } catch (err: any) {
-      if (err instanceof FinopsException) throw err;
-      throw new FinopsException(
+      throw this.mapCashInfrastructureError(
+        err,
         "TILL_STATEMENT_CALCULATION_FAILED",
         `Impossible de générer le relevé autoritaire de la caisse [${till.id}] : ${err?.message || "erreur interne"}`
       );

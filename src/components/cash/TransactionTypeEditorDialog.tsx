@@ -269,6 +269,16 @@ export const TransactionTypeEditorDialog: React.FC<TransactionTypeEditorDialogPr
     return { ...rec, targetDir };
   }, [isEditing, name, category, direction]);
 
+  const accountPool = useMemo(() => {
+    const map = new Map<string, { code: string; name: string }>();
+    const source = chartAccounts.length > 0 ? chartAccounts : COMMON_ACCOUNTS;
+    source.forEach((acc) => map.set(acc.code, { code: acc.code, name: acc.name }));
+    COMMON_ACCOUNTS.forEach((acc) => {
+      if (!map.has(acc.code)) map.set(acc.code, { code: acc.code, name: acc.name });
+    });
+    return Array.from(map.values()).sort((a, b) => a.code.localeCompare(b.code));
+  }, [chartAccounts]);
+
   if (!isOpen) return null;
 
   const flowInfo = TransactionMappingEngine.calculateFlowBehavior(debitCode, creditCode);
@@ -375,16 +385,6 @@ export const TransactionTypeEditorDialog: React.FC<TransactionTypeEditorDialogPr
   const canEditTransactionTypes = ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"].includes(
     (currentRole || "").trim().toUpperCase()
   );
-
-  const accountPool = useMemo(() => {
-    const map = new Map<string, { code: string; name: string }>();
-    const source = chartAccounts.length > 0 ? chartAccounts : COMMON_ACCOUNTS;
-    source.forEach((acc) => map.set(acc.code, { code: acc.code, name: acc.name }));
-    COMMON_ACCOUNTS.forEach((acc) => {
-      if (!map.has(acc.code)) map.set(acc.code, { code: acc.code, name: acc.name });
-    });
-    return Array.from(map.values()).sort((a, b) => a.code.localeCompare(b.code));
-  }, [chartAccounts]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

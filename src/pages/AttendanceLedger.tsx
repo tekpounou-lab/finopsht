@@ -127,9 +127,6 @@ export default function AttendanceLedger({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const [overrideTarget, setOverrideTarget] = useState<AttendanceRecord | null>(null);
-  const [overrideStatus, setOverrideStatus] = useState<string>("NORMAL");
-  const [overrideHours, setOverrideHours] = useState<number>(8);
-  const [overrideReason, setOverrideReason] = useState<string>("");
 
   // Scan HUD state
   const [scannedQrString, setScannedQrString] = useState<string>("");
@@ -720,110 +717,21 @@ export default function AttendanceLedger({
     }
   }, [attendanceRecords, current_business_id, currentRole, currentUser, employees, isOffline, onAddEvent, onAddForensicLog, onUpdateAttendance, scannedQrString, employeeBadges, isMuted, language]);
 
-  const handleOverrideSubmit = async () => {
-    if (!overrideTarget || !overrideReason.trim()) return;
-
-    if (!hasPermission(currentRole, "canOverrideAttendance")) {
-      toast.error(language === "fr" ? "Droit refusé: Votre rôle ne dispose pas de la permission de corriger les temps." : language === "ht" ? "Aksè refize: Wòl ou pa pèmèt ou korije lè yo." : "Access denied: Your role does not have permission to correct time.");
-      return;
-    }
-
-    const targetIndex = attendanceRecords.findIndex((r) => r.id === overrideTarget.id);
-    if (targetIndex === -1) return;
-
-    const resolvedActorId = auth?.currentUser?.uid || currentUser?.id || "";
-    const resolvedActorName = currentUser?.name || auth?.currentUser?.displayName || currentRole;
-
-    const updated = [...attendanceRecords];
-    const oldState = JSON.stringify(updated[targetIndex]);
-
-    const item = { ...updated[targetIndex] };
-    item.status = overrideStatus as any;
-    item.realHours = overrideHours;
-    item.variance = calculateAttendanceVariance(overrideHours, item.plannedHours);
-    item.overrideReason = overrideReason;
-    item.overrideBy = currentRole;
-    updated[targetIndex] = item;
-
-    const newState = JSON.stringify(item);
-
-    try {
-      await AttendanceRepository.updateRecord(item.id, {
-        employeeId: item.employeeId,
-        business_id: item.business_id || current_business_id,
-        branchId: item.branchId,
-        departmentId: item.departmentId,
-        date: item.date,
-        checkIn: item.checkIn,
-        checkOut: item.checkOut,
-        plannedHours: item.plannedHours,
-        status: item.status,
-        realHours: item.realHours,
-        variance: item.variance,
-        overrideReason: item.overrideReason,
-        overrideBy: item.overrideBy
-      }, {
-        id: resolvedActorId,
-        name: resolvedActorName,
-        role: currentRole,
-        business_id: current_business_id
-      });
-
-      onUpdateAttendance(updated);
-      onAddForensicLog({
-        id: "f_" + Math.random().toString(36).substring(2, 9),
-        timestamp: new Date().toISOString(),
-        userId: resolvedActorId,
-        userName: resolvedActorName,
-        userRole: currentRole,
-        business_id: current_business_id,
-        action: "ATTENDANCE_OVERRIDE",
-        beforeState: oldState,
-        afterState: newState,
-        ipAddress: getLocalIP(),
-        userAgent: window.navigator.userAgent,
-        signature: generateSignature({ oldState, newState }),
-      });
-
-      setOverrideTarget(null);
-      setOverrideReason("");
-    } catch (e: any) {
-      console.error("[AttendanceLedger] Repository update failed:", e);
-      toast.error(e?.message || (language === "fr" ? "Erreur de synchronisation Firebase." : "Firebase sync error."));
-    }
-  };
-
-  const handleGlobalOverrideSave = async (newRecord: AttendanceRecord, reason: string) => {
-    const resolvedActorId = auth?.currentUser?.uid || currentUser?.id || "";
-    const resolvedActorName = currentUser?.name || auth?.currentUser?.displayName || currentRole;
-
-    try {
-      await AttendanceRepository.updateRecord(newRecord.id, {
-        ...newRecord,
-        business_id: newRecord.business_id || current_business_id,
-        overrideReason: reason,
-        overrideBy: currentRole
-      }, {
-        id: resolvedActorId,
-        name: resolvedActorName,
-        role: currentRole,
-        business_id: current_business_id
-      });
-
-      const existingIndex = attendanceRecords.findIndex(r => r.id === newRecord.id);
+  const handleOverrideSuccess = useCallback(
+    (savedRecord: AttendanceRecord) => {
+      const existingIndex = localAttendanceRecords.findIndex((r) => r.id === savedRecord.id);
       if (existingIndex >= 0) {
-        const updated = [...attendanceRecords];
-        updated[existingIndex] = newRecord;
-        onUpdateAttendance(updated);
+        const updated = [...localAttendanceRecords];
+        updated[existingIndex] = savedRecord;
+        handleLocalUpdateAttendance(updated);
       } else {
-        onUpdateAttendance([newRecord, ...attendanceRecords]);
+        handleLocalUpdateAttendance([savedRecord, ...localAttendanceRecords]);
       }
-    } catch (e: any) {
-      console.error("[AttendanceLedger] Global repository update failed:", e);
-      toast.error(e?.message || "Global Sync Error");
-      throw e;
-    }
-  };
+      setOverrideTarget(null);
+      setIsGlobalOverrideOpen(false);
+    },
+    [localAttendanceRecords, handleLocalUpdateAttendance]
+  );
 
   const handleRecalculate = async () => {
     if (currentRole !== 'OWNER' && currentRole !== 'MANAGER') {
@@ -835,10 +743,10 @@ export default function AttendanceLedger({
 
     const updated = attendanceRecords.map(rec => {
       if (rec.overrideBy) return rec; // Ne pas toucher aux dérogations
-      if (!rec.checkOut) return rec;
+      if (!rec.checkIn || !rec.checkOut) return rec;
 
-      const [inH, inM, inS] = rec.checkIn.split(":").map(Number);
-      const [outH, outM, outS] = rec.checkOut.split(":").map(Number);
+      const [inH, inM, inS = 0] = rec.checkIn.split(":").map(Number);
+      const [outH, outM, outS = 0] = rec.checkOut.split(":").map(Number);
       const hoursClocked = Math.round(((outH * 3600 + outM * 60 + outS) - (inH * 3600 + inM * 60 + inS)) / 360) / 10;
       
       const variance = calculateAttendanceVariance(hoursClocked, rec.plannedHours);
@@ -855,7 +763,7 @@ export default function AttendanceLedger({
     // Persist recalculated records via server API before committing React state
     try {
       for (const rec of updated) {
-        if (rec.overrideBy || !rec.checkOut) continue;
+        if (rec.overrideBy || !rec.checkIn || !rec.checkOut) continue;
         await AttendanceRepository.updateRecord(rec.id, {
           employeeId: rec.employeeId,
           date: rec.date,
@@ -1107,8 +1015,7 @@ export default function AttendanceLedger({
         onToggleSelectAll={handleToggleSelectAll}
         onOverrideClick={(rec) => {
           setOverrideTarget(rec);
-          setOverrideHours(rec.realHours);
-          setOverrideStatus(rec.status);
+          setIsGlobalOverrideOpen(true);
         }}
       />
 
@@ -1199,84 +1106,22 @@ export default function AttendanceLedger({
         </div>
       )}
 
-      {/* Override Modal */}
-      {overrideTarget && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-amber-500/40 rounded-xl p-5 shadow-2xl w-full max-w-md animate-in zoom-in-95 font-mono text-xs">
-            <h5 className="text-sm font-bold text-amber-500 flex items-center gap-2 mb-4 border-b border-slate-800 pb-3">
-              <AlertTriangle className="w-5 h-5" />
-              Correction Manuelle (Forensic)
-            </h5>
-            
-            <div className="mb-4 bg-slate-950 p-3 rounded border border-slate-800">
-               <div className="text-slate-400 mb-1">Employé : <span className="font-bold text-slate-200">{overrideTarget.employeeName}</span></div>
-               <div className="text-slate-400 mb-1">Date : <span className="font-bold text-slate-200">{overrideTarget.date}</span></div>
-               <div className="text-slate-400">Heures : <span className="font-bold text-slate-200">{overrideTarget.realHours}h</span> (Prévu: {overrideTarget.plannedHours}h)</div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4 mb-4">
-              <div>
-                <label className="block text-[10px] text-slate-400 mb-1 uppercase">État Assigné</label>
-                <select
-                  value={overrideStatus}
-                  onChange={(e) => setOverrideStatus(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-slate-300 outline-none focus:border-amber-500"
-                >
-                  <option value="NORMAL">NORMAL (Présent)</option>
-                  <option value="LATE">LATE (En retard)</option>
-                  <option value="ABSENT">ABSENT</option>
-                  <option value="EXCUSED">EXCUSED (Absence excusée)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-400 mb-1 uppercase">Heures Retenues</label>
-                <input
-                  type="number"
-                  value={overrideHours}
-                  onChange={(e) => setOverrideHours(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-slate-300 font-mono outline-none focus:border-amber-500"
-                />
-              </div>
-            </div>
-            <div className="mb-4">
-              <label className="block text-[10px] text-slate-400 mb-1 uppercase">Justification Légale (Obligatoire) *</label>
-              <textarea
-                placeholder="Raison du forçage manuel (sera audité)..."
-                value={overrideReason}
-                onChange={(e) => setOverrideReason(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-slate-300 min-h-[60px] outline-none font-sans focus:border-amber-500"
-              />
-            </div>
-            <div className="flex justify-end gap-3 pt-3 border-t border-slate-800">
-              <button
-                onClick={() => setOverrideTarget(null)}
-                className="px-4 py-2 font-bold text-slate-400 hover:text-slate-200 font-sans"
-              >
-                Annuler
-              </button>
-              <button
-                onClick={handleOverrideSubmit}
-                disabled={!overrideReason.trim()}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-amber-950 font-bold rounded disabled:opacity-50 font-sans"
-              >
-                Sauvegarder et Auditer
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Global Override Dialog */}
-      <AttendanceOverrideDialog 
-        isOpen={isGlobalOverrideOpen} 
-        onClose={() => setIsGlobalOverrideOpen(false)}
+      {/* Unified Manual Attendance Override Dialog (Global + Row-level) */}
+      <AttendanceOverrideDialog
+        isOpen={isGlobalOverrideOpen}
+        onClose={() => {
+          setIsGlobalOverrideOpen(false);
+          setOverrideTarget(null);
+        }}
         employees={employees.filter(e => e.business_id === current_business_id)}
         attendanceRecords={localAttendanceRecords}
+        branches={branches.filter(b => b.business_id === current_business_id)}
+        departments={departments}
         currentRole={currentRole}
         currentUser={currentUser}
         current_business_id={current_business_id}
-        onSave={handleGlobalOverrideSave}
-        onAddForensicLog={onAddForensicLog}
+        initialRecord={overrideTarget}
+        onOverrideSuccess={handleOverrideSuccess}
       />
 
       {/* Unified QR Scanner / Kiosk Modal */}

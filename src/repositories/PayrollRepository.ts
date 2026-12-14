@@ -1,3 +1,4 @@
+import * as firestoreSdk from "firebase/firestore";
 import { 
   collection, 
   query, 
@@ -18,10 +19,21 @@ import { RuntimeEvent } from "../modules/runtime/types";
 import { EventBus } from "../modules/runtime/EventBus";
 import { PaginatedRepository, PaginatedResult } from "./PaginatedRepository";
 import { PayrollService } from "../services/payroll/PayrollService";
+import { PayrollLockService } from "../services/payroll/PayrollLockService";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 import { LedgerRepository } from "./LedgerRepository";
 import { FinopsException } from "../modules/runtime/FinopsException";
 import { hasPermission } from "../permissions/role.permissions";
+import { FirestoreReadTelemetry } from "../services/observability/FirestoreReadTelemetry";
+import { isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
+
+function guardedLimit(count: number) {
+  try {
+    return typeof (firestoreSdk as any).limit === "function" ? [(firestoreSdk as any).limit(count)] : [];
+  } catch {
+    return [];
+  }
+}
 
 export interface SealPayrollParams {
   cycle: PayrollCycle;
@@ -48,17 +60,36 @@ export const PayrollRepository = {
    */
   async listCyclesByBusiness(businessId: string): Promise<PayrollCycle[]> {
     if (!businessId) return [];
-    const path = `payroll_cycles`;
+    const started = Date.now();
     try {
       const q = query(
         collection(db, "payroll_cycles"),
-        where("business_id", "==", businessId)
+        where("business_id", "==", businessId),
+        ...guardedLimit(200)
       );
       const snap = await getDocs(q);
+      FirestoreReadTelemetry.record({
+        operation: "payroll.listCyclesByBusiness",
+        collection: "payroll_cycles",
+        outcome: "FIRESTORE_READ",
+        firestoreQueries: 1,
+        docsRead: snap.docs.length,
+        durationMs: Date.now() - started,
+      });
       return snap.docs
         .map(d => ({ id: d.id, ...d.data() } as PayrollCycle))
         .filter(c => !(c as any).deleted && (c as any).deleted !== "true");
     } catch (error) {
+      const isQuota = isQuotaExceededError(error);
+      if (isQuota) markFirestoreQuotaExceeded();
+      FirestoreReadTelemetry.record({
+        operation: "payroll.listCyclesByBusiness",
+        collection: "payroll_cycles",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: 1,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+      });
       console.warn("[PayrollRepository] Failed to fetch cycles list (quota/offline fallback):", error);
       return [];
     }
@@ -175,6 +206,8 @@ export const PayrollRepository = {
         event
       );
 
+      PayrollLockService.invalidateBusiness(cycle.business_id);
+
       try {
         EventBus.publish(event);
       } catch (busErr) {
@@ -205,11 +238,23 @@ export const PayrollRepository = {
 
     const ref = doc(db, "payroll_cycles", cycleId);
 
-    // PAY-INT-002: Check cycle immutability before updating
+    // PAY-INT-002: Check cycle immutability before updating (fail-closed on any Firestore error)
+    const immutabilityStart = Date.now();
+    let existingBusinessId: string | undefined;
     try {
       const existingSnap = await getDoc(ref);
+      FirestoreReadTelemetry.record({
+        operation: "payroll.updateCycle.immutabilityCheck",
+        collection: "payroll_cycles",
+        outcome: "FIRESTORE_READ",
+        firestoreQueries: 1,
+        docsRead: existingSnap.exists() ? 1 : 0,
+        durationMs: Date.now() - immutabilityStart,
+        isPayrollLock: true,
+      });
       if (existingSnap.exists()) {
         const existingData = existingSnap.data() as PayrollCycle;
+        existingBusinessId = existingData.business_id || (existingData as any).businessId;
         if (existingData.business_id && existingData.business_id !== updates.business_id) {
           throw new Error(`[MultiTenancyViolation] Cycle ${cycleId} belongs to business '${existingData.business_id}', cannot update under '${updates.business_id}'.`);
         }
@@ -224,7 +269,23 @@ export const PayrollRepository = {
       if (checkErr.message?.includes("CycleImmutabilityViolation") || checkErr.message?.includes("MultiTenancyViolation")) {
         throw checkErr;
       }
-      console.warn("[PayrollRepository] Cycle immutability read check warning:", checkErr);
+      const isQuota = isQuotaExceededError(checkErr);
+      if (isQuota) {
+        markFirestoreQuotaExceeded();
+      }
+      FirestoreReadTelemetry.record({
+        operation: "payroll.updateCycle.immutabilityCheck",
+        collection: "payroll_cycles",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: 1,
+        docsRead: 0,
+        durationMs: Date.now() - immutabilityStart,
+        isPayrollLock: true,
+      });
+      // Fail-closed: never proceed with a cycle mutation if immutability cannot be verified
+      throw new Error(
+        `Vérification du verrouillage de paie impossible (fail-closed): ${checkErr?.message || (isQuota ? "Quota limit exceeded" : "Firestore indisponible")}`
+      );
     }
 
     try {
@@ -232,6 +293,12 @@ export const PayrollRepository = {
         ...updates,
         updated_at: serverTimestamp()
       }, { merge: true });
+      const targetBizId = updates.business_id || existingBusinessId;
+      if (targetBizId) {
+        PayrollLockService.invalidateBusiness(targetBizId);
+      } else {
+        PayrollLockService.invalidateAll();
+      }
 
       // If excludedEmployeeIds are updated, clean up existing records for those employees
       if (Array.isArray(updates.excludedEmployeeIds) && updates.excludedEmployeeIds.length > 0) {
@@ -285,25 +352,49 @@ export const PayrollRepository = {
    */
   async getPayrollRecords(businessId: string): Promise<PayrollRecord[]> {
     if (!businessId) return [];
+    const started = Date.now();
+    let queries = 0;
     try {
+      queries += 1;
       let snap = await getDocs(
         query(
           collection(db, "payroll_records"),
-          where("business_id", "==", businessId)
+          where("business_id", "==", businessId),
+          ...guardedLimit(500)
         )
       );
       if (snap.empty) {
+        queries += 1;
         snap = await getDocs(
           query(
             collection(db, "payroll_records"),
-            where("businessId", "==", businessId)
+            where("businessId", "==", businessId),
+            ...guardedLimit(500)
           )
         );
       }
+      FirestoreReadTelemetry.record({
+        operation: "payroll.getPayrollRecords",
+        collection: "payroll_records",
+        outcome: "FIRESTORE_READ",
+        firestoreQueries: queries,
+        docsRead: snap.docs.length,
+        durationMs: Date.now() - started,
+      });
       return snap.docs
         .map((d) => ({ id: d.id, ...d.data() } as PayrollRecord))
         .filter((r) => !(r as any).deleted);
     } catch (err) {
+      const isQuota = isQuotaExceededError(err);
+      if (isQuota) markFirestoreQuotaExceeded();
+      FirestoreReadTelemetry.record({
+        operation: "payroll.getPayrollRecords",
+        collection: "payroll_records",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: queries,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+      });
       console.warn("[PayrollRepository] Failed to fetch payroll records:", err);
       return [];
     }
@@ -418,8 +509,18 @@ export const PayrollRepository = {
     const ref = doc(db, "payroll_cycles", cycleId);
     let cycleData: Partial<PayrollCycle> = { id: cycleId, business_id: businessId };
 
+    const delCheckStart = Date.now();
     try {
       const snap = await getDoc(ref);
+      FirestoreReadTelemetry.record({
+        operation: "payroll.deleteCycle.immutabilityCheck",
+        collection: "payroll_cycles",
+        outcome: "FIRESTORE_READ",
+        firestoreQueries: 1,
+        docsRead: snap.exists() ? 1 : 0,
+        durationMs: Date.now() - delCheckStart,
+        isPayrollLock: true,
+      });
       if (snap.exists()) {
         cycleData = snap.data() as PayrollCycle;
         if (["SEALED", "LOCKED", "VALIDATED", "PAID"].includes(cycleData.status || "")) {
@@ -428,7 +529,23 @@ export const PayrollRepository = {
       }
     } catch (readErr: any) {
       if (readErr.message?.includes("CycleImmutabilityViolation")) throw readErr;
-      console.warn("[PayrollRepository] Fetching cycle before delete failed (quota or offline):", readErr);
+      const isQuota = isQuotaExceededError(readErr);
+      if (isQuota) {
+        markFirestoreQuotaExceeded();
+      }
+      FirestoreReadTelemetry.record({
+        operation: "payroll.deleteCycle.immutabilityCheck",
+        collection: "payroll_cycles",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: 1,
+        docsRead: 0,
+        durationMs: Date.now() - delCheckStart,
+        isPayrollLock: true,
+      });
+      // Fail-closed: never delete a cycle if immutability cannot be verified
+      throw new Error(
+        `Vérification du verrouillage de paie impossible (fail-closed): ${readErr?.message || (isQuota ? "Quota limit exceeded" : "Firestore indisponible")}`
+      );
     }
 
     // Query associated child payroll_records to soft-delete them as well
@@ -516,6 +633,7 @@ export const PayrollRepository = {
         ...forensicLog,
         business_id: businessId
       });
+      PayrollLockService.invalidateBusiness(businessId);
       markLocalDeleted();
       console.debug(`[Payroll] Cycle deleted successfully. {softDelete: true, childRecordsMarked: ${childRecordRefs.length}}`);
     } catch (error: any) {
@@ -683,6 +801,7 @@ export const PayrollRepository = {
         });
 
         await batch.commit();
+        PayrollLockService.invalidateBusiness(businessId);
         return;
       } catch (error) {
         console.error("[PayrollRepository] Admin batch seal failed:", error);
@@ -770,6 +889,7 @@ export const PayrollRepository = {
         ...forensicLog,
         business_id: businessId
       });
+      PayrollLockService.invalidateBusiness(businessId);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `payroll_cycles/${cycle.id}/rollback`);
       throw error;
@@ -820,6 +940,7 @@ export const PayrollRepository = {
     if (!response.ok) {
       throw new Error(data?.message || `Échec scellement paie (${response.status})`);
     }
+    PayrollLockService.invalidateBusiness(params.businessId);
     return {
       replayed: Boolean(data.replayed),
       cycle: data.cycle,
@@ -875,6 +996,7 @@ export const PayrollRepository = {
     if (!response.ok) {
       throw new Error(data?.message || `Échec contre-passation paie (${response.status})`);
     }
+    PayrollLockService.invalidateBusiness(params.businessId);
     return {
       replayed: Boolean(data.replayed),
       reversalCycle: data.reversalCycle,
@@ -889,15 +1011,35 @@ export const PayrollRepository = {
    */
   async getPayslipsByCycle(businessId: string, cycleId: string): Promise<Payslip[]> {
     if (!businessId || !cycleId) return [];
+    const started = Date.now();
     try {
       const q = query(
         collection(db, "payslips"),
         where("business_id", "==", businessId),
-        where("payroll_cycle_id", "==", cycleId)
+        where("payroll_cycle_id", "==", cycleId),
+        ...guardedLimit(500)
       );
       const snap = await getDocs(q);
+      FirestoreReadTelemetry.record({
+        operation: "payroll.getPayslipsByCycle",
+        collection: "payslips",
+        outcome: "FIRESTORE_READ",
+        firestoreQueries: 1,
+        docsRead: snap.docs.length,
+        durationMs: Date.now() - started,
+      });
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as Payslip));
     } catch (error) {
+      const isQuota = isQuotaExceededError(error);
+      if (isQuota) markFirestoreQuotaExceeded();
+      FirestoreReadTelemetry.record({
+        operation: "payroll.getPayslipsByCycle",
+        collection: "payslips",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: 1,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+      });
       handleFirestoreError(error, OperationType.LIST, "payslips");
       return [];
     }

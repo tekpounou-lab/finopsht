@@ -309,3 +309,99 @@ export interface CustomerTransfer {
   
   notes?: string;
 }
+
+export interface CashierAllowedOperation {
+  id: string;
+  code: string;
+  name: string;
+  category: string;
+  behavior: 1 | -1 | 0;
+  currency: "HTG" | "USD" | "ALL";
+  description?: string;
+  resolvedDebitAccountCode: string;
+  resolvedDebitAccountName: string;
+  resolvedCreditAccountCode: string;
+  resolvedCreditAccountName: string;
+  requiresExchangeRate?: boolean;
+}
+
+export interface TillOperationalContextRecentTx {
+  id: string;
+  createdAt: string;
+  businessDate: string;
+  transactionTypeCode?: string;
+  transactionTypeName?: string;
+  description: string;
+  amountCents: number;
+  currency: CurrencyCode;
+  flowBehavior: 1 | -1;
+  ledgerTransactionId?: string;
+}
+
+export interface TillOperationalContext {
+  businessId: string;
+  actorUid: string;
+  employeeId: string | null;
+  employeeName: string;
+  effectiveRole: string;
+  operationalProfile: "teller" | "vendeur" | "polyvalent" | null;
+  businessDate: string;
+  till: {
+    id: string;
+    name: string;
+    currency: CurrencyCode;
+    branchId: string;
+    departmentId?: string | null;
+    status: CashTill["status"];
+    linkedAccountCode: string;
+    balanceCents: number;
+    pendingReservedCents: number;
+    availableBalanceCents: number;
+    assignedTellerId: string | null;
+    assignedTellerName: string | null;
+  };
+  session: {
+    id: string;
+    status: TillSessionStatus;
+    openedAt: string;
+    businessDate: string;
+    openingBalanceCents: number;
+    totalInflowsCents: number;
+    totalOutflowsCents: number;
+    expectedClosingCents: number;
+  } | null;
+  canCreateTransaction: boolean;
+  blockCode: string | null;
+  blockReason: string | null;
+  allowedOperations: CashierAllowedOperation[];
+  permissions: {
+    canSwitchProfile: false;
+    canEditAccounts: false;
+    canSelectTill: false;
+    canSelectCurrency: false;
+    canInitiateTransfers: boolean;
+    canApproveTransfers: boolean;
+    canSuperviseTill: boolean;
+    isReadOnly: boolean;
+  };
+  recentTransactions: TillOperationalContextRecentTx[];
+  pendingTransfersCount: number;
+}
+
+export interface UnifiedCashierTransactionResult {
+  replayed: boolean;
+  transactionId: string;
+  ledgerTransactionId: string;
+  newBalanceCents: number;
+  availableBalanceCents?: number;
+  debitAccountCode?: string;
+  creditAccountCode?: string;
+  flowBehavior?: 1 | -1;
+  currency?: CurrencyCode;
+  sessionId?: string;
+  transactionTypeCode?: string;
+  transactionTypeName?: string;
+  businessReference?: string;
+  postedAt?: string;
+}
+

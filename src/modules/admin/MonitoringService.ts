@@ -2,6 +2,7 @@
 import { EventBus } from "../runtime/EventBus";
 import { AdminRepository, isValidHealthTenantId } from "./AdminRepository";
 import { ModuleHealth } from "./types";
+import { isFirestoreQuotaExhausted } from "../../utils/resilientFirestore";
 
 export class MonitoringService {
   private static instance: MonitoringService;
@@ -100,7 +101,7 @@ export class MonitoringService {
   }
 
   public async reportCurrentHealth(): Promise<void> {
-    if (!this.currentBusinessId && !this.isPlatformMode) {
+    if ((!this.currentBusinessId && !this.isPlatformMode) || isFirestoreQuotaExhausted()) {
       return;
     }
     const health: ModuleHealth = {
@@ -125,6 +126,6 @@ export class MonitoringService {
       } catch {
         // Prevent background interval error from bubbling up
       }
-    }, 60000); // Report every minute
+    }, 300000); // Report every 5 minutes to preserve Firestore quota
   }
 }

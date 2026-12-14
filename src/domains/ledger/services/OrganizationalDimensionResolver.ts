@@ -2,6 +2,7 @@ import { Employee, Department, Branch, LedgerTransaction } from "../../../types"
 import { DepartmentAliasEngine } from "../../organization/services/DepartmentAliasEngine";
 import { ReferenceResolver } from "../../../services/ReferenceResolver";
 import { applyDoubleEntryRules } from "../../../services/AccountingEngine";
+import { toDateOnly } from "../../../utils/dateNormalization";
 
 export type RHResolutionStatus =
   | "RESOLVED" // Fully resolved through RH hierarchy or consistent CSV matching
@@ -185,7 +186,10 @@ export class OrganizationalDimensionResolver {
     const financialErrors: string[] = [];
 
     // --- 1. FINANCIAL VALIDATION ---
-    const rawDate = rawRow.date || defaultAccountingDate;
+    const trimmedRowDate = typeof rawRow.date === "string" ? rawRow.date.trim() : "";
+    const rawDateInput = trimmedRowDate || defaultAccountingDate;
+    const normalizedRowDate = toDateOnly(rawDateInput);
+    const rawDate = normalizedRowDate || rawDateInput;
     const rawType = (rawRow.type || "INCOME").toUpperCase().trim();
     const rawCategory = (rawRow.category || "GENERAL").trim();
     const rawDescription = (rawRow.description || `Transaction ${rawCategory}`).trim();
@@ -203,8 +207,8 @@ export class OrganizationalDimensionResolver {
       financialErrors.push(`Montant invalide (${rawRow.amount}): doit être un nombre strictement positif.`);
     }
 
-    if (!rawDate || isNaN(new Date(rawDate).getTime())) {
-      financialErrors.push(`Date invalide (${rawDate}).`);
+    if (!normalizedRowDate) {
+      financialErrors.push(`Date invalide (${rawDateInput}).`);
     }
 
     const isFinanciallyValid = financialErrors.length === 0;

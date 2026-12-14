@@ -8,11 +8,21 @@ import { PayrollPolicyRepository } from "../../repositories/PayrollPolicyReposit
 import { PayrollPolicyResolver } from "./PayrollPolicyResolver";
 import { generateSignature } from "../../data";
 import { EventBus } from "../../modules/runtime/EventBus";
+import * as firestoreSdk from "firebase/firestore";
 import { doc, setDoc, serverTimestamp, getDocs, query, collection, where } from "firebase/firestore";
 import { db } from "../../lib/firebase";
 import { AccountingEngine } from "../AccountingEngine";
 import { FinopsException } from "../../modules/runtime/FinopsException";
 import { EmployeeReceivableService } from "./EmployeeReceivableService";
+import { PayrollLockService } from "./PayrollLockService";
+
+function guardedLimit(count: number) {
+  try {
+    return typeof (firestoreSdk as any).limit === "function" ? [(firestoreSdk as any).limit(count)] : [];
+  } catch {
+    return [];
+  }
+}
 
 export interface ProcessPayrollCycleOptions {
   currentUser?: { name: string; id: string; role?: string };
@@ -56,28 +66,9 @@ export const PayrollService = {
       return [];
     }
 
-    console.debug(`[Payroll] Starting calculation for cycle: ${cycle.id}`);
-
-    // Emit PAYROLL_CYCLE_READY over EventBus
-    EventBus.publish(
-      EventBus.createEvent({
-        type: "PAYROLL_CYCLE_READY",
-        businessId,
-        module: "PAYROLL",
-        aggregate: "PayrollCycle",
-        payload: {
-          cycleId: cycle.id,
-          cycleName: cycle.cycleName || cycle.label,
-          startDate: cycle.startDate,
-          endDate: cycle.endDate,
-          business_id: businessId,
-        },
-      })
-    );
-
     console.debug(`[Payroll] Starting calculation for cycle: ${cycle.id} in business ${businessId}`);
 
-    // Emit PAYROLL_CYCLE_READY over EventBus
+    // Emit PAYROLL_CYCLE_READY over EventBus (single emission)
     EventBus.publish(
       EventBus.createEvent({
         type: "PAYROLL_CYCLE_READY",
@@ -205,7 +196,7 @@ export const PayrollService = {
 
     if (salaryAdvances.length === 0 && businessId) {
       try {
-        const snap = await getDocs(query(collection(db, "salary_advances"), where("business_id", "==", businessId)));
+        const snap = await getDocs(query(collection(db, "salary_advances"), where("business_id", "==", businessId), ...guardedLimit(500)));
         salaryAdvances = snap.docs.map((d) => ({ id: d.id, ...d.data() } as SalaryAdvance));
       } catch (err) {
         console.warn("[Payroll] Could not fetch salary_advances:", err);
@@ -214,7 +205,7 @@ export const PayrollService = {
 
     if (attendanceRecords.length === 0 && businessId) {
       try {
-        const snap = await getDocs(query(collection(db, "attendance_records"), where("business_id", "==", businessId)));
+        const snap = await getDocs(query(collection(db, "attendance_records"), where("business_id", "==", businessId), ...guardedLimit(500)));
         attendanceRecords = snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord));
       } catch (err) {
         console.warn("[Payroll] Could not fetch attendance_records:", err);
@@ -223,7 +214,7 @@ export const PayrollService = {
 
     if (ledgerTransactions.length === 0 && businessId) {
       try {
-        const snap = await getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", businessId)));
+        const snap = await getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", businessId), ...guardedLimit(500)));
         ledgerTransactions = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LedgerTransaction));
       } catch (err) {
         console.warn("[Payroll] Could not fetch ledger_transactions:", err);
@@ -756,6 +747,9 @@ export const PayrollService = {
       );
     }
 
+    // Invalidate tenant payroll lock cache immediately after cycle status transition
+    PayrollLockService.invalidateBusiness(businessId);
+
     // Emit event
     EventBus.publish(
       EventBus.createEvent({
@@ -928,6 +922,9 @@ export const PayrollService = {
     if (options.onAddForensicLog) {
       options.onAddForensicLog(forensicLog);
     }
+
+    // Immediately invalidate tenant payroll lock cache upon confirmed sealing
+    PayrollLockService.invalidateBusiness(businessId);
 
     // Emit event over bus and handler
     EventBus.publish(
@@ -1121,6 +1118,9 @@ export const PayrollService = {
     if (options.onAddForensicLog) {
       options.onAddForensicLog(forensicLog);
     }
+
+    // Immediately invalidate tenant payroll lock cache upon confirmed reversal
+    PayrollLockService.invalidateBusiness(businessId);
 
     // 7. Emit events
     EventBus.publish(

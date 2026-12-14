@@ -19,6 +19,7 @@ import { tenantQuery } from "../services/firestore/realtimeManager";
 import { mapAttendanceRecord } from "../utils/caseConverter";
 import { safeFetchJson } from "../utils/safeFetch";
 import { extractCanonicalBusinessId } from "../domains/attendance/AttendanceAuthorizationService";
+import { PayrollLockService } from "../services/payroll/PayrollLockService";
 
 export interface AttendanceSession {
   sessionId: string;
@@ -79,73 +80,31 @@ export interface AttendanceAdjustmentRequest {
   createdAt: any;
 }
 
-// Short-lived in-memory caches to make QR scanning near-instantaneous
-const periodLockCache = new Map<string, { timestamp: number; lockedCycles: any[] }>();
+// Short-lived in-memory cache for employee active checks during rapid QR scanning
 const employeeActiveCache = new Map<string, { timestamp: number; emp: Employee }>();
 
 export const AttendanceRepository = {
   /**
-   * Checks if a target date is inside a LOCKED or SEALED payroll cycle for the tenant.
-   * Uses a 30-second memory cache to eliminate redundant network roundtrips during rapid QR scanning.
+   * Invalidates cached payroll lock state for a business tenant.
+   */
+  invalidatePeriodLockCache(businessId?: string): void {
+    if (businessId) {
+      PayrollLockService.invalidateBusiness(businessId);
+    } else {
+      PayrollLockService.invalidateAll();
+    }
+  },
+
+  /**
+   * Checks if a target date is inside a LOCKED, PESSIMISTIC_LOCKED, SEALED, or PAID payroll cycle.
+   * Delegates to centralized fail-closed PayrollLockService (30s tenant-scoped TTL + in-flight deduplication
+   * + automatic invalidation on payroll lifecycle events).
    */
   async verifyPeriodLock(businessId: string, dateStr: string, options?: { bypassCache?: boolean }): Promise<void> {
-    if (!businessId || !dateStr) {
-      throw new Error("Pointage refusé: Contexte entreprise ou date manquant pour vérification de période.");
-    }
-
-    const now = Date.now();
-    let lockedCycles: any[] = [];
-    const cached = !options?.bypassCache ? periodLockCache.get(businessId) : undefined;
-
-    if (cached && now - cached.timestamp < 5000) {
-      lockedCycles = cached.lockedCycles;
-    } else {
-      try {
-        const lockedStatuses = ["LOCKED", "PESSIMISTIC_LOCKED", "SEALED", "PAID"];
-        const [snapSnake, snapCamel] = await Promise.all([
-          getDocs(
-            query(
-              collection(db, "payroll_cycles"),
-              where("business_id", "==", businessId),
-              where("status", "in", lockedStatuses)
-            )
-          ),
-          getDocs(
-            query(
-              collection(db, "payroll_cycles"),
-              where("businessId", "==", businessId),
-              where("status", "in", lockedStatuses)
-            )
-          )
-        ]);
-        const merged = new Map<string, any>();
-        snapSnake.docs.forEach((d) => merged.set(d.id, { id: d.id, ...d.data() }));
-        snapCamel.docs.forEach((d) => merged.set(d.id, { id: d.id, ...d.data() }));
-        lockedCycles = Array.from(merged.values());
-        periodLockCache.set(businessId, { timestamp: now, lockedCycles });
-      } catch (e: any) {
-        throw new Error(
-          `Vérification du verrouillage de paie impossible (fail-closed): ${e?.message || "Erreur Firestore"}`
-        );
-      }
-    }
-
-    for (const cycle of lockedCycles) {
-      const startDate = cycle.startDate || cycle.periodStart;
-      const endDate = cycle.endDate || cycle.periodEnd;
-
-      if (!startDate || !endDate) {
-        throw new Error(
-          `Vérification du verrouillage de paie impossible (fail-closed): bornes de dates manquantes sur le cycle verrouillé (${cycle.id || "unknown"}).`
-        );
-      }
-
-      if (dateStr >= startDate && dateStr <= endDate) {
-        throw new Error(
-          `Période verrouillée: Impossible de modifier le pointage pour une période de paie clôturée ou verrouillée (Cycle: ${cycle.cycleName || cycle.label || cycle.id}, Statut: ${cycle.status}).`
-        );
-      }
-    }
+    await PayrollLockService.verifyDateUnlocked(businessId, dateStr, {
+      bypassCache: options?.bypassCache,
+      operation: "attendance.verifyPeriodLock",
+    });
   },
 
   /**
@@ -309,7 +268,6 @@ export const AttendanceRepository = {
       throw new Error("Échec de l'enregistrement d'arrivée: réponse serveur invalide (fail-closed).");
     }
 
-    periodLockCache.delete(businessId);
     return apiResp.session;
   },
 
@@ -408,9 +366,6 @@ export const AttendanceRepository = {
       throw new Error("Échec de l'enregistrement de sortie: réponse serveur invalide (fail-closed).");
     }
 
-    if (businessId) {
-      periodLockCache.delete(businessId);
-    }
     return apiResp.session;
   },
 
@@ -536,9 +491,6 @@ export const AttendanceRepository = {
       throw new Error("Échec de l'approbation d'ajustement (fail-closed).");
     }
 
-    if (businessId) {
-      periodLockCache.delete(businessId);
-    }
   },
 
   /**
@@ -608,9 +560,6 @@ export const AttendanceRepository = {
       throw new Error("Échec de la mise à jour du pointage côté serveur (fail-closed).");
     }
 
-    if (businessId) {
-      periodLockCache.delete(businessId);
-    }
   },
 
   async batchSaveRecords(businessId: string, records: AttendanceRecord[], _actor: any): Promise<void> {
@@ -631,8 +580,6 @@ export const AttendanceRepository = {
     if (!apiResp?.success) {
       throw new Error("Échec de l'importation massive côté serveur (fail-closed).");
     }
-
-    periodLockCache.delete(businessId);
   },
 
   async saveRecord(record: AttendanceRecord, actor?: { uid: string; name?: string; role?: string }): Promise<void> {
@@ -661,10 +608,6 @@ export const AttendanceRepository = {
 
     if (!apiResp?.success) {
       throw new Error("Échec de l'enregistrement du pointage côté serveur (fail-closed).");
-    }
-
-    if (bizId) {
-      periodLockCache.delete(bizId);
     }
 
     EventBus.publish(EventBus.createEvent({
@@ -721,6 +664,206 @@ export const AttendanceRepository = {
     }));
   },
   
+  /**
+   * Server-backed tenant-scoped employee search for manual attendance override modal.
+   */
+  async searchEmployeesForOverride(params: {
+    query: string;
+    businessId?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<{
+    employees: Array<{
+      id: string;
+      name: string;
+      firstName: string | null;
+      lastName: string | null;
+      email: string | null;
+      matricule: string | null;
+      employeeCode: string | null;
+      branchId: string | null;
+      departmentId: string | null;
+      role: string | null;
+      status: string;
+      isActive: boolean;
+      canOverride: boolean;
+      disabledReason: string | null;
+      scheduledStartTime: string | null;
+      standardHoursPerDay: number | null;
+    }>;
+    totalMatched: number;
+    timezone: string;
+    hasMore: boolean;
+    nextCursor: string | null;
+    truncated: boolean;
+  }> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification Firebase requise pour rechercher un employé.");
+    }
+
+    const qs = new URLSearchParams();
+    if (params.query) qs.set("q", params.query);
+    if (params.businessId) qs.set("businessId", params.businessId);
+    if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+    if (params.cursor) qs.set("cursor", params.cursor);
+
+    const apiResp = await safeFetchJson<{
+      success: boolean;
+      employees: any[];
+      totalMatched: number;
+      timezone: string;
+      hasMore?: boolean;
+      nextCursor?: string | null;
+      truncated?: boolean;
+    }>(`/api/attendance/employees/search?${qs.toString()}`, {
+      method: "GET"
+    });
+
+    if (!apiResp?.success) {
+      throw new Error("Impossible de rechercher les employés côté serveur.");
+    }
+
+    return {
+      employees: Array.isArray(apiResp.employees) ? apiResp.employees : [],
+      totalMatched: Number(apiResp.totalMatched || 0),
+      timezone: apiResp.timezone || "America/Port-au-Prince",
+      hasMore: Boolean(apiResp.hasMore),
+      nextCursor: apiResp.nextCursor || null,
+      truncated: Boolean(apiResp.truncated)
+    };
+  },
+
+  /**
+   * Loads existing attendance record + tenant rules + duplicate conflict + payroll lock preview for (employeeId, date).
+   */
+  async getAttendanceForEmployeeDate(params: {
+    employeeId: string;
+    date: string;
+    businessId?: string;
+  }): Promise<{
+    exists: boolean;
+    record: AttendanceRecord | null;
+    duplicateConflict: boolean;
+    conflictingRecordIds: string[];
+    conflictMessage: string | null;
+    hasOpenSession: boolean;
+    rules: {
+      timezone?: string | null;
+      standardHoursPerDay?: number | null;
+      scheduledStartTime?: string | null;
+      scheduledEndTime?: string | null;
+      lateToleranceMinutes?: number | null;
+      breakMinutes?: number | null;
+      unpaidBreakMinutes?: number | null;
+      autoDeductBreakAfterHours?: number | null;
+    };
+    timezone: string;
+    payrollLocked: boolean;
+    payrollLockReason: string | null;
+  }> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification Firebase requise pour consulter un pointage.");
+    }
+
+    const qs = new URLSearchParams({
+      employeeId: params.employeeId,
+      date: params.date
+    });
+    if (params.businessId) qs.set("businessId", params.businessId);
+
+    const apiResp = await safeFetchJson<any>(`/api/attendance/record?${qs.toString()}`, {
+      method: "GET"
+    });
+
+    if (!apiResp?.success) {
+      throw new Error("Impossible de charger le pointage existant côté serveur.");
+    }
+
+    return {
+      exists: Boolean(apiResp.exists),
+      record: apiResp.record || null,
+      duplicateConflict: Boolean(apiResp.duplicateConflict),
+      conflictingRecordIds: Array.isArray(apiResp.conflictingRecordIds)
+        ? apiResp.conflictingRecordIds
+        : [],
+      conflictMessage: apiResp.conflictMessage || null,
+      hasOpenSession: Boolean(apiResp.hasOpenSession),
+      rules: apiResp.rules || {},
+      timezone: apiResp.timezone || "America/Port-au-Prince",
+      payrollLocked: Boolean(apiResp.payrollLocked),
+      payrollLockReason: apiResp.payrollLockReason || null
+    };
+  },
+
+  /**
+   * Submits a server-authoritative, audited, idempotent manual attendance override.
+   */
+  async submitManualOverride(payload: {
+    recordId?: string;
+    employeeId: string;
+    businessId?: string;
+    branchId?: string;
+    departmentId?: string;
+    date: string;
+    checkIn: string | null;
+    checkOut: string | null;
+    status: "NORMAL" | "LATE" | "ABSENT" | "EXCUSED";
+    plannedHours?: number;
+    allowOvernight?: boolean;
+    timezone?: string;
+    idempotencyKey?: string;
+    expectedUpdatedAt?: string | null;
+    reason: string;
+  }): Promise<{
+    record: AttendanceRecord;
+    auditEventId: string;
+    auditLogId: string;
+    forensicLogId: string;
+    operationType: "MANUAL_ATTENDANCE_CREATE" | "MANUAL_ATTENDANCE_OVERRIDE";
+    created: boolean;
+    idempotentReplay?: boolean;
+  }> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification Firebase requise pour enregistrer une dérogation de pointage.");
+    }
+
+    const apiResp = await safeFetchJson<any>("/api/attendance/override", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+
+    if (!apiResp?.success || !apiResp?.record) {
+      throw new Error(
+        apiResp?.message || "Échec de l'enregistrement de la dérogation côté serveur (fail-closed)."
+      );
+    }
+
+    EventBus.publish(EventBus.createEvent({
+      correlationId: apiResp.forensicLogId || `att_override_${apiResp.record.id}_${Date.now()}`,
+      actorId: auth.currentUser.uid,
+      businessId: apiResp.record.business_id || payload.businessId || "UNKNOWN",
+      module: "ATTENDANCE",
+      aggregate: "ATTENDANCE_RECORD",
+      type: "AttendanceRecordOverridden",
+      payload: {
+        recordId: apiResp.record.id,
+        employeeId: apiResp.record.employeeId,
+        date: apiResp.record.date,
+        operationType: apiResp.operationType
+      }
+    }));
+
+    return {
+      record: apiResp.record,
+      auditEventId: apiResp.auditEventId,
+      auditLogId: apiResp.auditLogId,
+      forensicLogId: apiResp.forensicLogId,
+      operationType: apiResp.operationType,
+      created: Boolean(apiResp.created),
+      idempotentReplay: Boolean(apiResp.idempotentReplay)
+    };
+  },
+
   async batchDeleteRecords(recordIds: string[], actor: any, businessId?: string): Promise<void> {
     if (!recordIds.length) return;
 
@@ -739,10 +882,6 @@ export const AttendanceRepository = {
 
     if (!apiResp?.success) {
       throw new Error("Échec de la suppression côté serveur (fail-closed).");
-    }
-
-    if (resolvedBizId) {
-      periodLockCache.delete(resolvedBizId);
     }
 
     EventBus.publish(EventBus.createEvent({

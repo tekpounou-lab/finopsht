@@ -15,10 +15,12 @@ import { FinancialRatioEngine } from "./src/services/cfo/FinancialRatioEngine";
 import {
   checkAdminStorageAvailability,
   getAdminApp,
+  getAdminAuth,
   getAdminFirestore,
   getAdminStorageBucket,
   invalidateStorageAvailabilityCache,
 } from "./src/lib/firebaseAdmin";
+import { classifyFirebaseBackendError } from "./src/lib/firebaseErrorClassifier";
 import { executeGovernanceExport, GovernanceExportError } from "./src/services/governance/GovernanceExportService";
 import { AccountingPeriodService } from "./src/domains/accounting/services/AccountingPeriodService";
 import { KycService } from "./src/services/kyc/KycService";
@@ -934,27 +936,45 @@ export async function createApp() {
   });
 
   const mapCashContainerErrorToStatus = (code: string): number => {
-    if (code === "UNAUTHENTICATED") return 401;
+    if (code === "UNAUTHENTICATED" || code === "UNAUTHORIZED") return 401;
     if (
       code === "USER_INACTIVE" ||
+      code === "ACCOUNT_INACTIVE" ||
+      code === "INACTIVE_ACTOR" ||
       code === "FORBIDDEN_ROLE" ||
       code === "FORBIDDEN_OPERATIONAL_PROFILE" ||
+      code === "OPERATION_FORBIDDEN_FOR_PROFILE" ||
+      code === "CLIENT_ACCOUNT_OVERRIDE_FORBIDDEN" ||
       code === "FORBIDDEN_TENANT_ACCESS" ||
       code === "FORBIDDEN_BRANCH_ACCESS" ||
+      code === "BRANCH_MISMATCH" ||
       code === "MISSING_BRANCH_SCOPE" ||
       code === "PRIVILEGE_ESCALATION_DETECTED" ||
+      code === "ROLE_SPOOFING_DETECTED" ||
       code === "TENANT_ISOLATION_VIOLATION" ||
       code === "CLIENT_BALANCE_MUTATION_FORBIDDEN" ||
-      code === "TILL_ASSIGNED_TO_ANOTHER_TELLER"
+      code === "TILL_ASSIGNED_TO_ANOTHER_TELLER" ||
+      code === "MISSING_OPERATIONAL_PROFILE" ||
+      code === "INVALID_OPERATIONAL_PROFILE" ||
+      code === "RETIRED_OPERATIONAL_PROFILE" ||
+      code === "FORBIDDEN_ROLE_PROFILE_COMBINATION" ||
+      code === "CONFLICTING_OPERATIONAL_PROFILE_FIELDS" ||
+      code === "FORBIDDEN_TELLER_COMMERCIAL_ACCESS"
     ) {
       return 403;
     }
-    if (code === "TILL_NOT_FOUND") return 404;
+    if (code === "TILL_NOT_FOUND" || code === "TRANSACTION_TYPE_NOT_FOUND") return 404;
     if (
       code === "TILL_ALREADY_OPEN" ||
       code === "TILL_LOCKED" ||
       code === "TILL_NOT_OPEN" ||
       code === "TILL_UNASSIGNED" ||
+      code === "TILL_SESSION_CONFLICT" ||
+      code === "TILL_SESSION_INACTIVE" ||
+      code === "TILL_SESSION_NOT_FOUND" ||
+      code === "ACCOUNTING_PERIOD_CLOSED" ||
+      code === "TRANSACTION_TYPE_INACTIVE" ||
+      code === "INTERNAL_TRANSFER_WORKFLOW_REQUIRED" ||
       code === "TILL_OPEN_REASSIGN_FORBIDDEN" ||
       code === "DUPLICATE_CURRENCY_ASSIGNMENT" ||
       code === "INSUFFICIENT_TILL_BALANCE" ||
@@ -966,14 +986,64 @@ export async function createApp() {
     ) {
       return 409;
     }
+    if (code === "RESOURCE_EXHAUSTED" || code === "FIRESTORE_QUOTA_EXCEEDED") {
+      return 429;
+    }
     if (
       code.startsWith("FORENSIC_") ||
+      code === "AUTH_VERIFICATION_UNAVAILABLE" ||
+      code === "TILL_AUTHORIZATION_UNAVAILABLE" ||
       code === "TILL_BALANCE_CALCULATION_FAILED" ||
-      code === "TILL_STATEMENT_CALCULATION_FAILED"
+      code === "TILL_STATEMENT_CALCULATION_FAILED" ||
+      code === "TILL_OPERATIONAL_CONTEXT_FAILED" ||
+      code === "FIRESTORE_PERMISSION_DENIED" ||
+      code === "WIF_AUTH_FAILED" ||
+      code === "VERCEL_WIF_OIDC_UNAVAILABLE" ||
+      code === "VERCEL_WIF_TOKEN_EXCHANGE_FAILED" ||
+      code === "VERCEL_WIF_TOKEN_ERROR" ||
+      code === "FIREBASE_ADMIN_INVALID_WIF_CONFIG" ||
+      code === "FIREBASE_ADMIN_CREDENTIALS_UNAVAILABLE" ||
+      code === "FIREBASE_ADMIN_INCOMPLETE_ENV" ||
+      code === "FIREBASE_ADMIN_INIT_ERROR" ||
+      code === "FIREBASE_ADMIN_INVALID_KEY_FORMAT" ||
+      code === "FIREBASE_ADMIN_INVALID_SERVICE_ACCOUNT_KEY" ||
+      code === "FIREBASE_ADMIN_PROJECT_MISMATCH" ||
+      code === "ADC_INITIALIZATION_FAILED" ||
+      code === "FIRESTORE_DATABASE_ID_REQUIRED" ||
+      code === "NETWORK_UNAVAILABLE"
     ) {
       return 503;
     }
     return 400;
+  };
+
+  const respondCashContainerRouteError = (
+    res: express.Response,
+    error: any,
+    fallbackCode: string,
+    fallbackMessage: string
+  ) => {
+    const classified = classifyFirebaseBackendError(error, { quotaHttpStatus: 429 });
+    if (classified.isInfrastructureError) {
+      console.error(
+        `[CashRoute] ${classified.httpStatus} category=${classified.category} code=${classified.code} detail=${classified.sanitizedLogDetail}`
+      );
+      return res.status(mapCashContainerErrorToStatus(classified.code)).json({
+        success: false,
+        error: classified.code,
+        code: classified.code,
+        category: classified.category,
+        message: classified.message
+      });
+    }
+    const code = typeof error?.code === "string" && error.code ? error.code : fallbackCode;
+    return res.status(mapCashContainerErrorToStatus(code)).json({
+      success: false,
+      error: code,
+      code,
+      category: classified.category,
+      message: error?.message || fallbackMessage
+    });
   };
 
   const getCashIdempotencyKey = (req: AuthenticatedRequest): string => {
@@ -1045,13 +1115,12 @@ export async function createApp() {
       });
       return res.status(200).json({ success: true, ...balance });
     } catch (error: any) {
-      const code = error?.code || "TILL_BALANCE_CALCULATION_FAILED";
-      return res.status(mapCashContainerErrorToStatus(code)).json({
-        success: false,
-        error: code,
-        code,
-        message: error?.message || "Failed to calculate till balance."
-      });
+      return respondCashContainerRouteError(
+        res,
+        error,
+        "TILL_BALANCE_CALCULATION_FAILED",
+        "Failed to calculate till balance."
+      );
     }
   });
 
@@ -1091,12 +1160,45 @@ export async function createApp() {
       });
       return res.status(200).json({ success: true, statement });
     } catch (error: any) {
-      const code = error?.code || "TILL_STATEMENT_CALCULATION_FAILED";
+      return respondCashContainerRouteError(
+        res,
+        error,
+        "TILL_STATEMENT_CALCULATION_FAILED",
+        "Failed to generate till statement."
+      );
+    }
+  });
+
+  // Unified Operational Cashier Context (server-verified till, session, role/profile, allowed catalog & accounting preview)
+  app.get("/api/cash/tills/:tillId/operational-context", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId =
+        typeof req.query.businessId === "string"
+          ? req.query.businessId.trim()
+          : typeof req.headers["x-business-id"] === "string"
+          ? req.headers["x-business-id"].trim()
+          : undefined;
+      const context = await CashContainerAdminService.getTillOperationalContext({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        tillId: req.params.tillId,
+        businessId
+      });
+      return res.status(200).json({ success: true, context });
+    } catch (error: any) {
+      const rawMsg = String(error?.message || "");
+      const isQuota =
+        error?.code === 8 ||
+        String(error?.code || "").toLowerCase().includes("resource-exhausted") ||
+        rawMsg.toLowerCase().includes("quota");
+      const code = isQuota ? "RESOURCE_EXHAUSTED" : error?.code || "TILL_OPERATIONAL_CONTEXT_FAILED";
       return res.status(mapCashContainerErrorToStatus(code)).json({
         success: false,
         error: code,
         code,
-        message: error?.message || "Failed to generate till statement."
+        message: isQuota
+          ? "Service Firestore temporairement saturé (quota atteint). Veuillez réessayer dans un instant."
+          : error?.message || "Impossible de charger le contexte opérationnel de la caisse."
       });
     }
   });
@@ -1175,12 +1277,19 @@ export async function createApp() {
       });
       return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
     } catch (error: any) {
-      const code = error?.code || "TELLER_CASH_OPERATION_FAILED";
+      const rawMsg = String(error?.message || "");
+      const isQuota =
+        error?.code === 8 ||
+        String(error?.code || "").toLowerCase().includes("resource-exhausted") ||
+        rawMsg.toLowerCase().includes("quota");
+      const code = isQuota ? "RESOURCE_EXHAUSTED" : error?.code || "TELLER_CASH_OPERATION_FAILED";
       return res.status(mapCashContainerErrorToStatus(code)).json({
         success: false,
         error: code,
         code,
-        message: error?.message || "Failed to post teller cash operation."
+        message: isQuota
+          ? "Service Firestore temporairement saturé (quota atteint). Aucune écriture partielle effectuée — veuillez réessayer."
+          : error?.message || "Failed to post teller cash operation."
       });
     }
   });
@@ -1962,8 +2071,13 @@ export async function createApp() {
       if (msg === "INVITATION_NOT_FOUND" || msg === "BUSINESS_NOT_FOUND") {
         return res.status(404).json({ error: msg });
       }
-      if (msg === "INVITATION_NOT_PENDING" || msg === "INVITATION_EXPIRED" || msg === "INVITATION_REVOKED") {
-        return res.status(409).json({ error: msg });
+      if (
+        msg === "INVITATION_NOT_PENDING" ||
+        msg === "INVITATION_EXPIRED" ||
+        msg === "INVITATION_REVOKED" ||
+        msg === "INVITATION_SUPERSEDED"
+      ) {
+        return res.status(409).json({ error: msg, code: msg });
       }
       if (isAdminServiceUnavailableError(error)) {
         return res.status(503).json({
@@ -2152,6 +2266,182 @@ export async function createApp() {
     "/api/employees/:employeeId/change-email",
     authenticateToken,
     (req: AuthenticatedRequest, res) => handleAdminEmailChange(req, res, req.params.employeeId)
+  );
+
+  // API endpoints: Centralized Identity, Role, Operational Profile & Versioned Invitation Lifecycle
+  const handleAdminIdentityRoleChange = async (
+    req: AuthenticatedRequest,
+    res: any,
+    employeeIdFromParam?: string
+  ) => {
+    try {
+      const body = req.body || {};
+      const actor = req.user!;
+      const adminDb = getAdminFirestore();
+      const adminAuth = getAdminAuth();
+      const { IdentityLifecycleAdminService } = await import(
+        "./src/services/identity/IdentityLifecycleAdminService"
+      );
+
+      const hasOperationalProfileInput =
+        Object.prototype.hasOwnProperty.call(body, "newOperationalProfile") ||
+        Object.prototype.hasOwnProperty.call(body, "operational_profile") ||
+        Object.prototype.hasOwnProperty.call(body, "operationalProfile");
+
+      const rawOperationalProfile = Object.prototype.hasOwnProperty.call(body, "newOperationalProfile")
+        ? body.newOperationalProfile
+        : Object.prototype.hasOwnProperty.call(body, "operational_profile")
+          ? body.operational_profile
+          : body.operationalProfile;
+
+      const result = await IdentityLifecycleAdminService.changeUserIdentityAndRole({
+        adminDb,
+        adminAuth,
+        actor: {
+          uid: actor.uid,
+          email: actor.email,
+          role: actor.role,
+          businessId: actor.business_id,
+          isSuperAdmin: actor.isSuperAdmin
+        },
+        targetUid: typeof body.targetUid === "string" ? body.targetUid : undefined,
+        employeeId:
+          employeeIdFromParam ||
+          (typeof body.employeeId === "string" ? body.employeeId : undefined),
+        businessId:
+          typeof body.businessId === "string"
+            ? body.businessId
+            : typeof body.business_id === "string"
+              ? body.business_id
+              : undefined,
+        newEmail:
+          typeof body.newEmail === "string"
+            ? body.newEmail
+            : typeof body.email === "string"
+              ? body.email
+              : undefined,
+        newRole:
+          typeof body.newRole === "string"
+            ? body.newRole
+            : typeof body.role === "string"
+              ? body.role
+              : undefined,
+        newOperationalProfile: rawOperationalProfile,
+        hasOperationalProfileInput,
+        newBranchId:
+          typeof body.newBranchId === "string"
+            ? body.newBranchId
+            : typeof body.branchId === "string"
+              ? body.branchId
+              : typeof body.branch_id === "string"
+                ? body.branch_id
+                : undefined,
+        newDepartmentId:
+          typeof body.newDepartmentId === "string"
+            ? body.newDepartmentId
+            : typeof body.departmentId === "string"
+              ? body.departmentId
+              : typeof body.department_id === "string"
+                ? body.department_id
+                : undefined,
+        displayName:
+          typeof body.displayName === "string"
+            ? body.displayName
+            : typeof body.name === "string"
+              ? body.name
+              : undefined,
+        position: typeof body.position === "string" ? body.position : undefined,
+        operationId: typeof body.operationId === "string" ? body.operationId : undefined,
+        skipEmailDelivery: Boolean(body.skipEmailDelivery)
+      });
+
+      return res.status(result.statusCode || (result.success ? 200 : 500)).json(result);
+    } catch (error: any) {
+      const msg = String(error?.message || "");
+      console.error("[IdentityLifecycle API] Error:", msg || "unknown");
+      if (isAdminServiceUnavailableError(error)) {
+        return res.status(503).json({
+          success: false,
+          error: "ADMIN_SERVICE_UNAVAILABLE",
+          message: "Service de cycle de vie d'identité temporairement indisponible.",
+          requiresRetry: true
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Échec de la synchronisation d'identité et de rôle.",
+        requiresRetry: true
+      });
+    }
+  };
+
+  app.post(
+    "/api/users/change-identity-role",
+    authenticateToken,
+    (req: AuthenticatedRequest, res) => handleAdminIdentityRoleChange(req, res)
+  );
+
+  app.post(
+    "/api/employees/:employeeId/change-identity-role",
+    authenticateToken,
+    (req: AuthenticatedRequest, res) =>
+      handleAdminIdentityRoleChange(req, res, req.params.employeeId)
+  );
+
+  app.post(
+    "/api/users/reconcile-identity",
+    authenticateToken,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const body = req.body || {};
+        const actor = req.user!;
+        const adminDb = getAdminFirestore();
+        const adminAuth = getAdminAuth();
+        const { IdentityLifecycleAdminService } = await import(
+          "./src/services/identity/IdentityLifecycleAdminService"
+        );
+
+        const result = await IdentityLifecycleAdminService.reconcileUserIdentity({
+          adminDb,
+          adminAuth,
+          actor: {
+            uid: actor.uid,
+            email: actor.email,
+            role: actor.role,
+            businessId: actor.business_id,
+            isSuperAdmin: actor.isSuperAdmin
+          },
+          targetUid: typeof body.targetUid === "string" ? body.targetUid : undefined,
+          employeeId: typeof body.employeeId === "string" ? body.employeeId : undefined,
+          businessId:
+            typeof body.businessId === "string"
+              ? body.businessId
+              : typeof body.business_id === "string"
+                ? body.business_id
+                : undefined
+        });
+
+        return res.status(result.statusCode || (result.success ? 200 : 500)).json(result);
+      } catch (error: any) {
+        const msg = String(error?.message || "");
+        console.error("[IdentityReconcile API] Error:", msg || "unknown");
+        if (isAdminServiceUnavailableError(error)) {
+          return res.status(503).json({
+            success: false,
+            error: "ADMIN_SERVICE_UNAVAILABLE",
+            message: "Service de réconciliation temporairement indisponible.",
+            requiresRetry: true
+          });
+        }
+        return res.status(500).json({
+          success: false,
+          error: "INTERNAL_SERVER_ERROR",
+          message: "Échec de la réconciliation d'identité.",
+          requiresRetry: true
+        });
+      }
+    }
   );
 
   // API endpoint: Get Subscription Plans (Admin SDK with read-only defaults fallback)

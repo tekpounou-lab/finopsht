@@ -18,6 +18,7 @@ import {
 
 import { InvoiceRepository } from "../repositories/crm/InvoiceRepository";
 import type { Invoice } from "../types/crm";
+import { isFirestoreQuotaExhausted } from "../utils/resilientFirestore";
 
 export interface AnalyticsSubscriptions {
   employees: Employee[];
@@ -61,7 +62,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!businessId) {
+    if (!businessId || isFirestoreQuotaExhausted()) {
       setEmployees([]);
       setTransactions([]);
       setAttendance([]);
@@ -115,8 +116,8 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       }
     );
 
-    // 2. Transactions query (aligned with useLedgerTransactions limit; sort in memory to prevent index failures)
-    const qTx = tenantQuery(collection(db, "ledger_transactions"), businessId, limit(3000));
+    // 2. Transactions query (bounded for Firestore free-tier quota safety)
+    const qTx = tenantQuery(collection(db, "ledger_transactions"), businessId, limit(500));
     const unsubTx = FirestoreRealtimeManager.registerListener(
       `transactions:${businessId}`,
       "transactions",
@@ -162,7 +163,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       setLoadingStates((prev) => ({ ...prev, att: false }));
     };
 
-    const qAttLogs = tenantQuery(collection(db, "attendance_logs"), businessId, limit(3000));
+    const qAttLogs = tenantQuery(collection(db, "attendance_logs"), businessId, limit(500));
     const unsubAttLogs = FirestoreRealtimeManager.registerListener(
       `attendance_logs:${businessId}`,
       "attendance_logs",
@@ -173,7 +174,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       }
     );
 
-    const qAttRecords = tenantQuery(collection(db, "attendance_records"), businessId, limit(3000));
+    const qAttRecords = tenantQuery(collection(db, "attendance_records"), businessId, limit(500));
     const unsubAttRecords = FirestoreRealtimeManager.registerListener(
       `attendance_records:${businessId}`,
       "attendance_records",
@@ -185,7 +186,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
     );
 
     // 4. Payroll Records query
-    const qPay = tenantQuery(collection(db, "payroll_records"), businessId, limit(1000));
+    const qPay = tenantQuery(collection(db, "payroll_records"), businessId, limit(500));
     const unsubPay = FirestoreRealtimeManager.registerListener(
       `payroll_records:${businessId}`,
       "payroll_records",

@@ -433,7 +433,36 @@ export class EnterpriseIdentityOrchestrator {
         console.debug(`[Orchestrator][${correlationId}] Target business ID found via invitation:`, targetBusinessId);
       }
 
-      const initialRole = isSuperAdmin ? "SUPER_ADMIN" : (employee?.role || userProfile?.role || "UNASSIGNED");
+      // 1b. Resolve authoritative active tenant membership (SSOT for tenant role, profile, version)
+      let activeMembership: Record<string, any> | null = null;
+      if (targetBusinessId && !isSuperAdmin) {
+        try {
+          const memRef = doc(db, "memberships", `${targetBusinessId}_${user.uid}`);
+          const memSnap = await resilientGetDoc(memRef, {
+            timeoutMs: 2500,
+            maxRetries: 1,
+            fallbackToCache: true,
+            throwOnNetworkFailure: false
+          });
+          if (memSnap && memSnap.exists()) {
+            const mData = memSnap.data() || {};
+            if (String(mData.status || "ACTIVE").toUpperCase() === "ACTIVE") {
+              activeMembership = { id: memSnap.id, ...mData };
+            }
+          }
+        } catch (e) {
+          console.warn(`[Orchestrator][${correlationId}] Membership lookup skipped:`, e);
+        }
+      }
+
+      const membershipRole =
+        activeMembership?.role && activeMembership.role !== "SUPER_ADMIN" && activeMembership.role !== "UNASSIGNED"
+          ? activeMembership.role
+          : null;
+
+      const initialRole = isSuperAdmin
+        ? "SUPER_ADMIN"
+        : (membershipRole || employee?.role || userProfile?.role || "UNASSIGNED");
 
       // 2. PHASE 2: TENANT CONTEXT RESOLUTION
       const tenantResult = targetBusinessId
@@ -446,7 +475,43 @@ export class EnterpriseIdentityOrchestrator {
       snapshot.invitation = resolvedInvitation;
       snapshot.pendingBusiness = pendingBusiness;
       snapshot.orchestratorState = "USER_RESOLVED";
-      snapshot.employee = employee;
+      // Merge authoritative membership role/profile/version onto employee view when active membership exists
+      if (employee && activeMembership) {
+        const memProf =
+          activeMembership.operational_profile !== undefined
+            ? activeMembership.operational_profile
+            : activeMembership.operationalProfile;
+        snapshot.employee = {
+          ...employee,
+          ...(membershipRole ? { role: membershipRole } : {}),
+          ...(activeMembership.branchId || activeMembership.branch_id
+            ? {
+                branchId: activeMembership.branchId || activeMembership.branch_id,
+                branch_id: activeMembership.branch_id || activeMembership.branchId
+              }
+            : {}),
+          ...(activeMembership.departmentId || activeMembership.department_id
+            ? {
+                departmentId: activeMembership.departmentId || activeMembership.department_id,
+                department_id: activeMembership.department_id || activeMembership.departmentId
+              }
+            : {}),
+          ...(memProf !== undefined
+            ? {
+                operational_profile: memProf || undefined,
+                operationalProfile: memProf || undefined
+              }
+            : {}),
+          ...(typeof activeMembership.identityVersion === "number"
+            ? { identityVersion: activeMembership.identityVersion }
+            : {}),
+          ...(activeMembership.identitySyncState
+            ? { identitySyncState: activeMembership.identitySyncState }
+            : {})
+        } as Employee;
+      } else {
+        snapshot.employee = employee;
+      }
 
       if (tenantResult) {
         if (tenantResult.isNetworkError && !tenantResult.business && targetBusinessId) {
@@ -484,9 +549,25 @@ export class EnterpriseIdentityOrchestrator {
       
       // CRITICAL INVARIANT: SuperAdmin platform sovereignty ALWAYS takes precedence over tenant ownership.
       // A SuperAdmin who provisions or owns a tenant business remains SUPER_ADMIN.
-      // A client-side userProfile document can NEVER confer SUPER_ADMIN authority.
+      // For tenant members, active membership is the authoritative SSOT over employee/user mirrors.
       const safeProfileRole = userProfile?.role === "SUPER_ADMIN" ? "UNASSIGNED" : userProfile?.role;
-      snapshot.role = isSuperUser ? "SUPER_ADMIN" : (isActualOwner ? "OWNER" : (employee?.role || safeProfileRole || "UNASSIGNED"));
+      snapshot.role = isSuperUser
+        ? "SUPER_ADMIN"
+        : isActualOwner
+          ? "OWNER"
+          : (membershipRole || employee?.role || safeProfileRole || "UNASSIGNED");
+      snapshot.identityVersion =
+        Number(
+          activeMembership?.identityVersion ??
+            employee?.identityVersion ??
+            (userProfile as any)?.identityVersion ??
+            0
+        ) || undefined;
+      snapshot.identitySyncState =
+        activeMembership?.identitySyncState ||
+        employee?.identitySyncState ||
+        (userProfile as any)?.identitySyncState ||
+        undefined;
       
       const pendingRole = this.pendingRequestedRoles.get(user.uid);
       const cachedSnapshot = this.getCachedSnapshot(user.uid);
@@ -497,7 +578,8 @@ export class EnterpriseIdentityOrchestrator {
         (userProfile as any)?.requestedRole;
       snapshot.requested_role = effectiveRequestedRole || (isSuperUser ? "SUPER_ADMIN" : (isActualOwner ? "OWNER" : snapshot.role));
       
-      if (!snapshot.permissions || snapshot.permissions.length === 0) {
+      // Always recompute canonical role permissions when role changed relative to initialRole or permissions missing
+      if (!snapshot.permissions || snapshot.permissions.length === 0 || snapshot.role !== initialRole) {
         snapshot.permissions = await PermissionRepository.getRolePermissions(snapshot.role, snapshot.business?.id);
       }
       

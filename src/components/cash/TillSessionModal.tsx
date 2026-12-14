@@ -52,10 +52,12 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
   const [authoritativeBalance, setAuthoritativeBalance] = useState<AuthoritativeBalanceState | null>(null);
   const [isLoadingBalance, setIsLoadingBalance] = useState(false);
   const [balanceError, setBalanceError] = useState<string | null>(null);
+  const [balanceErrorCode, setBalanceErrorCode] = useState<string | null>(null);
 
   const loadAuthoritativeBalance = useCallback(async () => {
     setIsLoadingBalance(true);
     setBalanceError(null);
+    setBalanceErrorCode(null);
     try {
       const bal = await TillSessionEngine.getTillBalance(till.id, till.business_id);
       setAuthoritativeBalance({
@@ -66,6 +68,7 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
       });
     } catch (err: any) {
       setAuthoritativeBalance(null);
+      setBalanceErrorCode(typeof err?.code === "string" ? err.code : null);
       setBalanceError(
         err?.message ||
           "Impossible de récupérer le solde comptable Grand Livre de cette caisse. La clôture est bloquée par sécurité."
@@ -85,6 +88,7 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
       } else {
         setAuthoritativeBalance(null);
         setBalanceError(null);
+        setBalanceErrorCode(null);
       }
     }
   }, [isOpen, isClosing, till.id, loadAuthoritativeBalance]);
@@ -98,11 +102,13 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
   }, 0);
 
   const hasAuthoritativeBalance = authoritativeBalance !== null && !balanceError;
-  const expectedClosingCents = hasAuthoritativeBalance ? authoritativeBalance.ledger_balance : 0;
+  const expectedClosingCents: number | null = hasAuthoritativeBalance
+    ? authoritativeBalance.ledger_balance
+    : null;
   const pendingReservedCents = hasAuthoritativeBalance ? authoritativeBalance.pending_reserved : 0;
   const availableBalanceCents = hasAuthoritativeBalance ? authoritativeBalance.available_balance : 0;
 
-  const discrepancyCents = hasAuthoritativeBalance ? actualClosingCents - expectedClosingCents : 0;
+  const discrepancyCents = expectedClosingCents !== null ? actualClosingCents - expectedClosingCents : 0;
   const varianceTolerance = evaluateVarianceTolerance(till.currency, discrepancyCents);
 
   const handleDenominationChange = (denom: number, countStr: string) => {
@@ -179,7 +185,7 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
       setErrorMessage("Aucune session active identifiée.");
       return;
     }
-    if (!hasAuthoritativeBalance || isLoadingBalance) {
+    if (!hasAuthoritativeBalance || expectedClosingCents === null || isLoadingBalance) {
       setErrorMessage(
         balanceError || "Le solde comptable autoritaire doit être chargé avant de valider la clôture."
       );
@@ -294,7 +300,10 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
                 <div className="flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
                   <div>
-                    <p className="font-bold text-red-200">Erreur de chargement du solde comptable</p>
+                    <p className="font-bold text-red-200">
+                      Solde indisponible — Clôture bloquée par sécurité
+                      {balanceErrorCode ? ` [${balanceErrorCode}]` : ""}
+                    </p>
                     <p className="mt-0.5">{balanceError}</p>
                   </div>
                 </div>
@@ -336,12 +345,12 @@ export const TillSessionModal: React.FC<TillSessionModalProps> = ({
             <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 space-y-2 text-xs">
               <div className="flex justify-between text-slate-400">
                 <span>Solde Attendu (Grand Livre Autoritaire) :</span>
-                <span className="font-mono text-white font-bold">
+                <span className={`font-mono font-bold ${hasAuthoritativeBalance ? "text-white" : "text-rose-400"}`}>
                   {isLoadingBalance
                     ? "Chargement..."
-                    : hasAuthoritativeBalance
+                    : expectedClosingCents !== null
                     ? `${(expectedClosingCents / 100).toLocaleString()} ${till.currency}`
-                    : "Indisponible"}
+                    : "Solde indisponible"}
                 </span>
               </div>
               {hasAuthoritativeBalance && pendingReservedCents > 0 && (

@@ -2,6 +2,8 @@ import { db } from "../lib/firebase";
 import {
   collection,
   doc,
+  getDoc,
+  getDocs,
   query,
   where,
   limit
@@ -10,9 +12,10 @@ import {
   CashTill,
   BranchSafe,
   TillSession,
-  InternalTransfer
+  InternalTransfer,
+  TellerTransaction
 } from "../types/cashManagement";
-import { Employee } from "../types";
+import { Employee, LedgerTransaction } from "../types";
 import { EmployeeRepository } from "./EmployeeRepository";
 import { CashAccountMapping } from "../domains/cash/validation/cashAccountMapping";
 import { EmployeeCashEligibilityService } from "../domains/cash/services/EmployeeCashEligibilityService";
@@ -254,6 +257,52 @@ export class CashManagementRepository {
     throw new Error(
       "[INTERNAL_TRANSFER_CLIENT_WRITE_DISABLED] La modification directe d'un transfert interne depuis le Client SDK est interdite. Utilisez /api/transfers/internal/*."
     );
+  }
+
+  /**
+   * Read-only tenant-scoped Firestore fetch for Till Statement reconstruction
+   * (used strictly as a preview fallback when Admin SDK backend returns 503).
+   * Enforces strict tenant ownership check and propagates Firestore errors (fail-closed, never returns silent 0).
+   */
+  static async getTillStatementSources(
+    tillId: string,
+    businessId: string
+  ): Promise<{
+    till: CashTill;
+    ledgerTransactions: LedgerTransaction[];
+    tellerTransactions: TellerTransaction[];
+    internalTransfers: InternalTransfer[];
+    sessions: TillSession[];
+  }> {
+    const cleanTillId = (tillId || "").trim();
+    const cleanBusinessId = (businessId || "").trim();
+    if (!db || !cleanTillId || !cleanBusinessId) {
+      throw new Error("Paramètres de caisse ou d'entreprise invalides pour la lecture du relevé.");
+    }
+
+    const tillSnap = await getDoc(doc(db, "cash_tills", cleanTillId));
+    if (!tillSnap.exists()) {
+      throw new Error(`Caisse introuvable [${cleanTillId}].`);
+    }
+    const till = { id: tillSnap.id, ...tillSnap.data() } as CashTill;
+    if (till.business_id !== cleanBusinessId) {
+      throw new Error("Accès inter-tenant refusé pour le relevé de cette caisse.");
+    }
+
+    const [glSnap, ttxSnap, trfSnap, sessSnap] = await Promise.all([
+      getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", cleanBusinessId))),
+      getDocs(query(collection(db, "teller_transactions"), where("business_id", "==", cleanBusinessId))),
+      getDocs(query(collection(db, "internal_transfers"), where("business_id", "==", cleanBusinessId))),
+      getDocs(query(collection(db, "till_sessions"), where("business_id", "==", cleanBusinessId)))
+    ]);
+
+    return {
+      till,
+      ledgerTransactions: glSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LedgerTransaction)),
+      tellerTransactions: ttxSnap.docs.map((d) => ({ id: d.id, ...d.data() } as TellerTransaction)),
+      internalTransfers: trfSnap.docs.map((d) => ({ id: d.id, ...d.data() } as InternalTransfer)),
+      sessions: sessSnap.docs.map((d) => ({ id: d.id, ...d.data() } as TillSession))
+    };
   }
 
   static async assignTillTeller(tillId: string, tellerId: string, tellerName: string): Promise<void> {

@@ -1627,14 +1627,19 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
           onClose={() => setFocusedEmployeeForProfile(null)}
           onUpdateEmployee={async (updated) => {
             try {
-              const { employee: savedEmployee, emailSyncResult } =
+              const { employee: savedEmployee, emailSyncResult, identitySyncResult } =
                 await EmployeeRepository.updateEmployeeWithEmailSync(updated.id, updated, {
                   uid: currentUserId || "system",
                   role: currentRole
                 });
               setEmployees(prev => prev.map(e => e.id === savedEmployee.id ? savedEmployee : e));
               setFocusedEmployeeForProfile(savedEmployee);
-              if (emailSyncResult && !emailSyncResult.unchanged) {
+              if (identitySyncResult && !identitySyncResult.unchanged) {
+                toast.success(identitySyncResult.message);
+                if (identitySyncResult.openSessionWarnings?.length) {
+                  toast.warning(identitySyncResult.openSessionWarnings.join(" "));
+                }
+              } else if (emailSyncResult && !emailSyncResult.unchanged) {
                 toast.success(emailSyncResult.message);
               } else {
                 toast.success(language === "fr" ? "Profil mis à jour et synchronisé." : "Profile updated and synchronized.");
@@ -1653,17 +1658,23 @@ const EmployeeDirectory: React.FC<EmployeeDirectoryProps> = ({
           employee={editTarget}
           branches={branches || []}
           departments={departments || []}
+          currentRole={currentRole as Role}
           isOpen={Boolean(editTarget)}
           onClose={() => setEditTarget(null)}
           onSave={async (updated) => {
             try {
-              const { employee: savedEmployee, emailSyncResult } =
+              const { employee: savedEmployee, emailSyncResult, identitySyncResult } =
                 await EmployeeRepository.updateEmployeeWithEmailSync(updated.id, updated, {
                   uid: currentUserId || "system",
                   role: currentRole
                 });
               setEmployees(prev => prev.map(e => e.id === savedEmployee.id ? savedEmployee : e));
-              if (emailSyncResult && !emailSyncResult.unchanged) {
+              if (identitySyncResult && !identitySyncResult.unchanged) {
+                toast.success(identitySyncResult.message);
+                if (identitySyncResult.openSessionWarnings?.length) {
+                  toast.warning(identitySyncResult.openSessionWarnings.join(" "));
+                }
+              } else if (emailSyncResult && !emailSyncResult.unchanged) {
                 toast.success(emailSyncResult.message);
               } else {
                 toast.success(language === "fr" ? "Employé mis à jour avec succès." : "Employee updated successfully.");

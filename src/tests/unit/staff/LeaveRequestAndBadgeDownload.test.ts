@@ -97,10 +97,12 @@ vi.mock("jspdf", () => {
 
 import { LeaveRepository } from "../../../repositories/LeaveRepository";
 import { exportEmployeeBadgePdf } from "../../../lib/generateBadgePdf";
+import { PayrollLockService } from "../../../services/payroll/PayrollLockService";
 
 describe("LeaveRepository.createLeaveRequest (self-service & RBAC resilience)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    PayrollLockService.invalidateAll();
   });
 
   it("succeeds for a non-admin EMPLOYEE even when leave_balances and leave_approvals reject writes with permission-denied", async () => {

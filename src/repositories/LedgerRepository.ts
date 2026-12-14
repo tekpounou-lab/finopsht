@@ -13,8 +13,12 @@ import { validateLedgerForeignKeys } from "../validations/integritySchemas";
 import { filterLedgerTransactions } from "../services/cfo/LedgerFilterEngine";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 import { safeFetchJson } from "../utils/safeFetch";
+import { toDateOnly } from "../utils/dateNormalization";
 
-function toServerLedgerIntentPayload(tx: LedgerTransaction): Record<string, any> {
+function toServerLedgerIntentPayload(
+  tx: LedgerTransaction,
+  options?: { includeAccountingDate?: boolean }
+): Record<string, any> {
   const amountCents =
     typeof tx.amount_cents === "number" && Number.isFinite(tx.amount_cents)
       ? Math.round(tx.amount_cents)
@@ -24,6 +28,15 @@ function toServerLedgerIntentPayload(tx: LedgerTransaction): Record<string, any>
     (tx as any).business_reference ||
     (tx as any).reference ||
     tx.id;
+
+  let accountingDate: string | undefined;
+  if (options?.includeAccountingDate) {
+    const rawDate = (tx as any).accountingDate || (tx as any).accounting_date || tx.date;
+    const normalized = toDateOnly(rawDate);
+    if (normalized) {
+      accountingDate = normalized;
+    }
+  }
 
   return {
     branchId: tx.branchId || (tx as any).branch_id || "main",
@@ -36,6 +49,7 @@ function toServerLedgerIntentPayload(tx: LedgerTransaction): Record<string, any>
     description: tx.description || businessReference,
     category: tx.category || "GENERAL",
     source: tx.source || "SYSTEM",
+    ...(accountingDate ? { accountingDate } : {}),
     ...(tx.departmentId ? { departmentId: tx.departmentId } : {}),
     ...(tx.employeeId ? { employeeId: tx.employeeId } : {}),
     ...(tx.costCenterId ? { costCenterId: tx.costCenterId } : {}),
@@ -374,7 +388,7 @@ export const LedgerRepository = {
     };
 
     try {
-      const entries = sanitizedTxs.map(toServerLedgerIntentPayload);
+      const entries = sanitizedTxs.map(t => toServerLedgerIntentPayload(t));
       const idempotencyKey = `gl_batch_${businessId}_${Date.now()}`;
       await safeFetchJson("/api/ledger/bulk-import", {
         method: "POST",
@@ -415,7 +429,7 @@ export const LedgerRepository = {
       const chunk = chunks[i];
       const businessId = chunk[0]?.business_id || (chunk[0] as any)?.businessId || forensicLog.business_id || "biz_default";
       const sanitizedChunk = chunk.map(t => sanitizeAndEnrichLedgerTransaction(t, businessId, context));
-      const entries = sanitizedChunk.map(toServerLedgerIntentPayload);
+      const entries = sanitizedChunk.map(t => toServerLedgerIntentPayload(t, { includeAccountingDate: true }));
       const idempotencyKey = `gl_bulk_${forensicLog.id}_chunk_${i}`;
 
       try {

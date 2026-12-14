@@ -1,5 +1,6 @@
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, onSnapshot } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, limit, getDocs, onSnapshot } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../../lib/firebase";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 import { Proforma, ProformaStatus } from "../../types/crm";
 
 export const ProformaRepository = {
@@ -43,10 +44,11 @@ export const ProformaRepository = {
   async listProformasByBusiness(businessId: string, status?: ProformaStatus): Promise<Proforma[]> {
     const path = `businesses/${businessId}/proformas`;
     try {
+      if (isFirestoreQuotaExhausted()) return [];
       const colRef = collection(db, "businesses", businessId, "proformas");
-      let q = query(colRef);
+      let q = query(colRef, limit(500));
       if (status) {
-        q = query(colRef, where("status", "==", status));
+        q = query(colRef, where("status", "==", status), limit(500));
       }
       const snap = await getDocs(q);
       const proformas: Proforma[] = [];
@@ -55,19 +57,24 @@ export const ProformaRepository = {
       });
       return proformas.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     } catch (error) {
+      if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
       handleFirestoreError(error, OperationType.LIST, path);
       return [];
     }
   },
 
   /**
-   * Realtime subscription to proformas
+   * Realtime subscription to proformas (bounded)
    */
   subscribeToProformas(businessId: string, onUpdate: (proformas: Proforma[]) => void, onError?: (err: Error) => void) {
+    if (!businessId || isFirestoreQuotaExhausted()) {
+      return () => {};
+    }
     const path = `businesses/${businessId}/proformas`;
     const colRef = collection(db, "businesses", businessId, "proformas");
+    const q = query(colRef, limit(200));
     return onSnapshot(
-      colRef,
+      q,
       (snapshot) => {
         const proformas: Proforma[] = [];
         snapshot.forEach((d) => {
@@ -77,6 +84,7 @@ export const ProformaRepository = {
         onUpdate(proformas);
       },
       (error) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
         handleFirestoreError(error, OperationType.GET, path);
         if (onError) onError(error as Error);
       }

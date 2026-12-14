@@ -5,6 +5,7 @@ import { CSRFService } from "../security/CSRFService";
 import { SecurityAuditLogger } from "../security/SecurityAuditLogger";
 import { LogSanitizer } from "../security/LogSanitizer";
 import { logger } from "../observability/Logger";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 
 type HealthChangeCallback = (newContext: SessionContext) => void;
 type TerminateCallback = (reason: string) => void;
@@ -35,6 +36,8 @@ class SessionHealthServiceClass {
 
     const check = async () => {
       if (this.isChecking) return;
+      if (isFirestoreQuotaExhausted()) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       this.isChecking = true;
 
       try {
@@ -99,6 +102,11 @@ class SessionHealthServiceClass {
         this.lastContext = currentContext;
         this.consecutiveFailures = 0;
       } catch (error: any) {
+        if (isQuotaExceededError(error)) {
+          markFirestoreQuotaExceeded();
+          logger.warn("[SessionHealthService] Quota exceeded during session health check; pausing background polling.");
+          return;
+        }
         this.consecutiveFailures++;
         logger.warn(`[SessionHealthService] Session check failed (attempt ${this.consecutiveFailures}/${this.MAX_CONSECUTIVE_FAILURES}):`, error?.message || error);
         
@@ -110,8 +118,7 @@ class SessionHealthServiceClass {
       }
     };
 
-    // Initial health check
-    check();
+    // Defer first background poll to intervalMs (initial session was just resolved on login)
     this.intervalId = setInterval(check, intervalMs);
 
     // Start 15-minute Token Rotation cycle
@@ -134,18 +141,20 @@ class SessionHealthServiceClass {
 
       logger.info(`[SessionHealthService] Successfully rotated Firebase ID Token & Anti-CSRF Token for user ${LogSanitizer.maskUid(user.uid)}.`);
 
-      SecurityAuditLogger.log({
-        eventType: "TOKEN_ROTATION",
-        business_id: this.lastContext?.profile?.data?.business_id || "GLOBAL",
-        actor_uid: user.uid,
-        actor_email: user.email,
-        status: "SUCCESS",
-        reason: "15-minute scheduled session token rotation completed",
-        details: {
-          hasNewToken: Boolean(newToken),
-          hasCsrf: Boolean(csrfToken)
-        }
-      }).catch(() => {});
+      if (!isFirestoreQuotaExhausted()) {
+        SecurityAuditLogger.log({
+          eventType: "TOKEN_ROTATION",
+          business_id: this.lastContext?.profile?.data?.business_id || "GLOBAL",
+          actor_uid: user.uid,
+          actor_email: user.email,
+          status: "SUCCESS",
+          reason: "15-minute scheduled session token rotation completed",
+          details: {
+            hasNewToken: Boolean(newToken),
+            hasCsrf: Boolean(csrfToken)
+          }
+        }).catch(() => {});
+      }
 
       return true;
     } catch (err: any) {

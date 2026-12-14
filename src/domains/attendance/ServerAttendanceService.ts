@@ -16,6 +16,20 @@ import {
   normalizeCanonicalAttendanceRole
 } from "./AttendanceAuthorizationService";
 import { toDateOnly } from "../../utils/dateNormalization";
+import { FirestoreReadTelemetry } from "../../services/observability/FirestoreReadTelemetry";
+import { isQuotaExceededError } from "../../utils/resilientFirestore";
+import {
+  classifyFirebaseBackendError,
+  isInfrastructureBackendError
+} from "../../lib/firebaseErrorClassifier";
+import {
+  DEFAULT_BUSINESS_TIMEZONE,
+  TenantAttendanceRulesConfig,
+  computeManualOverrideMetrics,
+  isValidDateOnly,
+  resolveBusinessTimezone,
+  validateOverrideJustification
+} from "./manualOverrideCalculator";
 
 export interface ServerAttendanceCheckInInput {
   employeeId: string;
@@ -68,13 +82,41 @@ export interface ServerAttendanceOverrideInput {
   employeeId: string;
   businessId?: string;
   business_id?: string;
+  branchId?: string;
+  departmentId?: string;
   date: string;
-  checkIn?: string;
+  checkIn?: string | null;
   checkOut?: string | null;
   status?: string;
+  plannedHours?: number;
+  realHours?: number;
+  variance?: number;
+  allowOvernight?: boolean;
+  timezone?: string;
+  idempotencyKey?: string;
+  expectedUpdatedAt?: string | null;
   reason: string;
   actorId?: string;
   actor?: { id?: string; name?: string; role?: string } | null;
+}
+
+export interface ServerAttendanceEmployeeSearchItem {
+  id: string;
+  name: string;
+  firstName: string | null;
+  lastName: string | null;
+  email: string | null;
+  matricule: string | null;
+  employeeCode: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+  role: string | null;
+  status: string;
+  isActive: boolean;
+  canOverride: boolean;
+  disabledReason: string | null;
+  scheduledStartTime: string | null;
+  standardHoursPerDay: number | null;
 }
 
 export interface ServerAttendanceBulkImportInput {
@@ -134,6 +176,77 @@ const LOCKED_PAYROLL_STATUSES = new Set<string>([
   "SEALED",
   "PAID"
 ]);
+
+const LOCKED_PAYROLL_STATUS_LIST = Array.from(LOCKED_PAYROLL_STATUSES);
+export const SERVER_PAYROLL_LOCK_MAX_COMPLETE = 100;
+const SERVER_PAYROLL_LOCK_SENTINEL_LIMIT = SERVER_PAYROLL_LOCK_MAX_COMPLETE + 1;
+const SERVER_PAYROLL_LOCK_CACHE_TTL_MS = 15_000;
+const PAYROLL_LOCK_PROJECTION_FIELDS = [
+  "business_id",
+  "businessId",
+  "status",
+  "startDate",
+  "endDate",
+  "periodStart",
+  "periodEnd",
+  "period_start",
+  "period_end",
+  "cycleName",
+  "label",
+  "deleted"
+];
+
+interface ServerPayrollLockDoc {
+  id?: string;
+  data: () => Record<string, any>;
+}
+
+interface ServerPayrollLockFetchResult {
+  docs: ServerPayrollLockDoc[];
+  truncated: boolean;
+}
+
+const serverPayrollLockCache = new Map<string, { expiresAt: number; docs: ServerPayrollLockDoc[] }>();
+const serverPayrollLockInFlight = new Map<string, Promise<ServerPayrollLockFetchResult>>();
+
+function buildLockedPayrollCyclesQuery(
+  adminDb: Firestore,
+  tenantField: "business_id" | "businessId",
+  canonicalBusinessId: string,
+  includeStatusFilter = true
+): any {
+  let q: any = adminDb
+    .collection("payroll_cycles")
+    .where(tenantField, "==", canonicalBusinessId);
+  if (includeStatusFilter) {
+    q = q.where("status", "in", LOCKED_PAYROLL_STATUS_LIST);
+  }
+  if (typeof q.select === "function") {
+    q = q.select(...PAYROLL_LOCK_PROJECTION_FIELDS);
+  }
+  if (typeof q.limit === "function") {
+    q = q.limit(SERVER_PAYROLL_LOCK_SENTINEL_LIMIT);
+  }
+  return q;
+}
+
+function isMissingIndexError(err: any): boolean {
+  const code = String(err?.code || "").toLowerCase();
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    code === "failed-precondition" ||
+    code === "9" ||
+    msg.includes("requires an index") ||
+    msg.includes("failed_precondition")
+  );
+}
+
+function createServerTruncationException(): FinopsException {
+  return new FinopsException(
+    "PAYROLL_LOCK_TRUNCATED",
+    `Vérification du verrouillage de paie impossible (fail-closed): résultat tronqué (> ${SERVER_PAYROLL_LOCK_MAX_COMPLETE} cycles), complétude non démontrable.`
+  );
+}
 
 function formatUtcDate(d: Date): string {
   const y = d.getFullYear();
@@ -203,6 +316,43 @@ function sanitizeIdempotencyKey(raw: unknown): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   return crypto.createHash("sha256").update(trimmed).digest("hex").slice(0, 32);
+}
+
+function isPermissionDeniedError(err: any): boolean {
+  const code = String(err?.code ?? "").toLowerCase();
+  const msg = String(err?.message ?? "").toLowerCase();
+  return (
+    code === "permission-denied" ||
+    code === "permission_denied" ||
+    code === "7" ||
+    msg.includes("permission_denied") ||
+    msg.includes("permission-denied") ||
+    msg.includes("missing or insufficient permissions")
+  );
+}
+
+function mapFirestoreRuntimeError(err: any, contextMessage: string): FinopsException {
+  if (err instanceof FinopsException) return err;
+  const classified = classifyFirebaseBackendError(err, { quotaHttpStatus: 503 });
+  if (classified.isInfrastructureError) {
+    return new FinopsException(
+      classified.code,
+      `${contextMessage} : ${classified.message}`
+    );
+  }
+  return new FinopsException(
+    "ATTENDANCE_PERSISTENCE_FAILED",
+    `${contextMessage} : ${err?.message || "Erreur Firestore inattendue."}`
+  );
+}
+
+function normalizeSearchToken(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
 }
 
 export const ServerAttendanceService = {
@@ -798,9 +948,24 @@ export const ServerAttendanceService = {
     }
   },
 
+  invalidateServerPayrollLockCache(businessId?: string): void {
+    if (businessId && typeof businessId === "string" && businessId.trim()) {
+      const biz = businessId.trim();
+      serverPayrollLockCache.delete(biz);
+      serverPayrollLockInFlight.delete(biz);
+      FirestoreReadTelemetry.recordPayrollLockInvalidation(1);
+    } else {
+      const count = Math.max(1, serverPayrollLockCache.size);
+      serverPayrollLockCache.clear();
+      serverPayrollLockInFlight.clear();
+      FirestoreReadTelemetry.recordPayrollLockInvalidation(count);
+    }
+  },
+
   evaluateLockedPayrollCycles(
     cycleDocs: Array<{ id?: string; data: () => Record<string, any> }>,
-    normalizedDate: string
+    normalizedDate: string,
+    expectedBusinessId?: string
   ): void {
     const seen = new Set<string>();
     for (const cycleDoc of cycleDocs) {
@@ -809,6 +974,15 @@ export const ServerAttendanceService = {
       if (docId) seen.add(docId);
 
       const cycle = cycleDoc.data() || {};
+      if (cycle.deleted === true || cycle.deleted === "true") {
+        continue;
+      }
+      if (expectedBusinessId) {
+        const docBiz = String(cycle.business_id || cycle.businessId || "").trim();
+        if (docBiz && docBiz !== expectedBusinessId) {
+          continue;
+        }
+      }
       const status = String(cycle.status || "").trim().toUpperCase();
       if (!LOCKED_PAYROLL_STATUSES.has(status)) {
         continue;
@@ -822,11 +996,117 @@ export const ServerAttendanceService = {
         );
       }
       if (normalizedDate >= start && normalizedDate <= end) {
+        FirestoreReadTelemetry.recordPayrollLockRejection(1);
         throw new FinopsException(
           "PAYROLL_PERIOD_LOCKED",
           `La période de paie (${start} - ${end}) est verrouillée (${status}). Pointage refusé.`
         );
       }
+    }
+  },
+
+  async verifyPayrollPeriodsUnlockedInTransaction(
+    transaction: any,
+    adminDb: Firestore,
+    canonicalBusinessId: string,
+    dates: string[],
+    endpointLabel = "/api/attendance/tx"
+  ): Promise<void> {
+    const normalizedDates: string[] = [];
+    const seenDates = new Set<string>();
+    for (const raw of dates) {
+      const norm = toDateOnly(raw);
+      if (!norm) {
+        throw new FinopsException("INVALID_ATTENDANCE_DATE", "Invalid attendance date.");
+      }
+      if (!seenDates.has(norm)) {
+        seenDates.add(norm);
+        normalizedDates.push(norm);
+      }
+    }
+    if (normalizedDates.length === 0) return;
+
+    const started = Date.now();
+    let queriesExecuted = 0;
+    let docsRead = 0;
+
+    const combinedDocs: ServerPayrollLockDoc[] = [];
+    let truncated = false;
+    try {
+      const runTxTenantLockQuery = async (
+        tenantField: "business_id" | "businessId"
+      ): Promise<{ docs: ServerPayrollLockDoc[]; truncated: boolean }> => {
+        const filteredQ = buildLockedPayrollCyclesQuery(adminDb, tenantField, canonicalBusinessId, true);
+        try {
+          queriesExecuted += 1;
+          const snap = await transaction.get(filteredQ);
+          const docs: ServerPayrollLockDoc[] = snap?.docs || [];
+          docsRead += docs.length;
+          return { docs, truncated: docs.length > SERVER_PAYROLL_LOCK_MAX_COMPLETE };
+        } catch (err) {
+          if (!isMissingIndexError(err)) throw err;
+          const fallbackQ = buildLockedPayrollCyclesQuery(adminDb, tenantField, canonicalBusinessId, false);
+          queriesExecuted += 1;
+          const fallbackSnap = await transaction.get(fallbackQ);
+          const docs: ServerPayrollLockDoc[] = fallbackSnap?.docs || [];
+          docsRead += docs.length;
+          return { docs, truncated: docs.length > SERVER_PAYROLL_LOCK_MAX_COMPLETE };
+        }
+      };
+
+      // Query BOTH canonical `business_id` and legacy `businessId` in parallel to eliminate mixed-schema blind spots
+      const [snakeRes, camelRes] = await Promise.all([
+        runTxTenantLockQuery("business_id"),
+        runTxTenantLockQuery("businessId"),
+      ]);
+      truncated = snakeRes.truncated || camelRes.truncated;
+
+      const seenDocIds = new Set<string>();
+      for (const d of [...snakeRes.docs, ...camelRes.docs]) {
+        const key = d?.id;
+        if (key && seenDocIds.has(key)) continue;
+        if (key) seenDocIds.add(key);
+        combinedDocs.push(d);
+      }
+
+      FirestoreReadTelemetry.record({
+        operation: "server_attendance.verifyPayrollLockInTx",
+        endpoint: endpointLabel,
+        collection: "payroll_cycles",
+        outcome: truncated ? "ERROR" : "FIRESTORE_READ",
+        firestoreQueries: queriesExecuted,
+        docsRead,
+        durationMs: Date.now() - started,
+        isPayrollLock: true,
+      });
+
+      if (normalizedDates.length > 1) {
+        FirestoreReadTelemetry.recordRedundantQueriesPrevented(normalizedDates.length - 1, true);
+      }
+    } catch (err: any) {
+      const isQuota = isQuotaExceededError(err);
+      FirestoreReadTelemetry.record({
+        operation: "server_attendance.verifyPayrollLockInTx",
+        endpoint: endpointLabel,
+        collection: "payroll_cycles",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: queriesExecuted,
+        docsRead,
+        durationMs: Date.now() - started,
+        isPayrollLock: true,
+      });
+      throw new FinopsException(
+        "PAYROLL_LOCK_CHECK_FAILED",
+        `Unable to verify transactional payroll lock status safely: ${err?.message || "DB error"}`
+      );
+    }
+
+    for (const dt of normalizedDates) {
+      this.evaluateLockedPayrollCycles(combinedDocs, dt, canonicalBusinessId);
+    }
+    if (truncated) {
+      FirestoreReadTelemetry.recordPayrollLockRejection(1);
+      throw createServerTruncationException();
     }
   },
 
@@ -836,64 +1116,188 @@ export const ServerAttendanceService = {
     canonicalBusinessId: string,
     dateStr: string
   ): Promise<void> {
-    const normalizedDate = toDateOnly(dateStr);
-    if (!normalizedDate) {
-      throw new FinopsException("INVALID_ATTENDANCE_DATE", "Invalid attendance date.");
-    }
-
-    const qSnake = adminDb.collection("payroll_cycles").where("business_id", "==", canonicalBusinessId);
-    const qCamel = adminDb.collection("payroll_cycles").where("businessId", "==", canonicalBusinessId);
-
-    let snapSnake: any;
-    let snapCamel: any;
-    try {
-      [snapSnake, snapCamel] = await Promise.all([
-        transaction.get(qSnake),
-        transaction.get(qCamel)
-      ]);
-    } catch (err: any) {
-      throw new FinopsException(
-        "PAYROLL_LOCK_CHECK_FAILED",
-        `Unable to verify transactional payroll lock status safely: ${err?.message || "DB error"}`
-      );
-    }
-
-    const combinedDocs = [
-      ...(snapSnake?.docs || []),
-      ...(snapCamel?.docs || [])
-    ];
-    this.evaluateLockedPayrollCycles(combinedDocs, normalizedDate);
+    await this.verifyPayrollPeriodsUnlockedInTransaction(
+      transaction,
+      adminDb,
+      canonicalBusinessId,
+      [dateStr]
+    );
   },
 
   async verifyPayrollPeriodUnlocked(
     adminDb: Firestore,
     canonicalBusinessId: string,
-    dateStr: string
+    dateStr: string,
+    options: { bypassCache?: boolean; ttlMs?: number; endpoint?: string } = {}
   ): Promise<void> {
     const normalizedDate = toDateOnly(dateStr);
     if (!normalizedDate) {
       throw new FinopsException("INVALID_ATTENDANCE_DATE", "Invalid attendance date.");
     }
 
-    let snapSnake: any;
-    let snapCamel: any;
-    try {
-      [snapSnake, snapCamel] = await Promise.all([
-        adminDb.collection("payroll_cycles").where("business_id", "==", canonicalBusinessId).get(),
-        adminDb.collection("payroll_cycles").where("businessId", "==", canonicalBusinessId).get()
-      ]);
-    } catch (err: any) {
-      throw new FinopsException(
-        "PAYROLL_LOCK_CHECK_FAILED",
-        `Unable to verify payroll lock status safely: ${err?.message || "DB error"}`
-      );
+    const biz = String(canonicalBusinessId || "").trim();
+    const started = Date.now();
+    const ttlMs =
+      typeof options.ttlMs === "number" && options.ttlMs >= 0
+        ? options.ttlMs
+        : SERVER_PAYROLL_LOCK_CACHE_TTL_MS;
+    const endpoint = options.endpoint || "/api/attendance/check-lock";
+
+    // 1. Fresh tenant-scoped cache hit (only complete, non-truncated non-transactional checks are cached)
+    if (!options.bypassCache && ttlMs > 0) {
+      const cached = serverPayrollLockCache.get(biz);
+      if (cached && Date.now() < cached.expiresAt) {
+        FirestoreReadTelemetry.record({
+          operation: "server_attendance.verifyPayrollLock",
+          endpoint,
+          collection: "payroll_cycles",
+          outcome: "FRESH_CACHE_HIT",
+          firestoreQueries: 0,
+          docsRead: 0,
+          durationMs: Date.now() - started,
+          isPayrollLock: true,
+        });
+        this.evaluateLockedPayrollCycles(cached.docs, normalizedDate, biz);
+        return;
+      }
     }
 
-    const combinedDocs = [
-      ...(snapSnake?.docs || []),
-      ...(snapCamel?.docs || [])
-    ];
-    this.evaluateLockedPayrollCycles(combinedDocs, normalizedDate);
+    // 2. Coalesce concurrent identical in-flight checks per tenant
+    if (!options.bypassCache) {
+      const inFlight = serverPayrollLockInFlight.get(biz);
+      if (inFlight) {
+        try {
+          const res = await inFlight;
+          FirestoreReadTelemetry.record({
+            operation: "server_attendance.verifyPayrollLock",
+            endpoint,
+            collection: "payroll_cycles",
+            outcome: "IN_FLIGHT_COALESCED",
+            firestoreQueries: 0,
+            docsRead: 0,
+            durationMs: Date.now() - started,
+            isPayrollLock: true,
+          });
+          this.evaluateLockedPayrollCycles(res.docs, normalizedDate, biz);
+          if (res.truncated) {
+            FirestoreReadTelemetry.recordPayrollLockRejection(1);
+            throw createServerTruncationException();
+          }
+          return;
+        } catch (err) {
+          FirestoreReadTelemetry.record({
+            operation: "server_attendance.verifyPayrollLock",
+            endpoint,
+            collection: "payroll_cycles",
+            outcome: isQuotaExceededError(err) ? "QUOTA_ERROR" : "ERROR",
+            firestoreQueries: 0,
+            docsRead: 0,
+            durationMs: Date.now() - started,
+            isPayrollLock: true,
+          });
+          throw err;
+        }
+      }
+    }
+
+    // 3. Authoritative completeness-checked query against Firestore Admin SDK (fail-closed)
+    const fetchPromise = (async (): Promise<ServerPayrollLockFetchResult> => {
+      let queriesExecuted = 0;
+      let docsRead = 0;
+      const combinedDocs: ServerPayrollLockDoc[] = [];
+      try {
+        const runTenantLockQuery = async (
+          tenantField: "business_id" | "businessId"
+        ): Promise<{ docs: ServerPayrollLockDoc[]; truncated: boolean }> => {
+          try {
+            queriesExecuted += 1;
+            const snap = await buildLockedPayrollCyclesQuery(adminDb, tenantField, biz, true).get();
+            const docs: ServerPayrollLockDoc[] = snap?.docs || [];
+            docsRead += docs.length;
+            return { docs, truncated: docs.length > SERVER_PAYROLL_LOCK_MAX_COMPLETE };
+          } catch (err) {
+            if (!isMissingIndexError(err)) throw err;
+            queriesExecuted += 1;
+            const fallbackSnap = await buildLockedPayrollCyclesQuery(adminDb, tenantField, biz, false).get();
+            const docs: ServerPayrollLockDoc[] = fallbackSnap?.docs || [];
+            docsRead += docs.length;
+            return { docs, truncated: docs.length > SERVER_PAYROLL_LOCK_MAX_COMPLETE };
+          }
+        };
+
+        const [snakeRes, camelRes] = await Promise.all([
+          runTenantLockQuery("business_id"),
+          runTenantLockQuery("businessId"),
+        ]);
+        const truncated = snakeRes.truncated || camelRes.truncated;
+
+        const seenDocIds = new Set<string>();
+        for (const d of [...snakeRes.docs, ...camelRes.docs]) {
+          const key = d?.id;
+          if (key && seenDocIds.has(key)) continue;
+          if (key) seenDocIds.add(key);
+          combinedDocs.push(d);
+        }
+
+        if (truncated) {
+          // NEVER cache truncated results
+          serverPayrollLockCache.delete(biz);
+        } else if (ttlMs > 0) {
+          serverPayrollLockCache.set(biz, {
+            expiresAt: Date.now() + ttlMs,
+            docs: combinedDocs,
+          });
+        }
+
+        FirestoreReadTelemetry.record({
+          operation: "server_attendance.verifyPayrollLock",
+          endpoint,
+          collection: "payroll_cycles",
+          outcome: truncated ? "ERROR" : "FIRESTORE_READ",
+          firestoreQueries: queriesExecuted,
+          docsRead,
+          durationMs: Date.now() - started,
+          isPayrollLock: true,
+        });
+        return { docs: combinedDocs, truncated };
+      } catch (err: any) {
+        serverPayrollLockCache.delete(biz);
+        const isQuota = isQuotaExceededError(err);
+        FirestoreReadTelemetry.record({
+          operation: "server_attendance.verifyPayrollLock",
+          endpoint,
+          collection: "payroll_cycles",
+          outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+          firestoreQueries: queriesExecuted,
+          docsRead,
+          durationMs: Date.now() - started,
+          isPayrollLock: true,
+        });
+        throw new FinopsException(
+          "PAYROLL_LOCK_CHECK_FAILED",
+          `Unable to verify payroll lock status safely: ${err?.message || "DB error"}`
+        );
+      }
+    })();
+
+    if (!options.bypassCache) {
+      serverPayrollLockInFlight.set(biz, fetchPromise);
+    }
+
+    let result: ServerPayrollLockFetchResult;
+    try {
+      result = await fetchPromise;
+    } finally {
+      if (serverPayrollLockInFlight.get(biz) === fetchPromise) {
+        serverPayrollLockInFlight.delete(biz);
+      }
+    }
+
+    this.evaluateLockedPayrollCycles(result.docs, normalizedDate, biz);
+    if (result.truncated) {
+      FirestoreReadTelemetry.recordPayrollLockRejection(1);
+      throw createServerTruncationException();
+    }
   },
 
   async authorizeAndResolveContext(
@@ -1658,19 +2062,782 @@ export const ServerAttendanceService = {
     };
   },
 
+  async loadTenantAttendanceRulesAndTimezone(
+    adminDb: Firestore,
+    canonicalBusinessId: string,
+    employeeScheduleHint?: { scheduledStartTime?: string | null; standardHoursPerDay?: number | null } | null
+  ): Promise<{ rules: TenantAttendanceRulesConfig; timezone: string }> {
+    let rulesDoc: Record<string, any> | null = null;
+    let businessDoc: Record<string, any> | null = null;
+
+    try {
+      const [rulesSnap, bizSnap] = await Promise.all([
+        adminDb.collection("attendance_rules").doc(canonicalBusinessId).get(),
+        adminDb.collection("businesses").doc(canonicalBusinessId).get()
+      ]);
+      rulesDoc = toRecordData(rulesSnap);
+      businessDoc = toRecordData(bizSnap);
+    } catch (err) {
+      if (isQuotaExceededError(err) || isPermissionDeniedError(err)) {
+        throw mapFirestoreRuntimeError(err, "Chargement des règles de pointage impossible");
+      }
+    }
+
+    const rawTz =
+      rulesDoc?.timezone ||
+      businessDoc?.settings?.timezone ||
+      businessDoc?.timezone ||
+      DEFAULT_BUSINESS_TIMEZONE;
+    const timezone = resolveBusinessTimezone(rawTz);
+
+    const rules: TenantAttendanceRulesConfig = {
+      timezone,
+      standardHoursPerDay:
+        typeof employeeScheduleHint?.standardHoursPerDay === "number" &&
+        employeeScheduleHint.standardHoursPerDay > 0
+          ? employeeScheduleHint.standardHoursPerDay
+          : typeof rulesDoc?.standardHoursPerDay === "number" && rulesDoc.standardHoursPerDay > 0
+            ? rulesDoc.standardHoursPerDay
+            : 8,
+      scheduledStartTime:
+        (typeof employeeScheduleHint?.scheduledStartTime === "string" &&
+          employeeScheduleHint.scheduledStartTime.trim()) ||
+        (typeof rulesDoc?.scheduledStartTime === "string" && rulesDoc.scheduledStartTime.trim()) ||
+        (typeof rulesDoc?.workdayStart === "string" && rulesDoc.workdayStart.trim()) ||
+        (typeof rulesDoc?.defaultStartTime === "string" && rulesDoc.defaultStartTime.trim()) ||
+        null,
+      scheduledEndTime:
+        (typeof rulesDoc?.scheduledEndTime === "string" && rulesDoc.scheduledEndTime.trim()) ||
+        (typeof rulesDoc?.workdayEnd === "string" && rulesDoc.workdayEnd.trim()) ||
+        null,
+      lateToleranceMinutes:
+        typeof rulesDoc?.lateToleranceMinutes === "number" &&
+        Number.isFinite(rulesDoc.lateToleranceMinutes) &&
+        rulesDoc.lateToleranceMinutes >= 0
+          ? rulesDoc.lateToleranceMinutes
+          : null,
+      criticalLateMinutes:
+        typeof rulesDoc?.criticalLateMinutes === "number" &&
+        Number.isFinite(rulesDoc.criticalLateMinutes) &&
+        rulesDoc.criticalLateMinutes >= 0
+          ? rulesDoc.criticalLateMinutes
+          : null,
+      breakMinutes:
+        typeof rulesDoc?.breakMinutes === "number" &&
+        Number.isFinite(rulesDoc.breakMinutes) &&
+        rulesDoc.breakMinutes > 0
+          ? rulesDoc.breakMinutes
+          : null,
+      unpaidBreakMinutes:
+        typeof rulesDoc?.unpaidBreakMinutes === "number" &&
+        Number.isFinite(rulesDoc.unpaidBreakMinutes) &&
+        rulesDoc.unpaidBreakMinutes > 0
+          ? rulesDoc.unpaidBreakMinutes
+          : null,
+      autoDeductBreakAfterHours:
+        typeof rulesDoc?.autoDeductBreakAfterHours === "number" &&
+        Number.isFinite(rulesDoc.autoDeductBreakAfterHours) &&
+        rulesDoc.autoDeductBreakAfterHours > 0
+          ? rulesDoc.autoDeductBreakAfterHours
+          : null,
+      nightShiftStart:
+        typeof rulesDoc?.nightShiftStart === "string" ? rulesDoc.nightShiftStart.trim() : null,
+      nightShiftEnd:
+        typeof rulesDoc?.nightShiftEnd === "string" ? rulesDoc.nightShiftEnd.trim() : null
+    };
+
+    return { rules, timezone };
+  },
+
+  async findAllAttendanceRecordsForDate(
+    adminDb: Firestore,
+    canonicalBusinessId: string,
+    employeeId: string,
+    normalizedDate: string
+  ): Promise<{
+    records: Record<string, any>[];
+    openSession: Record<string, any> | null;
+  }> {
+    const byId = new Map<string, Record<string, any>>();
+    const deterministicId = `att_${employeeId}_${normalizedDate}`;
+
+    const addIfValid = (raw: Record<string, any> | null) => {
+      if (!raw || !raw.id || raw.deleted === true) return;
+      const docBiz = extractCanonicalBusinessId(raw);
+      if (docBiz && docBiz !== canonicalBusinessId) return;
+      if (raw.employeeId && raw.employeeId !== employeeId) return;
+      if (raw.date && toDateOnly(raw.date) !== normalizedDate) return;
+      if (!byId.has(raw.id)) {
+        byId.set(raw.id, raw);
+      }
+    };
+
+    const [detRecSnap, detLogSnap] = await Promise.all([
+      adminDb.collection("attendance_records").doc(deterministicId).get(),
+      adminDb.collection("attendance_logs").doc(deterministicId).get()
+    ]);
+    addIfValid(toRecordData(detRecSnap));
+    addIfValid(toRecordData(detLogSnap));
+
+    const scanCollection = async (colName: "attendance_records" | "attendance_logs") => {
+      try {
+        const snap = await adminDb
+          .collection(colName)
+          .where("business_id", "==", canonicalBusinessId)
+          .where("employeeId", "==", employeeId)
+          .where("date", "==", normalizedDate)
+          .limit(10)
+          .get();
+        for (const d of snap.docs || []) {
+          addIfValid(toRecordData(d));
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err) || isPermissionDeniedError(err)) {
+          throw err;
+        }
+        try {
+          const fallbackSnap = await adminDb
+            .collection(colName)
+            .where("employeeId", "==", employeeId)
+            .limit(100)
+            .get();
+          for (const d of fallbackSnap.docs || []) {
+            addIfValid(toRecordData(d));
+          }
+        } catch (fallbackErr) {
+          if (isQuotaExceededError(fallbackErr) || isPermissionDeniedError(fallbackErr)) {
+            throw fallbackErr;
+          }
+        }
+      }
+    };
+
+    await Promise.all([scanCollection("attendance_records"), scanCollection("attendance_logs")]);
+
+    // Check active attendance_status / open attendance_sessions for this employee on normalizedDate
+    let openSession: Record<string, any> | null = null;
+    try {
+      const statusSnap = await adminDb.collection("attendance_status").doc(employeeId).get();
+      const statusDoc = toRecordData(statusSnap);
+      if (
+        statusDoc &&
+        statusDoc.isClockedIn === true &&
+        typeof statusDoc.activeSessionId === "string" &&
+        statusDoc.activeSessionId.trim()
+      ) {
+        const activeSessId = statusDoc.activeSessionId.trim();
+        const sessSnap = await adminDb.collection("attendance_sessions").doc(activeSessId).get();
+        const sessData = toRecordData(sessSnap);
+        const sessBiz = extractCanonicalBusinessId(sessData);
+        const sessDate = toDateOnly(sessData?.checkIn?.deviceDate || sessData?.date || sessData?.createdAt);
+        if (
+          sessData &&
+          (!sessBiz || sessBiz === canonicalBusinessId) &&
+          sessDate === normalizedDate
+        ) {
+          openSession = sessData;
+          // If the active session has a corresponding attendance_records/logs doc not yet collected, collect it
+          if (!byId.has(activeSessId)) {
+            const [sRec, sLog] = await Promise.all([
+              adminDb.collection("attendance_records").doc(activeSessId).get(),
+              adminDb.collection("attendance_logs").doc(activeSessId).get()
+            ]);
+            addIfValid(toRecordData(sRec));
+            addIfValid(toRecordData(sLog));
+            if (!byId.has(activeSessId)) {
+              // Synthesize view from open session so operator edits the real sessionId rather than creating a duplicate
+              byId.set(activeSessId, {
+                id: activeSessId,
+                employeeId,
+                business_id: canonicalBusinessId,
+                branchId: sessData.branchId || "BRANCH_DEFAULT",
+                departmentId: sessData.departmentId || "DEPT_DEFAULT",
+                date: normalizedDate,
+                checkIn: sessData.checkIn?.deviceTime || null,
+                checkOut: sessData.checkOut?.deviceTime || null,
+                plannedHours: 8,
+                realHours: 0,
+                variance: -8,
+                status: "NORMAL",
+                isIncomplete: !sessData.checkOut,
+                updatedAt: sessData.updatedAt || sessData.createdAt || null
+              });
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (isQuotaExceededError(err) || isPermissionDeniedError(err)) {
+        throw err;
+      }
+    }
+
+    const records = Array.from(byId.values()).sort((a, b) =>
+      String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+    );
+    return { records, openSession };
+  },
+
+  async findExistingAttendanceRecordForDate(
+    adminDb: Firestore,
+    canonicalBusinessId: string,
+    employeeId: string,
+    normalizedDate: string
+  ): Promise<Record<string, any> | null> {
+    const { records } = await this.findAllAttendanceRecordsForDate(
+      adminDb,
+      canonicalBusinessId,
+      employeeId,
+      normalizedDate
+    );
+    return records[0] || null;
+  },
+
+  async searchEmployeesForOverrideWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser,
+    input: { query?: string; businessId?: string; limit?: number; cursor?: string | null }
+  ): Promise<{
+    employees: ServerAttendanceEmployeeSearchItem[];
+    totalMatched: number;
+    timezone: string;
+    hasMore: boolean;
+    nextCursor: string | null;
+    truncated: boolean;
+  }> {
+    try {
+      const actor = await this.resolveTrustedActor(adminDb, reqUser);
+      const canonicalRole = normalizeCanonicalAttendanceRole(actor.role);
+      const allowedOverrideRoles = new Set(["OWNER", "ADMIN", "OWNER_ADMIN", "MANAGER", "SUPER_ADMIN"]);
+      if (!canonicalRole || (!actor.isSuperAdmin && !allowedOverrideRoles.has(canonicalRole))) {
+        throw new FinopsException(
+          "OVERRIDE_FORBIDDEN_FOR_ROLE",
+          `Le rôle '${canonicalRole || actor.role || "UNKNOWN"}' n'est pas autorisé à rechercher des employés pour une dérogation de pointage.`
+        );
+      }
+
+      const claimedBusinessId =
+        typeof input.businessId === "string" && input.businessId.trim()
+          ? input.businessId.trim()
+          : null;
+
+      if (
+        !actor.isSuperAdmin &&
+        claimedBusinessId &&
+        actor.business_id &&
+        claimedBusinessId !== actor.business_id
+      ) {
+        throw new FinopsException(
+          "CROSS_TENANT_ATTENDANCE_DENIED",
+          "Accès inter-entreprise refusé pour la recherche d'employés."
+        );
+      }
+
+      const canonicalBusinessId = actor.isSuperAdmin
+        ? claimedBusinessId || actor.business_id
+        : actor.business_id;
+
+      if (!canonicalBusinessId || isInvalidAttendanceTenantId(canonicalBusinessId)) {
+        throw new FinopsException(
+          "MISSING_TENANT_CONTEXT",
+          "Contexte d'entreprise valide requis pour rechercher les employés."
+        );
+      }
+
+      const maxResults = Math.min(Math.max(Number(input.limit) || 20, 1), 50);
+      const rawQuery = typeof input.query === "string" ? input.query.trim() : "";
+      const queryNorm = normalizeSearchToken(rawQuery);
+      const cursorId = typeof input.cursor === "string" && input.cursor.trim() ? input.cursor.trim() : null;
+
+      const deduped = new Map<string, Record<string, any>>();
+      const scored: Array<{ score: number; item: ServerAttendanceEmployeeSearchItem }> = [];
+      const seenScoredIds = new Set<string>();
+
+      const evaluateCandidate = (emp: Record<string, any>) => {
+        if (!emp || !emp.id || seenScoredIds.has(emp.id)) return;
+        if (emp.deleted === true) return;
+        const empBiz = extractCanonicalBusinessId(emp);
+        if (!empBiz || empBiz !== canonicalBusinessId) return;
+
+        const target: TrustedAttendanceTarget = {
+          id: emp.id,
+          uid: emp.uid || null,
+          firebase_uid: emp.firebase_uid || null,
+          userId: emp.userId || null,
+          email: emp.email || null,
+          name:
+            emp.name ||
+            emp.displayName ||
+            emp.fullName ||
+            [emp.firstName, emp.lastName].filter(Boolean).join(" ").trim() ||
+            emp.id,
+          role: emp.role || null,
+          business_id: empBiz,
+          businessId: empBiz,
+          branchId: extractCanonicalBranchId(emp),
+          departmentId: extractCanonicalDepartmentId(emp),
+          managerId: typeof emp.managerId === "string" ? emp.managerId.trim() : null,
+          supervisorId: typeof emp.supervisorId === "string" ? emp.supervisorId.trim() : null,
+          status: emp.status || "ACTIVE",
+          active: emp.active
+        };
+
+        const isActive = !isEntityInactive(emp);
+        const scopeDecision = authorizeAttendanceAction({
+          action: "override",
+          actor,
+          targetEmployee: { ...target, status: "ACTIVE", active: true },
+          claimedBusinessId: canonicalBusinessId
+        });
+        if (!scopeDecision.allowed) {
+          return;
+        }
+
+        const realDecision = isActive
+          ? scopeDecision
+          : authorizeAttendanceAction({
+              action: "override",
+              actor,
+              targetEmployee: target,
+              claimedBusinessId: canonicalBusinessId
+            });
+
+        const firstName =
+          typeof emp.firstName === "string" && emp.firstName.trim()
+            ? emp.firstName.trim()
+            : typeof emp.first_name === "string" && emp.first_name.trim()
+              ? emp.first_name.trim()
+              : null;
+        const lastName =
+          typeof emp.lastName === "string" && emp.lastName.trim()
+            ? emp.lastName.trim()
+            : typeof emp.last_name === "string" && emp.last_name.trim()
+              ? emp.last_name.trim()
+              : null;
+        const fullName =
+          target.name ||
+          [firstName, lastName].filter(Boolean).join(" ").trim() ||
+          emp.id;
+        const matricule =
+          (typeof emp.matricule === "string" && emp.matricule.trim()) ||
+          (typeof emp.registrationNumber === "string" && emp.registrationNumber.trim()) ||
+          (typeof emp.registration_number === "string" && emp.registration_number.trim()) ||
+          (typeof emp.badgeNumber === "string" && emp.badgeNumber.trim()) ||
+          null;
+        const employeeCode =
+          (typeof emp.employeeCode === "string" && emp.employeeCode.trim()) ||
+          (typeof emp.code === "string" && emp.code.trim()) ||
+          (typeof emp.employee_number === "string" && emp.employee_number.trim()) ||
+          null;
+
+        const searchableFields = [
+          normalizeSearchToken(fullName),
+          normalizeSearchToken(firstName),
+          normalizeSearchToken(lastName),
+          normalizeSearchToken([firstName, lastName].filter(Boolean).join(" ")),
+          normalizeSearchToken([lastName, firstName].filter(Boolean).join(" ")),
+          normalizeSearchToken(emp.email),
+          normalizeSearchToken(matricule),
+          normalizeSearchToken(employeeCode),
+          normalizeSearchToken(emp.id)
+        ].filter(Boolean);
+
+        let score = 10;
+        if (queryNorm) {
+          const tokens = queryNorm.split(/\s+/).filter(Boolean);
+          const allTokensMatch = tokens.every((tok) =>
+            searchableFields.some((field) => field.includes(tok))
+          );
+          if (!allTokensMatch) return;
+
+          if (searchableFields.some((field) => field === queryNorm)) {
+            score = 100;
+          } else if (searchableFields.some((field) => field.startsWith(queryNorm))) {
+            score = 70;
+          } else {
+            score = 40;
+          }
+        }
+        if (isActive) score += 5;
+
+        seenScoredIds.add(target.id);
+        scored.push({
+          score,
+          item: {
+            id: target.id,
+            name: fullName,
+            firstName,
+            lastName,
+            email: target.email || null,
+            matricule,
+            employeeCode,
+            branchId: target.branchId || null,
+            departmentId: target.departmentId || null,
+            role: target.role || null,
+            status: String(target.status || (isActive ? "ACTIVE" : "INACTIVE")),
+            isActive,
+            canOverride: realDecision.allowed,
+            disabledReason: realDecision.allowed ? null : realDecision.reason,
+            scheduledStartTime:
+              typeof emp.scheduledStartTime === "string" && emp.scheduledStartTime.trim()
+                ? emp.scheduledStartTime.trim()
+                : null,
+            standardHoursPerDay:
+              typeof emp.standardHoursPerDay === "number" && emp.standardHoursPerDay > 0
+                ? emp.standardHoursPerDay
+                : null
+          }
+        });
+      };
+
+      // Phase 1: Targeted direct/exact lookups for non-empty query (O(1) reads even for tenants with > 250 or > 2000 employees)
+      if (rawQuery && !cursorId) {
+        const directLookups: Promise<void>[] = [];
+
+        // Exact document ID lookup (safe only when query has no slashes)
+        if (!rawQuery.includes("/")) {
+          directLookups.push(
+            adminDb
+              .collection("employees")
+              .doc(rawQuery)
+              .get()
+              .then((snap) => {
+                const d = toRecordData(snap);
+                if (d && extractCanonicalBusinessId(d) === canonicalBusinessId) {
+                  deduped.set(d.id, d);
+                  evaluateCandidate(d);
+                }
+              })
+              .catch((err) => {
+                if (isInfrastructureBackendError(err)) throw err;
+              })
+          );
+        }
+
+        // Exact email lookup
+        if (rawQuery.includes("@")) {
+          const emailCandidates = Array.from(new Set([rawQuery, rawQuery.toLowerCase()]));
+          for (const em of emailCandidates) {
+            directLookups.push(
+              adminDb
+                .collection("employees")
+                .where("business_id", "==", canonicalBusinessId)
+                .where("email", "==", em)
+                .limit(5)
+                .get()
+                .then((snap) => {
+                  for (const docSnap of snap.docs || []) {
+                    const d = toRecordData(docSnap);
+                    if (d && d.id) {
+                      deduped.set(d.id, d);
+                      evaluateCandidate(d);
+                    }
+                  }
+                })
+                .catch((err) => {
+                  if (isInfrastructureBackendError(err)) throw err;
+                })
+            );
+          }
+        }
+
+        // Exact matricule / employeeCode lookup (useful for large tenants where employee is past page cap)
+        if (!rawQuery.includes(" ") && rawQuery.length >= 3) {
+          for (const field of ["matricule", "employeeCode", "registrationNumber"] as const) {
+            directLookups.push(
+              adminDb
+                .collection("employees")
+                .where("business_id", "==", canonicalBusinessId)
+                .where(field, "==", rawQuery)
+                .limit(5)
+                .get()
+                .then((snap) => {
+                  for (const docSnap of snap.docs || []) {
+                    const d = toRecordData(docSnap);
+                    if (d && d.id) {
+                      deduped.set(d.id, d);
+                      evaluateCandidate(d);
+                    }
+                  }
+                })
+                .catch((err) => {
+                  if (isInfrastructureBackendError(err)) throw err;
+                })
+            );
+          }
+        }
+
+        await Promise.all(directLookups);
+      }
+
+      // Phase 2: Bounded cursor-paginated tenant-scoped scan
+      // - Empty query: reads only 1 page (50 docs) to avoid wasting Firestore quota when opening modal
+      // - Non-empty query: paginates with startAfter in chunks of 100 up to MAX_SCAN_DOCS (2000),
+      //   stopping early as soon as enough matches are found or the tenant collection ends.
+      const PAGE_SIZE = queryNorm ? 100 : Math.max(maxResults + 10, 50);
+      const MAX_PAGES = queryNorm ? 20 : 1; // Up to 2,000 employees reachable via paginated search
+      let lastScannedDocSnap: any = null;
+      let totalScanned = 0;
+      let hasMore = false;
+      let truncated = false;
+      let nextCursor: string | null = null;
+
+      if (cursorId) {
+        const cursorSnap = await adminDb.collection("employees").doc(cursorId).get();
+        const cursorData = toRecordData(cursorSnap);
+        if (cursorSnap?.exists && cursorData && extractCanonicalBusinessId(cursorData) === canonicalBusinessId) {
+          lastScannedDocSnap = cursorSnap;
+        }
+      }
+
+      const runPaginatedCollectionScan = async (
+        buildBaseQuery: () => any
+      ): Promise<boolean> => {
+        let foundAnyInSource = false;
+        let currentCursor = lastScannedDocSnap;
+        let pagesRun = 0;
+
+        while (pagesRun < MAX_PAGES) {
+          let q = buildBaseQuery();
+          if (currentCursor && typeof q.startAfter === "function") {
+            q = q.startAfter(currentCursor);
+          }
+          q = q.limit(PAGE_SIZE);
+
+          const snap = await q.get();
+          const docs = snap?.docs || [];
+          pagesRun += 1;
+          totalScanned += docs.length;
+
+          if (docs.length === 0) {
+            hasMore = false;
+            nextCursor = null;
+            break;
+          }
+
+          foundAnyInSource = true;
+          for (const docSnap of docs) {
+            const data = toRecordData(docSnap);
+            if (data && data.id && !deduped.has(data.id)) {
+              deduped.set(data.id, data);
+              evaluateCandidate(data);
+            }
+          }
+
+          const lastDoc = docs[docs.length - 1];
+          currentCursor = lastDoc;
+          nextCursor = lastDoc?.id || null;
+
+          // If fewer than PAGE_SIZE docs were returned, we reached the end of this tenant's employees
+          if (docs.length < PAGE_SIZE) {
+            hasMore = false;
+            nextCursor = null;
+            break;
+          }
+
+          // Stop early if we already gathered enough matches (plus buffer) or if cursor pagination isn't supported by runtime
+          if (scored.length >= maxResults) {
+            hasMore = true;
+            break;
+          }
+
+          if (typeof buildBaseQuery().startAfter !== "function") {
+            hasMore = true;
+            truncated = true;
+            break;
+          }
+
+          if (pagesRun >= MAX_PAGES) {
+            hasMore = true;
+            truncated = true;
+            break;
+          }
+        }
+
+        return foundAnyInSource;
+      };
+
+      // Only run scan if direct lookups haven't already returned an exact unique match OR if we want broader substring results
+      const hasExactDirectHit =
+        Boolean(queryNorm) &&
+        scored.length > 0 &&
+        scored.some((s) => s.score >= 100) &&
+        (rawQuery.includes("@") || deduped.has(rawQuery));
+
+      if (!hasExactDirectHit) {
+        const primaryFound = await runPaginatedCollectionScan(() =>
+          adminDb.collection("employees").where("business_id", "==", canonicalBusinessId)
+        );
+
+        // Fallback to legacy camelCase businessId or subcollection ONLY if primary tenant query had zero docs
+        if (!primaryFound && deduped.size === 0) {
+          try {
+            const camelFound = await runPaginatedCollectionScan(() =>
+              adminDb.collection("employees").where("businessId", "==", canonicalBusinessId)
+            );
+            if (!camelFound && deduped.size === 0) {
+              await runPaginatedCollectionScan(() =>
+                adminDb.collection("businesses").doc(canonicalBusinessId).collection("employees")
+              );
+            }
+          } catch (err) {
+            if (isInfrastructureBackendError(err)) throw err;
+          }
+        }
+      }
+
+      scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.item.name.localeCompare(b.item.name, "fr");
+      });
+
+      const { timezone } = await this.loadTenantAttendanceRulesAndTimezone(
+        adminDb,
+        canonicalBusinessId
+      );
+
+      return {
+        employees: scored.slice(0, maxResults).map((s) => s.item),
+        totalMatched: scored.length,
+        timezone,
+        hasMore: hasMore || scored.length > maxResults,
+        nextCursor,
+        truncated: truncated && totalScanned >= PAGE_SIZE * MAX_PAGES
+      };
+    } catch (err) {
+      throw mapFirestoreRuntimeError(err, "Recherche d'employés impossible");
+    }
+  },
+
+  async getAttendanceRecordForDateWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser,
+    input: { employeeId: string; date: string; businessId?: string }
+  ): Promise<{
+    exists: boolean;
+    record: Record<string, any> | null;
+    duplicateConflict: boolean;
+    conflictingRecordIds: string[];
+    conflictMessage: string | null;
+    hasOpenSession: boolean;
+    rules: TenantAttendanceRulesConfig;
+    timezone: string;
+    payrollLocked: boolean;
+    payrollLockReason: string | null;
+    employee: {
+      id: string;
+      name: string;
+      email: string | null;
+      branchId: string | null;
+      departmentId: string | null;
+      status: string;
+      isActive: boolean;
+    };
+  }> {
+    try {
+      const normalizedDate = toDateOnly(input.date);
+      if (!normalizedDate || !isValidDateOnly(normalizedDate)) {
+        throw new FinopsException(
+          "INVALID_ATTENDANCE_DATE",
+          "Date de pointage valide requise (format YYYY-MM-DD)."
+        );
+      }
+
+      const claimedBusinessId =
+        typeof input.businessId === "string" && input.businessId.trim()
+          ? input.businessId.trim()
+          : null;
+
+      const { target, decision } = await this.authorizeAndResolveContext(
+        adminDb,
+        reqUser,
+        "override",
+        {
+          employeeId: input.employeeId,
+          claimedBusinessId
+        }
+      );
+
+      const canonicalBusinessId = decision.canonicalBusinessId!;
+      const [foundBundle, rulesBundle] = await Promise.all([
+        this.findAllAttendanceRecordsForDate(
+          adminDb,
+          canonicalBusinessId,
+          target.id,
+          normalizedDate
+        ),
+        this.loadTenantAttendanceRulesAndTimezone(adminDb, canonicalBusinessId)
+      ]);
+
+      const existingRecord = foundBundle.records[0] || null;
+      const duplicateConflict = foundBundle.records.length > 1;
+      const conflictingRecordIds = duplicateConflict
+        ? foundBundle.records.map((r) => String(r.id))
+        : [];
+      const conflictMessage = duplicateConflict
+        ? `Conflit détecté : ${foundBundle.records.length} pointages existent pour cet employé le ${normalizedDate} (${conflictingRecordIds.join(", ")}). Sélectionnez la ligne exacte dans le registre pour corriger ou supprimez le doublon.`
+        : null;
+
+      let payrollLocked = false;
+      let payrollLockReason: string | null = null;
+      try {
+        await this.verifyPayrollPeriodUnlocked(adminDb, canonicalBusinessId, normalizedDate, {
+          endpoint: "/api/attendance/record"
+        });
+      } catch (lockErr: any) {
+        if (isQuotaExceededError(lockErr) || isPermissionDeniedError(lockErr)) {
+          throw lockErr;
+        }
+        if (
+          lockErr instanceof FinopsException &&
+          (lockErr.code === "PAYROLL_PERIOD_LOCKED" ||
+            lockErr.code === "PAYROLL_LOCK_TRUNCATED" ||
+            lockErr.code === "PAYROLL_LOCK_CHECK_FAILED")
+        ) {
+          payrollLocked = true;
+          payrollLockReason = lockErr.message;
+        }
+      }
+
+      return {
+        exists: Boolean(existingRecord),
+        record: existingRecord,
+        duplicateConflict,
+        conflictingRecordIds,
+        conflictMessage,
+        hasOpenSession: Boolean(foundBundle.openSession),
+        rules: rulesBundle.rules,
+        timezone: rulesBundle.timezone,
+        payrollLocked,
+        payrollLockReason,
+        employee: {
+          id: target.id,
+          name: target.name || target.id,
+          email: target.email || null,
+          branchId: target.branchId || null,
+          departmentId: target.departmentId || null,
+          status: String(target.status || "ACTIVE"),
+          isActive: !isEntityInactive(target)
+        }
+      };
+    } catch (err) {
+      throw mapFirestoreRuntimeError(err, "Chargement du pointage existant impossible");
+    }
+  },
+
   async overrideAttendanceWithAdmin(
     adminDb: Firestore,
     reqUser: AuthenticatedUser,
-    input: ServerAttendanceOverrideInput & {
-      realHours?: number;
-      plannedHours?: number;
-      variance?: number;
-      branchId?: string;
-    }
+    input: ServerAttendanceOverrideInput
   ): Promise<any> {
-    if (!input.reason || !input.reason.trim()) {
-      throw new FinopsException("REASON_REQUIRED", "Override reason is required.");
+    const justificationCheck = validateOverrideJustification(input.reason);
+    if (!justificationCheck.valid) {
+      throw new FinopsException(
+        "REASON_REQUIRED",
+        justificationCheck.errorMessage || "Override reason is required."
+      );
     }
+    const cleanReason = justificationCheck.trimmed;
 
     const claimedBusinessId =
       typeof input.businessId === "string" && input.businessId.trim()
@@ -1698,149 +2865,469 @@ export const ServerAttendanceService = {
 
     const canonicalBusinessId = decision.canonicalBusinessId!;
     const normalizedDate = toDateOnly(input.date);
-    if (!normalizedDate) {
-      throw new FinopsException("INVALID_ATTENDANCE_DATE", "Valid YYYY-MM-DD attendance date is required.");
+    if (!normalizedDate || !isValidDateOnly(normalizedDate)) {
+      throw new FinopsException(
+        "INVALID_ATTENDANCE_DATE",
+        "Valid YYYY-MM-DD attendance date is required."
+      );
     }
 
+    let rulesBundle: { rules: TenantAttendanceRulesConfig; timezone: string };
+    let foundBundle: { records: Record<string, any>[]; openSession: Record<string, any> | null };
+    try {
+      [rulesBundle, foundBundle] = await Promise.all([
+        this.loadTenantAttendanceRulesAndTimezone(adminDb, canonicalBusinessId),
+        this.findAllAttendanceRecordsForDate(
+          adminDb,
+          canonicalBusinessId,
+          target.id,
+          normalizedDate
+        )
+      ]);
+    } catch (err) {
+      throw mapFirestoreRuntimeError(err, "Préparation de la dérogation de pointage impossible");
+    }
+
+    const explicitRecordId =
+      typeof input.recordId === "string" && input.recordId.trim() ? input.recordId.trim() : null;
+
+    // Duplicate detection: block ambiguous multi-record dates unless the exact recordId was explicitly targeted
+    if (!explicitRecordId && foundBundle.records.length > 1) {
+      const conflictIds = foundBundle.records.map((r) => String(r.id)).join(", ");
+      throw new FinopsException(
+        "DUPLICATE_ATTENDANCE_CONFLICT",
+        `Conflit d'unicité : ${foundBundle.records.length} pointages existent déjà pour ${target.id} le ${normalizedDate} (${conflictIds}). Ciblez l'enregistrement exact ou nettoyez le doublon.`
+      );
+    }
+
+    const discoveredExisting = foundBundle.records[0] || null;
     const recordId =
-      (typeof input.recordId === "string" && input.recordId.trim()) ||
+      explicitRecordId ||
+      (discoveredExisting?.id ? String(discoveredExisting.id) : null) ||
       `att_${target.id}_${normalizedDate}`;
     const nowIso = new Date().toISOString();
     const eventId = `ev_${crypto.randomBytes(6).toString("hex")}`;
+    const forensicId = `f_att_ov_${crypto.randomUUID()}`;
+    const effectiveTimezone = resolveBusinessTimezone(input.timezone || rulesBundle.timezone);
+
+    const idemHash = sanitizeIdempotencyKey(input.idempotencyKey);
+    const idemDocId = idemHash ? `ov_${canonicalBusinessId}_${idemHash}` : null;
 
     let finalRecord: Record<string, any> | null = null;
+    let operationType: "MANUAL_ATTENDANCE_CREATE" | "MANUAL_ATTENDANCE_OVERRIDE" =
+      "MANUAL_ATTENDANCE_OVERRIDE";
+    let wasCreated = false;
+    let auditLogId = "";
+    let idempotentResult: any = null;
 
-    await adminDb.runTransaction(async (transaction: any) => {
-      const logRef = adminDb.collection("attendance_logs").doc(recordId);
-      const recRef = adminDb.collection("attendance_records").doc(recordId);
-      const sessRef = adminDb.collection("attendance_sessions").doc(recordId);
+    try {
+      await adminDb.runTransaction(async (transaction: any) => {
+        // PHASE A — ALL TRANSACTION READS FIRST (strict Firestore compliance)
+        const idemRef = idemDocId
+          ? adminDb.collection("attendance_idempotency").doc(idemDocId)
+          : null;
+        if (idemRef) {
+          const idemSnap = await transaction.get(idemRef);
+          const idemData = toRecordData(idemSnap);
+          if (idemData?.response) {
+            if (idemData.employeeId && idemData.employeeId !== target.id) {
+              throw new FinopsException(
+                "IDEMPOTENCY_KEY_CONFLICT",
+                "Clé d'idempotence déjà utilisée pour un autre employé."
+              );
+            }
+            idempotentResult = idemData.response;
+            return;
+          }
+        }
 
-      const [logSnap, recSnap, sessSnap] = await Promise.all([
-        transaction.get(logRef),
-        transaction.get(recRef),
-        transaction.get(sessRef)
-      ]);
-      await this.verifyPayrollPeriodUnlockedInTransaction(
-        transaction,
-        adminDb,
-        canonicalBusinessId,
-        normalizedDate
-      );
+        const logRef = adminDb.collection("attendance_logs").doc(recordId);
+        const recRef = adminDb.collection("attendance_records").doc(recordId);
+        const sessRef = adminDb.collection("attendance_sessions").doc(recordId);
+        const statusRef = adminDb.collection("attendance_status").doc(target.id);
 
-      const existingLog = toRecordData(logSnap) || toRecordData(recSnap) || {};
-      if (existingLog.business_id && existingLog.business_id !== canonicalBusinessId) {
-        throw new FinopsException("CROSS_TENANT_ATTENDANCE_DENIED", "Record belongs to another business.");
-      }
-      if (existingLog.date && toDateOnly(existingLog.date) !== normalizedDate) {
-        // Also ensure existing record date isn't locked
-        await this.verifyPayrollPeriodUnlockedInTransaction(
+        const [logSnap, recSnap, sessSnap, statusSnap] = await Promise.all([
+          transaction.get(logRef),
+          transaction.get(recRef),
+          transaction.get(sessRef),
+          transaction.get(statusRef)
+        ]);
+        const existingRec = toRecordData(recSnap);
+        const existingLogDoc = toRecordData(logSnap);
+        const existingSess = toRecordData(sessSnap);
+        const existingStatusDoc = toRecordData(statusSnap);
+        const existingRecord = existingRec || existingLogDoc || null;
+        const isNewRecord = !existingRecord;
+        wasCreated = isNewRecord;
+        operationType = isNewRecord ? "MANUAL_ATTENDANCE_CREATE" : "MANUAL_ATTENDANCE_OVERRIDE";
+
+        if (
+          existingRecord?.business_id &&
+          existingRecord.business_id !== canonicalBusinessId
+        ) {
+          throw new FinopsException(
+            "CROSS_TENANT_ATTENDANCE_DENIED",
+            "Record belongs to another business."
+          );
+        }
+
+        // Optimistic concurrency guard: detect concurrent admin edits or simultaneous creation
+        if (input.expectedUpdatedAt !== undefined) {
+          if (input.expectedUpdatedAt === null && existingRecord) {
+            throw new FinopsException(
+              "CONCURRENT_MODIFICATION_CONFLICT",
+              "Un pointage a été créé entre-temps pour cet employé à cette date par un autre utilisateur. Rechargez les données avant de valider."
+            );
+          }
+          if (
+            typeof input.expectedUpdatedAt === "string" &&
+            input.expectedUpdatedAt.trim() !== ""
+          ) {
+            if (!existingRecord) {
+              throw new FinopsException(
+                "CONCURRENT_MODIFICATION_CONFLICT",
+                "Ce pointage a été supprimé entre-temps par un autre utilisateur. Rechargez avant de réessayer."
+              );
+            }
+            const currentUpdatedAt =
+              typeof existingRecord.updatedAt === "string" ? existingRecord.updatedAt : null;
+            if (
+              input.expectedUpdatedAt !== "__EXISTS__" &&
+              currentUpdatedAt &&
+              currentUpdatedAt !== input.expectedUpdatedAt
+            ) {
+              throw new FinopsException(
+                "CONCURRENT_MODIFICATION_CONFLICT",
+                "Ce pointage a été modifié entre-temps par un autre administrateur. Rechargez pour vérifier les valeurs actuelles."
+              );
+            }
+          }
+        }
+
+        // Single batched transactional payroll lock check covering both target date and previous record date
+        const datesToVerify = [normalizedDate];
+        if (existingRecord?.date && toDateOnly(existingRecord.date) !== normalizedDate) {
+          datesToVerify.push(String(existingRecord.date));
+        }
+        await this.verifyPayrollPeriodsUnlockedInTransaction(
           transaction,
           adminDb,
           canonicalBusinessId,
-          String(existingLog.date)
+          datesToVerify,
+          "/api/attendance/override"
         );
-      }
 
-      const plannedHours =
-        typeof input.plannedHours === "number"
-          ? input.plannedHours
-          : typeof existingLog.plannedHours === "number"
-            ? existingLog.plannedHours
-            : 8;
-      const realHours =
-        typeof input.realHours === "number"
-          ? input.realHours
-          : typeof existingLog.realHours === "number"
-            ? existingLog.realHours
-            : 0;
-      const variance =
-        typeof input.variance === "number"
-          ? input.variance
-          : Number((realHours - plannedHours).toFixed(2));
+        // Determine effective inputs: explicit null/"" clears, undefined falls back to existing record
+        const effectiveStatusInput =
+          input.status !== undefined && input.status !== null && String(input.status).trim() !== ""
+            ? String(input.status).trim().toUpperCase()
+            : existingRecord?.status || undefined;
 
-      finalRecord = {
-        id: recordId,
-        employeeId: target.id,
-        employeeName: target.name || existingLog.employeeName || target.id,
-        business_id: canonicalBusinessId,
-        businessId: canonicalBusinessId,
-        branchId: decision.canonicalBranchId || existingLog.branchId || input.branchId || "BRANCH_DEFAULT",
-        departmentId: target.departmentId || existingLog.departmentId || "DEPT_DEFAULT",
-        date: normalizedDate,
-        checkIn: input.checkIn !== undefined ? input.checkIn : (existingLog.checkIn ?? null),
-        checkOut: input.checkOut !== undefined ? input.checkOut : (existingLog.checkOut ?? null),
-        plannedHours,
-        realHours,
-        variance,
-        status: input.status || existingLog.status || "NORMAL",
-        overrideReason: input.reason.trim(),
-        overrideBy: decision.canonicalRole,
-        overriddenBy: actor.uid,
-        overriddenByRole: decision.canonicalRole,
-        recordedBy: actor.uid,
-        actorId: actor.uid,
-        updatedAt: nowIso
-      };
+        const isAbsenceTarget =
+          effectiveStatusInput === "ABSENT" || effectiveStatusInput === "EXCUSED";
 
-      transaction.set(logRef, finalRecord, { merge: true });
-      transaction.set(recRef, finalRecord, { merge: true });
+        const rawCheckIn =
+          input.checkIn !== undefined
+            ? input.checkIn
+            : isAbsenceTarget
+              ? null
+              : (existingRecord?.checkIn ?? existingSess?.checkIn?.deviceTime ?? null);
+        const rawCheckOut =
+          input.checkOut !== undefined
+            ? input.checkOut
+            : isAbsenceTarget
+              ? null
+              : (existingRecord?.checkOut ?? existingSess?.checkOut?.deviceTime ?? null);
 
-      if (sessSnap?.exists) {
-        const totalMinutes = Math.max(0, Math.round(realHours * 60));
-        const overtimeMinutes = Math.max(0, Math.round((realHours - plannedHours) * 60));
-        transaction.set(
-          sessRef,
-          {
+        const plannedHoursInput =
+          typeof input.plannedHours === "number" && input.plannedHours > 0
+            ? input.plannedHours
+            : typeof existingRecord?.plannedHours === "number" && existingRecord.plannedHours > 0
+              ? existingRecord.plannedHours
+              : rulesBundle.rules.standardHoursPerDay || 8;
+
+        const calc = computeManualOverrideMetrics({
+          date: normalizedDate,
+          checkIn: rawCheckIn,
+          checkOut: rawCheckOut,
+          status: effectiveStatusInput,
+          plannedHours: plannedHoursInput,
+          allowOvernight: input.allowOvernight !== false,
+          rules: rulesBundle.rules
+        });
+
+        if (!calc.valid) {
+          throw new FinopsException(
+            calc.errorCode || "INVALID_TIME_RANGE",
+            calc.errorMessage || "Paramètres de pointage invalides."
+          );
+        }
+
+        finalRecord = {
+          id: recordId,
+          employeeId: target.id,
+          employeeName: target.name || existingRecord?.employeeName || target.id,
+          business_id: canonicalBusinessId,
+          businessId: canonicalBusinessId,
+          branchId:
+            decision.canonicalBranchId ||
+            existingRecord?.branchId ||
+            input.branchId ||
+            "BRANCH_DEFAULT",
+          departmentId:
+            target.departmentId ||
+            existingRecord?.departmentId ||
+            input.departmentId ||
+            "DEPT_DEFAULT",
+          date: calc.normalizedDate,
+          checkIn: calc.checkIn,
+          checkOut: calc.checkOut,
+          checkOutDate: calc.checkOutDate,
+          isOvernightShift: calc.isOvernightShift,
+          isIncomplete: calc.isIncomplete,
+          grossHours: calc.grossHours,
+          breakMinutes: calc.breakMinutesApplied,
+          plannedHours: calc.plannedHours,
+          realHours: calc.realHours,
+          variance: calc.variance,
+          status: calc.status,
+          timezone: effectiveTimezone,
+          overrideReason: cleanReason,
+          overrideBy: decision.canonicalRole,
+          overriddenBy: actor.uid,
+          overriddenByRole: decision.canonicalRole,
+          recordedBy: actor.uid,
+          actorId: actor.uid,
+          createdAt: existingRecord?.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+
+        // PHASE B — ALL TRANSACTION WRITES (5 to 8 docs, strictly < Firestore 500 write limit)
+        transaction.set(logRef, finalRecord, { merge: true });
+        transaction.set(recRef, finalRecord, { merge: true });
+
+        if (sessSnap?.exists) {
+          const totalMinutes = calc.netMinutes;
+          const overtimeMinutes = Math.max(
+            0,
+            Math.round((calc.realHours - calc.plannedHours) * 60)
+          );
+          const sessionStatus = calc.isIncomplete ? "ACTIVE" : "COMPLETED";
+          const sessionUpdate: Record<string, any> = {
             business_id: canonicalBusinessId,
             businessId: canonicalBusinessId,
             totalMinutes,
             overtimeMinutes,
+            status: sessionStatus,
             overriddenBy: actor.uid,
-            overrideReason: input.reason.trim(),
+            overrideReason: cleanReason,
             recordedBy: actor.uid,
             actorId: actor.uid,
             updatedAt: nowIso
-          },
-          { merge: true }
-        );
-      }
+          };
+          if (calc.checkIn) {
+            sessionUpdate.checkIn = {
+              ...(existingSess?.checkIn || {}),
+              deviceDate: calc.normalizedDate,
+              deviceTime: calc.checkIn,
+              deviceTimezone: effectiveTimezone
+            };
+          }
+          if (calc.checkOut) {
+            sessionUpdate.checkOut = {
+              ...(existingSess?.checkOut || {}),
+              timestamp: nowIso,
+              method: "MANUAL",
+              deviceDate: calc.checkOutDate || calc.normalizedDate,
+              deviceTime: calc.checkOut,
+              deviceTimezone: effectiveTimezone
+            };
+          } else {
+            sessionUpdate.checkOut = null;
+          }
+          transaction.set(sessRef, sessionUpdate, { merge: true });
+        }
 
-      const auditHash = crypto
-        .createHash("sha256")
-        .update(`${recordId}|OVERRIDE|${canonicalBusinessId}|${target.id}|${actor.uid}|${nowIso}`)
-        .digest("hex");
+        // If employee currently has an open session pointing to this recordId and override closes it, clear active clock-in state atomically
+        if (
+          existingStatusDoc &&
+          existingStatusDoc.activeSessionId === recordId &&
+          !calc.isIncomplete
+        ) {
+          transaction.set(
+            statusRef,
+            {
+              business_id: canonicalBusinessId,
+              businessId: canonicalBusinessId,
+              isClockedIn: false,
+              activeSessionId: null,
+              lastCheckOutAt: nowIso,
+              updatedAt: nowIso
+            },
+            { merge: true }
+          );
+        }
 
-      transaction.set(adminDb.collection("attendance_events").doc(eventId), {
-        eventId,
-        action: "MANUAL_ADJUSTMENT",
-        employeeId: target.id,
-        business_id: canonicalBusinessId,
-        businessId: canonicalBusinessId,
-        branchId: finalRecord.branchId,
-        performedBy: actor.uid,
-        performedByRole: decision.canonicalRole,
-        actorId: actor.uid,
-        timestamp: nowIso,
-        previousState: JSON.stringify(existingLog || null),
-        newState: JSON.stringify(finalRecord),
-        deviceInfo: "FINOPS-SERVER-API",
-        auditHash
+        const beforeSummary = existingRecord
+          ? {
+              checkIn: existingRecord.checkIn ?? null,
+              checkOut: existingRecord.checkOut ?? null,
+              status: existingRecord.status ?? null,
+              realHours:
+                typeof existingRecord.realHours === "number" ? existingRecord.realHours : null,
+              plannedHours:
+                typeof existingRecord.plannedHours === "number"
+                  ? existingRecord.plannedHours
+                  : null
+            }
+          : null;
+
+        const afterSummary = {
+          checkIn: finalRecord.checkIn,
+          checkOut: finalRecord.checkOut,
+          checkOutDate: finalRecord.checkOutDate,
+          status: finalRecord.status,
+          realHours: finalRecord.realHours,
+          grossHours: finalRecord.grossHours,
+          breakMinutes: finalRecord.breakMinutes,
+          plannedHours: finalRecord.plannedHours,
+          isOvernightShift: finalRecord.isOvernightShift,
+          isIncomplete: finalRecord.isIncomplete
+        };
+
+        // SHA-256 tamper-evident signature covering full before/after state + justification + identity
+        const auditHash = crypto
+          .createHash("sha256")
+          .update(
+            `${recordId}|${operationType}|${canonicalBusinessId}|${target.id}|${actor.uid}|${nowIso}|${cleanReason}|${JSON.stringify(beforeSummary)}|${JSON.stringify(afterSummary)}`
+          )
+          .digest("hex");
+
+        transaction.set(adminDb.collection("attendance_events").doc(eventId), {
+          eventId,
+          action: "MANUAL_ADJUSTMENT",
+          operationType,
+          employeeId: target.id,
+          business_id: canonicalBusinessId,
+          businessId: canonicalBusinessId,
+          branchId: finalRecord.branchId,
+          performedBy: actor.uid,
+          performedByRole: decision.canonicalRole,
+          actorId: actor.uid,
+          timestamp: nowIso,
+          previousState: JSON.stringify(beforeSummary),
+          newState: JSON.stringify(afterSummary),
+          justification: cleanReason,
+          deviceInfo: "FINOPS-SERVER-API",
+          auditHash
+        });
+
+        // Immutable forensic audit log written inside the SAME Firestore transaction (fail-closed)
+        transaction.set(adminDb.collection("forensic_logs").doc(forensicId), {
+          id: forensicId,
+          business_id: canonicalBusinessId,
+          businessId: canonicalBusinessId,
+          module: "ATTENDANCE",
+          operationType,
+          action: isNewRecord ? "ATTENDANCE_MANUAL_CREATE" : "ATTENDANCE_OVERRIDE",
+          result: "SUCCESS",
+          actorUid: actor.uid,
+          actorId: actor.uid,
+          userId: actor.uid,
+          userName: actor.displayName || actor.email || actor.uid,
+          actorRole: String(decision.canonicalRole),
+          userRole: String(decision.canonicalRole),
+          employeeId: target.id,
+          employeeName: finalRecord.employeeName,
+          attendanceRecordId: recordId,
+          date: calc.normalizedDate,
+          oldCheckIn: existingRecord?.checkIn ?? null,
+          newCheckIn: finalRecord.checkIn,
+          oldCheckOut: existingRecord?.checkOut ?? null,
+          newCheckOut: finalRecord.checkOut,
+          oldStatus: existingRecord?.status ?? null,
+          newStatus: finalRecord.status,
+          oldDurationHours:
+            typeof existingRecord?.realHours === "number" ? existingRecord.realHours : null,
+          newDurationHours: finalRecord.realHours,
+          isOvernightShift: finalRecord.isOvernightShift,
+          isIncomplete: finalRecord.isIncomplete,
+          breakMinutesApplied: finalRecord.breakMinutes,
+          timezone: effectiveTimezone,
+          justification: cleanReason,
+          beforeState: JSON.stringify(beforeSummary),
+          afterState: JSON.stringify(afterSummary),
+          ipAddress: "server-api",
+          userAgent: "FINOPS-SERVER-API",
+          timestamp: nowIso,
+          createdAt: nowIso,
+          signature: auditHash
+        });
+
+        auditLogId = this.recordAuditEventInTransaction(transaction, adminDb, {
+          businessId: canonicalBusinessId,
+          actorId: actor.uid,
+          actorName: actor.displayName || actor.email || actor.uid,
+          actorRole: String(decision.canonicalRole),
+          action: isNewRecord ? "ATTENDANCE_MANUAL_CREATE" : "ATTENDANCE_OVERRIDE",
+          targetEmployeeId: target.id,
+          result: "SUCCESS",
+          details: `${operationType} for ${target.id} on ${calc.normalizedDate}: ${cleanReason}`,
+          metadata: {
+            recordId,
+            eventId,
+            forensicId,
+            operationType,
+            date: calc.normalizedDate,
+            oldCheckIn: existingRecord?.checkIn ?? null,
+            newCheckIn: finalRecord.checkIn,
+            oldCheckOut: existingRecord?.checkOut ?? null,
+            newCheckOut: finalRecord.checkOut,
+            oldStatus: existingRecord?.status ?? null,
+            newStatus: finalRecord.status,
+            oldDurationHours:
+              typeof existingRecord?.realHours === "number" ? existingRecord.realHours : null,
+            newDurationHours: finalRecord.realHours,
+            justification: cleanReason
+          }
+        });
+
+        if (idemRef) {
+          transaction.set(idemRef, {
+            idempotencyKey: idemDocId,
+            action: operationType,
+            business_id: canonicalBusinessId,
+            employeeId: target.id,
+            attendanceRecordId: recordId,
+            actorId: actor.uid,
+            createdAt: nowIso,
+            response: {
+              record: finalRecord,
+              auditEventId: eventId,
+              auditLogId,
+              forensicLogId: forensicId,
+              operationType,
+              created: isNewRecord
+            }
+          });
+        }
       });
+    } catch (err) {
+      throw mapFirestoreRuntimeError(err, "Enregistrement de la dérogation de pointage impossible");
+    }
 
-      this.recordAuditEventInTransaction(transaction, adminDb, {
-        businessId: canonicalBusinessId,
-        actorId: actor.uid,
-        actorName: actor.displayName || actor.email || actor.uid,
-        actorRole: String(decision.canonicalRole),
-        action: "ATTENDANCE_OVERRIDE",
-        targetEmployeeId: target.id,
-        result: "SUCCESS",
-        details: `Attendance override recorded for ${target.id} on ${normalizedDate}: ${input.reason.trim()}`,
-        metadata: { recordId, eventId, realHours, status: finalRecord.status }
-      });
-    });
+    if (idempotentResult) {
+      return { ...idempotentResult, idempotentReplay: true };
+    }
 
-    return { record: finalRecord, auditEventId: eventId };
+    return {
+      record: finalRecord,
+      auditEventId: eventId,
+      auditLogId,
+      forensicLogId: forensicId,
+      operationType,
+      created: wasCreated
+    };
   },
 
   async bulkImportAttendanceWithAdmin(
@@ -1956,10 +3443,22 @@ export const ServerAttendanceService = {
     const CHUNK_SIZE = 100;
     for (let i = 0; i < prepared.length; i += CHUNK_SIZE) {
       const chunk = prepared.slice(i, i + CHUNK_SIZE);
-      const chunkDates = Array.from(new Set(chunk.map((c) => c.normalizedDate)));
+      const datesByBusiness = new Map<string, string[]>();
+      for (const item of chunk) {
+        const list = datesByBusiness.get(item.canonicalBusinessId) || [];
+        list.push(item.normalizedDate);
+        datesByBusiness.set(item.canonicalBusinessId, list);
+      }
       await adminDb.runTransaction(async (transaction: any) => {
-        for (const d of chunkDates) {
-          await this.verifyPayrollPeriodUnlockedInTransaction(transaction, adminDb, firstBusinessId, d);
+        // Authoritative transactional payroll lock verification per tenant in this chunk
+        for (const [bizId, bizDates] of datesByBusiness.entries()) {
+          await this.verifyPayrollPeriodsUnlockedInTransaction(
+            transaction,
+            adminDb,
+            bizId,
+            bizDates,
+            "/api/attendance/bulk-import"
+          );
         }
         for (const item of chunk) {
           transaction.set(adminDb.collection("attendance_logs").doc(item.recordId), item.docData, { merge: true });
@@ -2084,9 +3583,22 @@ export const ServerAttendanceService = {
         });
       }
 
+      // Group dates by tenant and verify payroll lock ONCE per business in the transaction
+      const datesByBusiness = new Map<string, string[]>();
       for (const item of datesToCheck) {
         const [biz, dt] = item.split("::");
-        await this.verifyPayrollPeriodUnlockedInTransaction(transaction, adminDb, biz, dt);
+        const list = datesByBusiness.get(biz) || [];
+        list.push(dt);
+        datesByBusiness.set(biz, list);
+      }
+      for (const [biz, dates] of datesByBusiness.entries()) {
+        await this.verifyPayrollPeriodsUnlockedInTransaction(
+          transaction,
+          adminDb,
+          biz,
+          dates,
+          "/api/attendance/delete"
+        );
       }
 
       for (const item of loadedRecords) {

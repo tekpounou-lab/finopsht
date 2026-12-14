@@ -639,6 +639,13 @@ export default function FinanceLedger({
         context
       );
 
+      if (result.failed > 0 && result.success === 0) {
+        const firstErr = result.errors?.[0]?.error;
+        const msg = firstErr?.message || "L'importation a été rejetée par le serveur.";
+        toast.error(`Importation échouée: ${msg}`);
+        throw new Error(msg);
+      }
+
       if (result.failed > 0) {
         toast.error(`Importation partielle: ${result.success} réussis, ${result.failed} échoués.`);
       } else {
@@ -662,6 +669,7 @@ export default function FinanceLedger({
 
     } catch (e: any) {
       toast.error(`Erreur critique lors de l'import: ${e.message}`);
+      throw e;
     } finally {
       setIsBatchImporting(false);
       setImportProgress(0);
@@ -763,9 +771,12 @@ export default function FinanceLedger({
             id: authUser?.uid || auth.currentUser?.uid || "user_current",
             name: authUser?.displayName || currentEmployee?.name || currentBusiness?.name || "Responsable Caisse",
             role: currentRole,
+            email: authUser?.email || auth.currentUser?.email || currentEmployee?.email || undefined,
             branch_id: currentBranchId || undefined
           }}
           employees={employees}
+          branches={branches.filter((b) => b.business_id === current_business_id)}
+          departments={departments}
         />
       </div>
     );
@@ -985,9 +996,12 @@ export default function FinanceLedger({
             id: authUser?.uid || auth.currentUser?.uid || "user_current",
             name: authUser?.displayName || currentEmployee?.name || currentBusiness?.name || "Responsable Caisse",
             role: currentRole,
+            email: authUser?.email || auth.currentUser?.email || currentEmployee?.email || undefined,
             branch_id: currentBranchId || undefined
           }}
           employees={employees}
+          branches={branches.filter((b) => b.business_id === current_business_id)}
+          departments={departments}
         />
       ) : currentView === 'BANK_RECONCILIATION' ? (
         <BankReconciliationConsole

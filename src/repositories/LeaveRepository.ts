@@ -13,6 +13,7 @@ import {
 import { LeaveRecord, LeaveBalance, LeavePolicy, LeaveApprovalLog, Employee, PayrollCycle } from "../types";
 import { EmployeeAuditService } from "../services/audit/EmployeeAuditService";
 import { EventBus } from "../modules/runtime/EventBus";
+import { PayrollLockService } from "../services/payroll/PayrollLockService";
 import { LEAVE_TYPES_CONFIG, calculateLeaveDays, mapLegacyLeaveType } from "../services/workforce/LeaveManagementService";
 
 export const LeaveRepository = {
@@ -254,34 +255,13 @@ export const LeaveRepository = {
       console.warn("[LeaveRepository] Non-blocking employee lookup warning:", err?.code || err?.message);
     }
 
-    // 2. Period lock check (Check if payroll cycle covering dates is LOCKED or SEALED)
-    // Query by business_id only and filter status in memory to avoid missing composite index errors.
-    let lockedCycles: PayrollCycle[] = [];
-    try {
-      const cycleQuery = query(
-        collection(db, "payroll_cycles"),
-        where("business_id", "==", businessId)
-      );
-      const cycleSnap = await getDocs(cycleQuery);
-      lockedCycles = cycleSnap.docs
-        .map(d => d.data() as PayrollCycle)
-        .filter(c => ["LOCKED", "SEALED", "PAID"].includes(String(c.status || "").toUpperCase()));
-    } catch (err) {
-      console.warn("[LeaveRepository] Could not read payroll_cycles for lock check:", err);
-    }
-
-    const isLocked = lockedCycles.some(c => {
-      const cStart = new Date(c.startDate || c.start_date || "");
-      const cEnd = new Date(c.endDate || c.end_date || "");
-      if (isNaN(cStart.getTime()) || isNaN(cEnd.getTime())) return false;
-      const rStart = new Date(leaveData.startDate);
-      const rEnd = new Date(leaveData.endDate);
-      return (rStart <= cEnd && rEnd >= cStart);
-    });
-
-    if (isLocked) {
-      throw new Error("Période verrouillée : le cycle de paie couvrant ces dates est déjà clôturé/scellé.");
-    }
+    // 2. Period lock check (fail-closed, deduplicated & tenant-scoped via PayrollLockService)
+    await PayrollLockService.verifyDateRangeUnlocked(
+      businessId,
+      leaveData.startDate,
+      leaveData.endDate,
+      { operation: "leave.createLeaveRequest.verifyPeriodLock" }
+    );
 
     // 3. Overlap check
     const existingLeaves = await this.getLeavesByEmployee(businessId, employeeId);

@@ -1,12 +1,12 @@
 import React, { createContext, useContext, useEffect, useState, useMemo, useDeferredValue } from "react";
 import { db } from "../../../lib/firebase";
-import { collection, orderBy, limit } from "firebase/firestore";
+import { collection, query, where, limit, getDocs } from "firebase/firestore";
 import { useAuth } from "../../../hooks/useAuth";
 import { useBusinessContext } from "../../../contexts/BusinessContext";
 import { useI18n } from "../../../i18n";
-import { tenantQuery, realtimeManager } from "../../../services/firestore/realtimeManager";
-import { useAnalyticsSubscriptions } from "../../../hooks/useAnalyticsSubscriptions";
 import { AnalyticsInitializer } from "../../../services/analytics/AnalyticsInitializer";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../../utils/resilientFirestore";
+import { FirestoreReadTelemetry } from "../../../services/observability/FirestoreReadTelemetry";
 import {
   Employee,
   LedgerTransaction,
@@ -173,70 +173,91 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     runInit();
   }, [businessId, refreshTrigger]);
 
-  // Use the single unified subscription hook
-  const {
-    employees,
-    transactions,
-    attendance: attendanceLogs,
-    payrollRecords,
-    payrollCycles,
-    contracts,
-    departmentActivities: activities,
-    invoices,
-    isLoading: isSubscribedLoading,
-    error: subscriptionError,
-  } = useAnalyticsSubscriptions((businessId && isInitialized) ? businessId : "");
+  // Reuse BusinessContext SSOT collections directly instead of opening 10 duplicate live onSnapshot listeners.
+  // Only lazily fetch employee_department_activity once per business for analytical roles (bounded to 200 docs).
+  const [activities, setActivities] = useState<EmployeeDepartmentActivity[]>([]);
+  const [isActivityLoading, setIsActivityLoading] = useState<boolean>(false);
 
+  const normalizedRole = String(dbUser?.role || "").toUpperCase();
+  const isAnalyticsEligibleRole =
+    normalizedRole !== "EMPLOYEE" &&
+    normalizedRole !== "JUNIOR_TELLER" &&
+    normalizedRole !== "SENIOR_TELLER";
+
+  useEffect(() => {
+    let active = true;
+    if (!businessId || !isInitialized || !isAnalyticsEligibleRole || isFirestoreQuotaExhausted()) {
+      setActivities([]);
+      setIsActivityLoading(false);
+      return;
+    }
+
+    const loadActivities = async () => {
+      setIsActivityLoading(true);
+      const started = Date.now();
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, "employee_department_activity"),
+            where("business_id", "==", businessId),
+            limit(200)
+          )
+        );
+        FirestoreReadTelemetry.record({
+          operation: "analytics.loadDepartmentActivities",
+          collection: "employee_department_activity",
+          outcome: "FIRESTORE_READ",
+          firestoreQueries: 1,
+          docsRead: snap.docs.length,
+          durationMs: Date.now() - started,
+        });
+        if (active) {
+          setActivities(snap.docs.map((d) => ({ id: d.id, ...d.data() } as EmployeeDepartmentActivity)));
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          markFirestoreQuotaExceeded();
+        }
+        FirestoreReadTelemetry.record({
+          operation: "analytics.loadDepartmentActivities",
+          collection: "employee_department_activity",
+          outcome: isQuotaExceededError(err) ? "QUOTA_ERROR" : "ERROR",
+          firestoreQueries: 1,
+          docsRead: 0,
+          durationMs: Date.now() - started,
+        });
+      } finally {
+        if (active) setIsActivityLoading(false);
+      }
+    };
+
+    loadActivities();
+    return () => {
+      active = false;
+    };
+  }, [businessId, isInitialized, isAnalyticsEligibleRole, refreshTrigger]);
+
+  const isSubscribedLoading = isActivityLoading;
   const [isCalculating, setIsCalculating] = useState<boolean>(false);
 
   // DEFERRED VALUES: React 18 stabilization mechanism to prevent UI freezing on rapid Firestore updates
-  const deferredEmployees = useDeferredValue(employees);
-  const deferredTransactions = useDeferredValue(transactions);
-  const deferredAttendance = useDeferredValue(attendanceLogs);
-  const deferredPayrolls = useDeferredValue(payrollRecords);
-  const deferredCycles = useDeferredValue(payrollCycles);
-  const deferredContracts = useDeferredValue(contracts);
-  const deferredActivities = useDeferredValue(activities);
-  const deferredInvoices = useDeferredValue(invoices);
+  const deferredEmployees = useDeferredValue<Employee[]>(contextEmployees || []);
+  const deferredTransactions = useDeferredValue<LedgerTransaction[]>(contextTxs || []);
+  const deferredAttendance = useDeferredValue<AttendanceRecord[]>(contextAtt || []);
+  const deferredPayrolls = useDeferredValue<PayrollRecord[]>(contextPay || []);
+  const deferredCycles = useDeferredValue<PayrollCycle[]>(contextCycles || []);
+  const deferredContracts = useDeferredValue<EmployeeContract[]>(contextContracts || []);
+  const deferredActivities = useDeferredValue<EmployeeDepartmentActivity[]>(activities);
+  const deferredInvoices = useDeferredValue<any[]>(contextInvoices || []);
 
-  // Fallback to BusinessContext values if subscription arrays are empty
-  const effectiveEmployees = useMemo(
-    () => (deferredEmployees.length > 0 ? deferredEmployees : contextEmployees || []),
-    [deferredEmployees, contextEmployees]
-  );
-  const effectiveTransactions = useMemo(
-    () => (deferredTransactions.length > 0 ? deferredTransactions : contextTxs || []),
-    [deferredTransactions, contextTxs]
-  );
-  const effectiveAttendance = useMemo(
-    () => {
-      const map = new Map<string, any>();
-      (contextAtt || []).forEach((item: any) => { if (item && item.id) map.set(item.id, item); });
-      (deferredAttendance || []).forEach((item: any) => { if (item && item.id) map.set(item.id, item); });
-      return Array.from(map.values());
-    },
-    [deferredAttendance, contextAtt]
-  );
-  const effectivePayrolls = useMemo(
-    () => (deferredPayrolls.length > 0 ? deferredPayrolls : contextPay || []),
-    [deferredPayrolls, contextPay]
-  );
-  const effectiveCycles = useMemo(
-    () => (deferredCycles && deferredCycles.length > 0 ? deferredCycles : contextCycles || []),
-    [deferredCycles, contextCycles]
-  );
-  const effectiveContracts = useMemo(
-    () => (deferredContracts.length > 0 ? deferredContracts : contextContracts || []),
-    [deferredContracts, contextContracts]
-  );
-  const effectiveActivities = useMemo(
-    () => deferredActivities,
-    [deferredActivities]
-  );
-  const effectiveInvoices = useMemo(
-    () => (deferredInvoices && deferredInvoices.length > 0 ? deferredInvoices : contextInvoices || []),
-    [deferredInvoices, contextInvoices]
-  );
+  const effectiveEmployees = deferredEmployees;
+  const effectiveTransactions = deferredTransactions;
+  const effectiveAttendance = deferredAttendance;
+  const effectivePayrolls = deferredPayrolls;
+  const effectiveCycles = deferredCycles;
+  const effectiveContracts = deferredContracts;
+  const effectiveActivities = deferredActivities;
+  const effectiveInvoices = deferredInvoices;
 
   const cycleMap = useMemo(() => {
     const map = new Map<string, PayrollCycle>();
@@ -359,7 +380,7 @@ export const AnalyticsProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     let active = true;
     const fetchGrids = async () => {
-      if (!businessId) return;
+      if (!businessId || isFirestoreQuotaExhausted()) return;
       try {
         let normStartDate = "2020-01-01";
         if (activeCustomRange?.startDate) {

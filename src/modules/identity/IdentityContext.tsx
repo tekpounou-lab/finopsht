@@ -419,6 +419,82 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [user?.uid, identity?.employee?.id]);
 
+  // 5b. Real-Time Listener: Authoritative Membership Document (SSOT for live role, profile, permissions & identityVersion)
+  useEffect(() => {
+    if (!user || !identity?.business?.id || !auth.currentUser || user.uid !== auth.currentUser.uid || stage === "NOT_STARTED") {
+      return;
+    }
+    const businessId = identity.business.id;
+    const membershipId = `${businessId}_${user.uid}`;
+
+    const unsub = realtimeManager.subscribe(
+      `membership_doc:${membershipId}`,
+      doc(db, "memberships", membershipId),
+      (docSnap) => {
+        if (!auth.currentUser || auth.currentUser.uid !== user.uid || !docSnap.exists()) return;
+        const data = docSnap.data() || {};
+        if (String(data.status || "ACTIVE").toUpperCase() !== "ACTIVE") return;
+
+        let roleOrVersionChanged = false;
+        setIdentity((prev) => {
+          if (!prev) return null;
+          const nextRole =
+            prev.role === "SUPER_ADMIN"
+              ? "SUPER_ADMIN"
+              : (data.role && data.role !== "UNASSIGNED" ? data.role : prev.role);
+          const nextVersion =
+            typeof data.identityVersion === "number" ? data.identityVersion : prev.identityVersion;
+          const nextPermissions =
+            Array.isArray(data.permissions) && data.permissions.length > 0
+              ? data.permissions
+              : prev.permissions;
+
+          if (nextRole !== prev.role || (nextVersion && nextVersion !== prev.identityVersion)) {
+            roleOrVersionChanged = true;
+          }
+
+          const nextEmployee = prev.employee
+            ? {
+                ...prev.employee,
+                role: nextRole as any,
+                ...(data.branchId || data.branch_id
+                  ? { branchId: data.branchId || data.branch_id, branch_id: data.branch_id || data.branchId }
+                  : {}),
+                ...(data.departmentId || data.department_id
+                  ? { departmentId: data.departmentId || data.department_id, department_id: data.department_id || data.departmentId }
+                  : {}),
+                operational_profile: data.operational_profile ?? undefined,
+                operationalProfile: data.operationalProfile ?? data.operational_profile ?? undefined,
+                identityVersion: nextVersion,
+                identitySyncState: data.identitySyncState || prev.employee.identitySyncState
+              }
+            : prev.employee;
+
+          const updated: IdentitySnapshot = {
+            ...prev,
+            role: nextRole,
+            permissions: nextPermissions,
+            identityVersion: nextVersion,
+            identitySyncState: data.identitySyncState || prev.identitySyncState,
+            employee: nextEmployee
+          };
+          EnterpriseIdentityOrchestrator.cacheSnapshot(user.uid, updated);
+          return updated;
+        });
+
+        if (roleOrVersionChanged) {
+          user.getIdToken(true).catch(() => {});
+          resolve(user, true);
+        }
+      },
+      (error) => logFirestoreError(error, OperationType.GET, `memberships/${membershipId}`)
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [user?.uid, identity?.business?.id, stage, resolve]);
+
   // 6. Real-Time Listener: Business Document & Snapshot
   useEffect(() => {
     if (!user || !identity?.business?.id || !auth.currentUser || user.uid !== auth.currentUser.uid || stage === "NOT_STARTED") {

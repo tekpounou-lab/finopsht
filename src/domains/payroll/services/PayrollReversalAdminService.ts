@@ -6,6 +6,9 @@ import { FinancialTransactionContext } from "../../accounting/security/Financial
 import { AccountingEngine } from "../../../services/AccountingEngine";
 import { EmployeeReceivableService } from "../../../services/payroll/EmployeeReceivableService";
 import { PayrollCycle, PayrollRecord, LedgerTransaction, EmployeeReceivable } from "../../../types";
+import { ServerAttendanceService } from "../../attendance/ServerAttendanceService";
+import { FirestoreReadTelemetry } from "../../../services/observability/FirestoreReadTelemetry";
+import { isQuotaExceededError } from "../../../utils/resilientFirestore";
 
 export interface ReversePayrollCycleParams {
   adminDb: any;
@@ -87,7 +90,10 @@ export class PayrollReversalAdminService {
       claimedBusinessId: body.business_id ?? body.businessId
     });
 
-    const execRes = await FinancialTransactionContext.execute<
+    const started = Date.now();
+    let execRes: any;
+    try {
+      execRes = await FinancialTransactionContext.execute<
       {
         cycleRef: any;
         cycle: PayrollCycle;
@@ -165,18 +171,34 @@ export class PayrollReversalAdminService {
         }
 
         // Read payroll_records & ledger_transactions for this cycle inside the same transaction (before any writes)
+        const MAX_REVERSAL_SCAN = 500;
         let records: PayrollRecord[] = [];
         try {
           const recCol = params.adminDb.collection("payroll_records");
           if (typeof recCol.where === "function") {
-            const recQuery = recCol.where("payroll_cycle_id", "==", cycleId);
+            let recQuery: any = recCol.where("payroll_cycle_id", "==", cycleId);
+            if (typeof recQuery.limit === "function") recQuery = recQuery.limit(MAX_REVERSAL_SCAN + 1);
             const recSnap = await transaction.get(recQuery);
             if (recSnap && Array.isArray(recSnap.docs)) {
+              if (recSnap.docs.length > MAX_REVERSAL_SCAN) {
+                throw new FinopsException(
+                  "PAYROLL_REVERSAL_TRUNCATED",
+                  `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} bulletins détectés pour ce cycle, complétude non démontrable.`
+                );
+              }
               records = recSnap.docs.map((d: any) => ({ id: d.id, ...d.data() } as PayrollRecord));
             }
           }
-        } catch {
-          // Query not supported in minimal test mocks; fall back to validated body.records below
+        } catch (recErr: any) {
+          if (recErr instanceof FinopsException) throw recErr;
+          const errCode = String(recErr?.code || "").toLowerCase();
+          if (isQuotaExceededError(recErr) || Boolean(errCode)) {
+            throw new FinopsException(
+              "PAYROLL_LOCK_CHECK_FAILED",
+              `Contre-passation de paie refusée (fail-closed) lors de la lecture des bulletins: ${recErr?.message || "Erreur Firestore"}`
+            );
+          }
+          // Query not supported in minimal test mocks without .code; fall back to validated body.records below
         }
 
         if (records.length === 0 && Array.isArray(body.records)) {
@@ -189,9 +211,16 @@ export class PayrollReversalAdminService {
         try {
           const txCol = params.adminDb.collection("ledger_transactions");
           if (typeof txCol.where === "function") {
-            const txQuery = txCol.where("business_id", "==", auth.businessId);
+            let txQuery: any = txCol.where("business_id", "==", auth.businessId);
+            if (typeof txQuery.limit === "function") txQuery = txQuery.limit(MAX_REVERSAL_SCAN + 1);
             const txSnap = await transaction.get(txQuery);
             if (txSnap && Array.isArray(txSnap.docs)) {
+              if (txSnap.docs.length > MAX_REVERSAL_SCAN) {
+                throw new FinopsException(
+                  "PAYROLL_REVERSAL_TRUNCATED",
+                  `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} écritures GL détectées, complétude comptable non démontrable.`
+                );
+              }
               ledgerTransactions = txSnap.docs
                 .map((d: any) => ({ id: d.id, ...d.data() } as LedgerTransaction))
                 .filter(
@@ -202,8 +231,16 @@ export class PayrollReversalAdminService {
                 );
             }
           }
-        } catch {
-          // Query not supported in minimal test mocks; fall back to body.ledgerTransactions if provided
+        } catch (txErr: any) {
+          if (txErr instanceof FinopsException) throw txErr;
+          const errCode = String(txErr?.code || "").toLowerCase();
+          if (isQuotaExceededError(txErr) || Boolean(errCode)) {
+            throw new FinopsException(
+              "PAYROLL_LOCK_CHECK_FAILED",
+              `Contre-passation de paie refusée (fail-closed) lors de la lecture GL: ${txErr?.message || "Erreur Firestore"}`
+            );
+          }
+          // Query not supported in minimal test mocks without .code; fall back to body.ledgerTransactions if provided
         }
 
         if (ledgerTransactions.length === 0 && Array.isArray(body.ledgerTransactions)) {
@@ -454,6 +491,32 @@ export class PayrollReversalAdminService {
           }
         };
       }
+    });
+    } catch (err: any) {
+      const isQuota = isQuotaExceededError(err);
+      FirestoreReadTelemetry.record({
+        operation: "payroll.reverseCycleAdmin",
+        endpoint: "/api/payroll/cycles/:cycleId/reverse",
+        collection: "payroll_cycles",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: 1,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+        isPayrollLock: true,
+      });
+      throw err;
+    }
+
+    ServerAttendanceService.invalidateServerPayrollLockCache(preAuth.businessId);
+    FirestoreReadTelemetry.record({
+      operation: "payroll.reverseCycleAdmin",
+      endpoint: "/api/payroll/cycles/:cycleId/reverse",
+      collection: "payroll_cycles",
+      outcome: "FIRESTORE_READ",
+      firestoreQueries: 1,
+      docsRead: 1 + (execRes.result.reversalRecords?.length || 0),
+      durationMs: Date.now() - started,
+      isPayrollLock: true,
     });
 
     return {

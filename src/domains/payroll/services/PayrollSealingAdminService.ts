@@ -7,6 +7,9 @@ import { buildReferenceLockDocId } from "../../accounting/services/LedgerAdminSe
 import { createPayrollJournalEntry } from "../../../services/accounting/PayrollJournalBuilder";
 import { hasPermission } from "../../../permissions/role.permissions";
 import { PayrollCycle, PayrollRecord, LedgerTransaction } from "../../../types";
+import { ServerAttendanceService } from "../../attendance/ServerAttendanceService";
+import { FirestoreReadTelemetry } from "../../../services/observability/FirestoreReadTelemetry";
+import { isQuotaExceededError } from "../../../utils/resilientFirestore";
 
 export const MAX_ATOMIC_PAYROLL_SEAL_RECORDS = 200; // 2 writes/record + cycle + GL + locks + idem + audit < 500 Firestore tx limit
 
@@ -88,7 +91,10 @@ export class PayrollSealingAdminService {
       );
     }
 
-    const execRes = await FinancialTransactionContext.execute<
+    const started = Date.now();
+    let execRes: any;
+    try {
+      execRes = await FinancialTransactionContext.execute<
       {
         cycleRef: any;
         cycle: PayrollCycle;
@@ -183,13 +189,33 @@ export class PayrollSealingAdminService {
         try {
           const recCol = params.adminDb.collection("payroll_records");
           if (typeof recCol.where === "function") {
-            const recSnap = await transaction.get(recCol.where("payroll_cycle_id", "==", cycleId));
+            let recQuery: any = recCol.where("payroll_cycle_id", "==", cycleId);
+            if (typeof recQuery.limit === "function") {
+              recQuery = recQuery.limit(MAX_ATOMIC_PAYROLL_SEAL_RECORDS + 1);
+            }
+            const recSnap = await transaction.get(recQuery);
             if (recSnap && Array.isArray(recSnap.docs)) {
               records = recSnap.docs.map((d: any) => ({ id: d.id, ...d.data() } as PayrollRecord));
             }
           }
-        } catch {
-          // Query not supported in minimal test mocks; fall back to validated body.records below
+        } catch (recErr: any) {
+          const errCode = String(recErr?.code || "").toLowerCase();
+          if (
+            isQuotaExceededError(recErr) ||
+            errCode === "permission-denied" ||
+            errCode === "failed-precondition" ||
+            errCode === "unavailable" ||
+            errCode === "deadline-exceeded" ||
+            errCode === "aborted" ||
+            errCode === "internal" ||
+            Boolean(errCode)
+          ) {
+            throw new FinopsException(
+              "PAYROLL_LOCK_CHECK_FAILED",
+              `Scellement de paie refusé (fail-closed) lors de la lecture des bulletins: ${recErr?.message || "Erreur Firestore"}`
+            );
+          }
+          // Query not supported in minimal test mocks without .code; fall back to validated body.records below
         }
 
         if (records.length === 0 && Array.isArray(body.records)) {
@@ -384,6 +410,32 @@ export class PayrollSealingAdminService {
           }
         };
       }
+    });
+    } catch (err: any) {
+      const isQuota = isQuotaExceededError(err);
+      FirestoreReadTelemetry.record({
+        operation: "payroll.sealCycleAdmin",
+        endpoint: "/api/payroll/cycles/:cycleId/seal",
+        collection: "payroll_cycles",
+        outcome: isQuota ? "QUOTA_ERROR" : "ERROR",
+        firestoreQueries: 1,
+        docsRead: 0,
+        durationMs: Date.now() - started,
+        isPayrollLock: true,
+      });
+      throw err;
+    }
+
+    ServerAttendanceService.invalidateServerPayrollLockCache(preAuth.businessId);
+    FirestoreReadTelemetry.record({
+      operation: "payroll.sealCycleAdmin",
+      endpoint: "/api/payroll/cycles/:cycleId/seal",
+      collection: "payroll_cycles",
+      outcome: "FIRESTORE_READ",
+      firestoreQueries: 1,
+      docsRead: 1 + (execRes.result.payslipsCount || 0),
+      durationMs: Date.now() - started,
+      isPayrollLock: true,
     });
 
     return {

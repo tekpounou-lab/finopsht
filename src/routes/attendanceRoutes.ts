@@ -5,6 +5,7 @@ import {
 } from "../modules/workflow/approval/serverAuthMiddleware";
 import { FinopsException } from "../modules/runtime/FinopsException";
 import { getAdminFirestore } from "../lib/firebaseAdmin";
+import { classifyFirebaseBackendError } from "../lib/firebaseErrorClassifier";
 import { ServerAttendanceService } from "../domains/attendance/ServerAttendanceService";
 
 export const attendanceRouter = Router();
@@ -13,12 +14,34 @@ function mapAttendanceErrorStatus(code: string): number {
   if (code === "UNAUTHORIZED" || code === "UNAUTHENTICATED_ACTOR") {
     return 401;
   }
-  if (code === "AUTH_VERIFICATION_UNAVAILABLE" || code === "PAYROLL_LOCK_CHECK_FAILED") {
+  if (
+    code === "AUTH_VERIFICATION_UNAVAILABLE" ||
+    code === "PAYROLL_LOCK_CHECK_FAILED" ||
+    code === "PAYROLL_LOCK_TRUNCATED" ||
+    code === "FIRESTORE_QUOTA_EXCEEDED" ||
+    code === "FIRESTORE_PERMISSION_DENIED" ||
+    code === "WIF_AUTH_FAILED" ||
+    code === "VERCEL_WIF_OIDC_UNAVAILABLE" ||
+    code === "VERCEL_WIF_TOKEN_EXCHANGE_FAILED" ||
+    code === "VERCEL_WIF_TOKEN_ERROR" ||
+    code === "FIREBASE_ADMIN_INVALID_WIF_CONFIG" ||
+    code === "FIREBASE_ADMIN_CREDENTIALS_UNAVAILABLE" ||
+    code === "FIREBASE_ADMIN_INCOMPLETE_ENV" ||
+    code === "FIREBASE_ADMIN_INIT_ERROR" ||
+    code === "FIREBASE_ADMIN_INVALID_KEY_FORMAT" ||
+    code === "FIREBASE_ADMIN_INVALID_SERVICE_ACCOUNT_KEY" ||
+    code === "FIREBASE_ADMIN_PROJECT_MISMATCH" ||
+    code === "ADC_INITIALIZATION_FAILED" ||
+    code === "FIRESTORE_DATABASE_ID_REQUIRED" ||
+    code === "NETWORK_UNAVAILABLE" ||
+    code === "ATTENDANCE_PERSISTENCE_FAILED"
+  ) {
     return 503;
   }
   if (
     code === "CROSS_TENANT_ATTENDANCE_DENIED" ||
     code === "FORBIDDEN_TENANT_CLAIM" ||
+    code === "MISSING_TENANT_CONTEXT" ||
     code === "IDENTITY_SPOOFING_DETECTED" ||
     code === "ROLE_SPOOFING_DETECTED" ||
     code === "INACTIVE_ACTOR" ||
@@ -56,7 +79,9 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "SESSION_ALREADY_COMPLETED" ||
     code === "AMBIGUOUS_ACTIVE_BADGES" ||
     code === "ADJUSTMENT_ALREADY_PROCESSED" ||
-    code === "IDEMPOTENCY_KEY_CONFLICT"
+    code === "IDEMPOTENCY_KEY_CONFLICT" ||
+    code === "DUPLICATE_ATTENDANCE_CONFLICT" ||
+    code === "CONCURRENT_MODIFICATION_CONFLICT"
   ) {
     return 409;
   }
@@ -66,7 +91,12 @@ function mapAttendanceErrorStatus(code: string): number {
   if (
     code === "MISSING_TARGET_TENANT_CONTEXT" ||
     code === "TARGET_EMPLOYEE_INACTIVE" ||
+    code === "INACTIVE_TARGET_EMPLOYEE" ||
     code === "INVALID_ATTENDANCE_DATE" ||
+    code === "INVALID_TIME_FORMAT" ||
+    code === "INVALID_TIME_RANGE" ||
+    code === "INVALID_STATUS" ||
+    code === "INVALID_STATUS_TIME_COMBINATION" ||
     code === "INVALID_CHECKOUT_TIME" ||
     code === "INVALID_ADJUSTMENT_HOURS" ||
     code === "INVALID_BULK_IMPORT" ||
@@ -79,23 +109,45 @@ function mapAttendanceErrorStatus(code: string): number {
 }
 
 function handleAttendanceRouteError(res: Response, err: unknown): void {
+  const classified = classifyFirebaseBackendError(err, { quotaHttpStatus: 503 });
   if (err instanceof FinopsException) {
     const status = mapAttendanceErrorStatus(err.code);
     if (status === 403) {
       console.warn(`[AttendanceRoute] 403 ${err.code}: ${err.message}`);
+    } else if (status >= 500) {
+      console.error(
+        `[AttendanceRoute] ${status} category=${classified.category} code=${err.code} detail=${classified.sanitizedLogDetail}`
+      );
     }
     res.status(status).json({
       success: false,
       error: err.code,
       code: err.code,
+      category: classified.category,
       message: err.message
     });
     return;
   }
-  console.error("[AttendanceRoute] Unexpected error:", err);
+
+  if (classified.isInfrastructureError) {
+    console.error(
+      `[AttendanceRoute] 503 category=${classified.category} code=${classified.code} detail=${classified.sanitizedLogDetail}`
+    );
+    res.status(503).json({
+      success: false,
+      error: classified.code,
+      code: classified.code,
+      category: classified.category,
+      message: classified.message
+    });
+    return;
+  }
+
+  console.error(`[AttendanceRoute] Unexpected error: ${classified.sanitizedLogDetail}`);
   res.status(500).json({
     success: false,
     error: "INTERNAL_SERVER_ERROR",
+    category: classified.category,
     message: "Failed to process attendance request."
   });
 }
@@ -161,6 +213,101 @@ attendanceRouter.post(
 
       const adminDb = getAdminFirestore();
       const result = await ServerAttendanceService.checkOutWithAdmin(adminDb, req.user, body);
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.get(
+  "/employees/search",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+
+      const query = typeof req.query.q === "string" ? req.query.q : "";
+      const businessId =
+        typeof req.query.businessId === "string"
+          ? req.query.businessId
+          : typeof req.query.business_id === "string"
+            ? req.query.business_id
+            : undefined;
+      const limit =
+        typeof req.query.limit === "string" && !Number.isNaN(Number(req.query.limit))
+          ? Number(req.query.limit)
+          : 20;
+      const cursor = typeof req.query.cursor === "string" ? req.query.cursor.trim() : undefined;
+
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.searchEmployeesForOverrideWithAdmin(
+        adminDb,
+        req.user,
+        { query, businessId, limit, cursor }
+      );
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.get(
+  "/record",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+
+      const employeeId = typeof req.query.employeeId === "string" ? req.query.employeeId.trim() : "";
+      const date = typeof req.query.date === "string" ? req.query.date.trim() : "";
+      const businessId =
+        typeof req.query.businessId === "string"
+          ? req.query.businessId
+          : typeof req.query.business_id === "string"
+            ? req.query.business_id
+            : undefined;
+
+      if (!employeeId) {
+        return res.status(400).json({
+          success: false,
+          error: "INVALID_EMPLOYEE_ID",
+          message: "employeeId query parameter is required."
+        });
+      }
+      if (!date) {
+        return res.status(400).json({
+          success: false,
+          error: "INVALID_ATTENDANCE_DATE",
+          message: "date query parameter (YYYY-MM-DD) is required."
+        });
+      }
+
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.getAttendanceRecordForDateWithAdmin(
+        adminDb,
+        req.user,
+        { employeeId, date, businessId }
+      );
       return res.status(200).json({
         success: true,
         ...result

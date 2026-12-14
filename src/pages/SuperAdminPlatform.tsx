@@ -26,8 +26,9 @@ import {
 import { lazyWithRetry } from "../utils/lazyWithRetry";
 import { SubscriptionPlanRepository, SubscriptionPlanDocument, SubscriptionRepository } from "../repositories";
 import { db } from "../lib/firebase";
-import { collection, onSnapshot, query, limit } from "firebase/firestore";
+import { collection, onSnapshot, getDocs, query, limit } from "firebase/firestore";
 import { toast } from "sonner";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
 
 // Lazy-load heavyweight sub-modules for performance & resilient dynamic loading
 const SuperAdminPlanManager = lazyWithRetry(() => 
@@ -105,49 +106,47 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
   const [employeeBadges, setEmployeeBadges] = useState<any[]>([]);
 
   useEffect(() => {
+    let active = true;
+    if (isFirestoreQuotaExhausted()) return;
+
     const unsubEvents = onSnapshot(
-      query(collection(db, "events"), limit(200)),
+      query(collection(db, "events"), limit(150)),
       (snap) => setEvents(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
-      (err) => console.warn("[SuperAdminPlatform] Events listener warning:", err)
+      (err) => {
+        if (isQuotaExceededError(err)) markFirestoreQuotaExceeded();
+        console.warn("[SuperAdminPlatform] Events listener warning:", err);
+      }
     );
 
-    const unsubDepts = onSnapshot(
-      collection(db, "departments"),
-      (snap) => setDepartments(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
-      (err) => console.warn("[SuperAdminPlatform] Departments listener warning:", err)
-    );
+    // Load global metadata collections once with strict bounds instead of holding 5 unbounded 24/7 live listeners
+    const loadStaticGlobalCollections = async () => {
+      const fetchBounded = async (colName: string, setter: (rows: any[]) => void) => {
+        if (isFirestoreQuotaExhausted()) return;
+        try {
+          const snap = await getDocs(query(collection(db, colName), limit(200)));
+          if (active) {
+            setter(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+          }
+        } catch (err) {
+          if (isQuotaExceededError(err)) markFirestoreQuotaExceeded();
+          console.warn(`[SuperAdminPlatform] ${colName} fetch warning:`, err);
+        }
+      };
 
-    const unsubBranches = onSnapshot(
-      collection(db, "branches"),
-      (snap) => setBranches(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
-      (err) => console.warn("[SuperAdminPlatform] Branches listener warning:", err)
-    );
+      await Promise.all([
+        fetchBounded("departments", setDepartments),
+        fetchBounded("branches", setBranches),
+        fetchBounded("invitations", setInvitations),
+        fetchBounded("employee_contracts", setEmployeeContracts),
+        fetchBounded("employee_badges", setEmployeeBadges),
+      ]);
+    };
 
-    const unsubInvites = onSnapshot(
-      collection(db, "invitations"),
-      (snap) => setInvitations(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
-      (err) => console.warn("[SuperAdminPlatform] Invitations listener warning:", err)
-    );
-
-    const unsubContracts = onSnapshot(
-      collection(db, "employee_contracts"),
-      (snap) => setEmployeeContracts(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
-      (err) => console.warn("[SuperAdminPlatform] Contracts listener warning:", err)
-    );
-
-    const unsubBadges = onSnapshot(
-      collection(db, "employee_badges"),
-      (snap) => setEmployeeBadges(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
-      (err) => console.warn("[SuperAdminPlatform] Badges listener warning:", err)
-    );
+    loadStaticGlobalCollections();
 
     return () => {
+      active = false;
       unsubEvents();
-      unsubDepts();
-      unsubBranches();
-      unsubInvites();
-      unsubContracts();
-      unsubBadges();
     };
   }, []);
 

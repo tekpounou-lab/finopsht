@@ -2,7 +2,7 @@ import { Query, DocumentReference, onSnapshot } from "firebase/firestore";
 import { updateHealthListeners } from "../health/firestoreHealth";
 import { PerformanceService } from "../performance/PerformanceService";
 import { isRetriableFirestoreError, calculateBackoffDelay, isQuotaExceededError } from "./firestoreRetry";
-import { markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
+import { markFirestoreQuotaExceeded, isFirestoreQuotaExhausted } from "../../utils/resilientFirestore";
 import { LogSanitizer } from "../security/LogSanitizer";
 import { logger } from "../observability/Logger";
 import { RateLimiter } from "../security/RateLimiter";
@@ -41,6 +41,21 @@ class SubscriptionRegistry {
     state: SubscriptionState
   ): () => void {
     if (state.isClosed || state.callbacks.size === 0) {
+      return () => {};
+    }
+
+    if (isFirestoreQuotaExhausted()) {
+      logger.warn(
+        `[FirestoreSubscriptionRegistry] Quota circuit breaker active; deferring new stream "${LogSanitizer.sanitizeString(key)}".`
+      );
+      if (state.lastSnapshot) {
+        const cached = state.lastSnapshot;
+        Promise.resolve().then(() => {
+          state.callbacks.forEach((cb) => {
+            try { cb(cached); } catch {}
+          });
+        });
+      }
       return () => {};
     }
 

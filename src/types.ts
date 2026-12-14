@@ -114,6 +114,11 @@ export interface UserProfile {
     smsAlerts?: boolean;
     [key: string]: any;
   };
+  identityVersion?: number;
+  identitySyncState?: "PENDING" | "SYNCING" | "SYNCED" | "FAILED" | "REQUIRES_RECONCILIATION";
+  identitySyncError?: string | null;
+  lastIdentitySyncAt?: string;
+  lastOperationId?: string;
   createdAt?: any;
   updatedAt?: any;
   created_at?: any;
@@ -181,6 +186,11 @@ export interface Employee {
   managerId?: string;
   departmentAssignments?: EmployeeDepartmentAssignment[];
   primaryDepartmentId?: string;
+  identityVersion?: number;
+  identitySyncState?: "PENDING" | "SYNCING" | "SYNCED" | "FAILED" | "REQUIRES_RECONCILIATION";
+  identitySyncError?: string | null;
+  lastIdentitySyncAt?: string;
+  lastOperationId?: string;
   createdAt?: any;
   updatedAt?: any;
 }
@@ -223,14 +233,23 @@ export interface AttendanceRecord {
   branchId: string;
   departmentId?: string;
   date: string; // YYYY-MM-DD
-  checkIn: string; // HH:MM:SS
+  checkIn: string | null; // HH:MM:SS (null for ABSENT/EXCUSED or missing check-in)
   checkOut: string | null; // HH:MM:SS
+  checkOutDate?: string | null; // YYYY-MM-DD (next day for overnight shift)
+  isOvernightShift?: boolean;
+  isIncomplete?: boolean;
+  breakMinutes?: number;
+  grossHours?: number;
+  timezone?: string;
   plannedHours: number;
   realHours: number;
   variance: number; // real - planned (hours): positive for overtime (+), negative for shortfall (-)
-  status: "NORMAL" | "LATE" | "ABSENT" | "OVERTIME" | "PENDING_VERIFICATION";
+  status: "NORMAL" | "LATE" | "ABSENT" | "EXCUSED" | "OVERTIME" | "PENDING_VERIFICATION";
   overrideReason?: string;
   overrideBy?: string;
+  overriddenBy?: string;
+  overriddenByRole?: string;
+  updatedAt?: string;
 }
 
 export interface PayrollCycle {
@@ -770,6 +789,11 @@ export interface Invitation {
   expiresAt?: string; // invitation expiration date
   acceptedAt?: any;
   rejectedAt?: any;
+  identityVersion?: number;
+  invitationVersion?: number;
+  deliveryStatus?: "CREATED_IN_FIRESTORE" | "QUEUED" | "SENT" | "SIMULATED" | "FAILED" | "NOT_REQUIRED";
+  deliveryError?: string | null;
+  permissions?: string[];
   createdAt?: any;
   updatedAt?: any;
 }

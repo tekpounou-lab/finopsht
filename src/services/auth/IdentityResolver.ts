@@ -232,7 +232,48 @@ export const IdentityResolver = {
         : (updatedEmployee as any).commission_rate;
 
       const isEmailChanged = Boolean(newEmail && newEmail !== oldEmail);
-      if (isEmailChanged) {
+      const isRoleChanged = Boolean(newRole && newRole !== oldRole);
+      const oldProfile = String(
+        oldEmployee.operational_profile || oldEmployee.operationalProfile || ""
+      ).trim().toLowerCase();
+      const hasProfileField =
+        "operational_profile" in updatedEmployee || "operationalProfile" in updatedEmployee;
+      const newProfile = hasProfileField
+        ? String(
+            updatedEmployee.operational_profile ?? updatedEmployee.operationalProfile ?? ""
+          ).trim().toLowerCase()
+        : oldProfile;
+      const isProfileChanged = hasProfileField && newProfile !== oldProfile;
+      const oldBranch = String(oldEmployee.branchId || oldEmployee.branch_id || "").trim();
+      const newBranch = String(updatedEmployee.branchId || updatedEmployee.branch_id || "").trim();
+      const isBranchChanged = Boolean(newBranch && newBranch !== oldBranch);
+      const oldDept = String(oldEmployee.departmentId || oldEmployee.department_id || "").trim();
+      const newDept = String(
+        updatedEmployee.departmentId || updatedEmployee.department_id || ""
+      ).trim();
+      const isDeptChanged = Boolean(newDept && newDept !== oldDept);
+
+      const isRoleOrStructureChanged =
+        isRoleChanged || isProfileChanged || isBranchChanged || isDeptChanged;
+
+      if (isRoleOrStructureChanged) {
+        // Server-authoritative Firebase Auth + Firestore memberships/users/employees + versioned invitation + till cleanup sync
+        await UserEmailSyncClient.changeUserIdentityAndRole({
+          targetUid: resolvedUid || undefined,
+          employeeId: updatedEmployee.id,
+          businessId: bizId || undefined,
+          newEmail: isEmailChanged ? newEmail : undefined,
+          newRole: isRoleChanged ? newRole : undefined,
+          hasOperationalProfileInput: hasProfileField,
+          newOperationalProfile: hasProfileField
+            ? (updatedEmployee.operational_profile ?? updatedEmployee.operationalProfile ?? null)
+            : undefined,
+          newBranchId: isBranchChanged ? newBranch : undefined,
+          newDepartmentId: isDeptChanged ? newDept : undefined,
+          displayName: updatedEmployee.name,
+          position: updatedEmployee.position
+        });
+      } else if (isEmailChanged) {
         // Server-authoritative Firebase Auth + Firestore users/employees/memberships + invitation sync
         await UserEmailSyncClient.changeUserEmail({
           targetUid: resolvedUid || undefined,
@@ -252,19 +293,38 @@ export const IdentityResolver = {
         ...(resolvedCommission !== undefined ? { commissionRate: resolvedCommission, commission_rate: resolvedCommission } : {}),
         updatedAt: new Date().toISOString(),
       };
-      if (isEmailChanged) {
-        finalEmployeeData.email = newEmail;
-        finalEmployeeData.normalizedEmail = newEmail;
-        finalEmployeeData.email_history = emailHistory;
+      if (isEmailChanged || isRoleOrStructureChanged) {
+        delete finalEmployeeData.email;
+        delete finalEmployeeData.normalizedEmail;
+        delete finalEmployeeData.email_history;
       } else {
         finalEmployeeData.email = newEmail;
         finalEmployeeData.normalizedEmail = newEmail;
         finalEmployeeData.email_history = emailHistory;
       }
+      if (isRoleOrStructureChanged) {
+        delete finalEmployeeData.role;
+        delete finalEmployeeData.operational_profile;
+        delete finalEmployeeData.operationalProfile;
+        delete finalEmployeeData.permissions;
+        delete finalEmployeeData.identityVersion;
+        delete finalEmployeeData.identitySyncState;
+        delete finalEmployeeData.identitySyncError;
+        delete finalEmployeeData.lastIdentitySyncAt;
+        delete finalEmployeeData.lastOperationId;
+        if (isBranchChanged) {
+          delete finalEmployeeData.branchId;
+          delete finalEmployeeData.branch_id;
+        }
+        if (isDeptChanged) {
+          delete finalEmployeeData.departmentId;
+          delete finalEmployeeData.department_id;
+        }
+      }
       batch.set(empRef, finalEmployeeData, { merge: true });
 
       // Note: Direct client mutations on `users/{uid}` and `invitations/{id}` are forbidden by firestore.rules.
-      // Email & invitation synchronization is handled atomically by POST /api/users/change-email above.
+      // Email, role, operational_profile, till cleanup & versioned invitation synchronization are handled server-side above.
 
       // Sync active Employee Contract records for employeeId
       try {

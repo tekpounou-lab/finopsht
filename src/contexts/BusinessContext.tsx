@@ -250,36 +250,39 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
   // Enterprise Hooks (will automatically listen to data based on business?.id)
   const canFetch = (state === 'READY' || state === 'REFRESHING') && Boolean(auth.currentUser);
   const activeBusinessId = canFetch ? business?.id : undefined;
+  const isEmployeeOnlyRole = String(identity?.role || "").toUpperCase() === "EMPLOYEE";
+  // Gate admin/finance/HR-wide collections off for basic EMPLOYEE sessions (saves 17 live listeners)
+  const adminBusinessId = isEmployeeOnlyRole ? undefined : activeBusinessId;
 
   const employees = useEmployees(activeBusinessId);
-  const ledgerTransactions = useLedgerTransactions(activeBusinessId);
-  const events = useEvents(activeBusinessId);
+  const ledgerTransactions = useLedgerTransactions(adminBusinessId);
+  const events = useEvents(adminBusinessId);
   const { payrollCycles = [] } = usePayrollCycle(activeBusinessId);
   const payrollRecords = usePayrollRecords(activeBusinessId);
   const attendanceRecords = useAttendanceRecords(activeBusinessId);
-  const forensicLogs = useForensicLogs(activeBusinessId);
+  const forensicLogs = useForensicLogs(adminBusinessId);
   const leaves = useLeaves(activeBusinessId);
   const employeeContracts = useEmployeeContracts(activeBusinessId);
   const shifts = useShifts(activeBusinessId);
-  const overtimeRequests = useOvertimeRequests(activeBusinessId);
-  const absenceEvents = useAbsenceEvents(activeBusinessId);
-  const payrollInputsSnapshots = usePayrollInputsSnapshots(activeBusinessId);
-  const salaryStructures = useSalaryStructures(activeBusinessId);
-  const payrollProfiles = usePayrollProfiles(activeBusinessId);
-  const salaryAdvances = useSalaryAdvances(activeBusinessId);
-  const payrollBonuses = usePayrollBonuses(activeBusinessId);
-  const payrollDeductions = usePayrollDeductions(activeBusinessId);
+  const overtimeRequests = useOvertimeRequests(adminBusinessId);
+  const absenceEvents = useAbsenceEvents(adminBusinessId);
+  const payrollInputsSnapshots = usePayrollInputsSnapshots(adminBusinessId);
+  const salaryStructures = useSalaryStructures(adminBusinessId);
+  const payrollProfiles = usePayrollProfiles(adminBusinessId);
+  const salaryAdvances = useSalaryAdvances(adminBusinessId);
+  const payrollBonuses = usePayrollBonuses(adminBusinessId);
+  const payrollDeductions = usePayrollDeductions(adminBusinessId);
   const payslips = usePayslips(activeBusinessId);
-  const invitations = useInvitations(activeBusinessId);
+  const invitations = useInvitations(adminBusinessId);
   const employeeBadges = useEmployeeBadges(activeBusinessId);
   const attendanceRules = useAttendanceRules(activeBusinessId);
-  const compensationModels = useCompensationModels(activeBusinessId);
-  const payrollPolicies = usePayrollPolicies(activeBusinessId);
-  const roleProfiles = useRoleProfiles(activeBusinessId);
-  const branchDepartmentLinks = useBranchDepartmentLinks(activeBusinessId);
+  const compensationModels = useCompensationModels(adminBusinessId);
+  const payrollPolicies = usePayrollPolicies(adminBusinessId);
+  const roleProfiles = useRoleProfiles(adminBusinessId);
+  const branchDepartmentLinks = useBranchDepartmentLinks(adminBusinessId);
   const liveBranches = useBranches(activeBusinessId);
   const liveDepartments = useDepartments(activeBusinessId);
-  const invoices = useInvoices(activeBusinessId);
+  const invoices = useInvoices(adminBusinessId);
 
   const effectiveBranches = useMemo(() => {
     if (liveBranches && liveBranches.length > 0) return liveBranches;

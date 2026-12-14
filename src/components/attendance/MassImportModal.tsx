@@ -24,6 +24,7 @@ import { Employee, AttendanceRecord, Role, ERPEvent, ForensicLog } from '../../t
 import { auth, db, getDbDoc } from '../../lib/firebase';
 import { setDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { AttendanceRepository } from '../../repositories/AttendanceRepository';
+import { PayrollLockService } from '../../services/payroll/PayrollLockService';
 import { finopsEventOrchestrator } from '../../services/finopsEventOrchestrator';
 import { getLocalIP, generateSignature } from '../../data';
 import { calculateAttendanceVariance } from '../../lib/attendanceSSOT';
@@ -274,29 +275,11 @@ export default function MassImportModal({
     let lockedCycles: any[] = [];
     let lockCheckFailed = false;
     try {
-      const lockedStatuses = ["LOCKED", "PESSIMISTIC_LOCKED", "SEALED", "PAID"];
-      const [snapSnake, snapCamel] = await Promise.all([
-        getDocs(
-          query(
-            collection(db, "payroll_cycles"),
-            where("business_id", "==", current_business_id),
-            where("status", "in", lockedStatuses)
-          )
-        ),
-        getDocs(
-          query(
-            collection(db, "payroll_cycles"),
-            where("businessId", "==", current_business_id),
-            where("status", "in", lockedStatuses)
-          )
-        )
-      ]);
-      const merged = new Map<string, any>();
-      snapSnake.docs.forEach((docSnap) => merged.set(docSnap.id, { id: docSnap.id, ...docSnap.data() }));
-      snapCamel.docs.forEach((docSnap) => merged.set(docSnap.id, { id: docSnap.id, ...docSnap.data() }));
-      lockedCycles = Array.from(merged.values());
+      lockedCycles = await PayrollLockService.getLockedCycles(current_business_id, {
+        operation: "attendance.mass_import.validate",
+      });
     } catch (err) {
-      console.error("Failed to fetch locked payroll cycles (fail-closed):", err);
+      console.warn("[MassImportModal] Failed to fetch locked payroll cycles (fail-closed):", err);
       lockCheckFailed = true;
     }
 

@@ -118,13 +118,20 @@ function resolveBusinessIdFromActorAndBody(
 function buildValidationInput(
   raw: Record<string, any>,
   businessId: string,
-  branchId: string
+  branchId: string,
+  options?: { allowClientAccountingDate?: boolean; fallbackAccountingDate?: string }
 ): LedgerEntryValidationInput {
   assertNoExtraForbiddenClientFields(raw);
   const amountCents = resolveAmountCents(raw);
   const debitAccountCode = raw.debitAccountCode ?? raw.debit_account_code ?? raw.debit_account;
   const creditAccountCode = raw.creditAccountCode ?? raw.credit_account_code ?? raw.credit_account;
   const businessReference = raw.businessReference ?? raw.business_reference ?? raw.reference;
+  const rawAccountingDate =
+    typeof raw.accountingDate === "string" && raw.accountingDate.trim()
+      ? raw.accountingDate.trim()
+      : typeof raw.accounting_date === "string" && raw.accounting_date.trim()
+      ? raw.accounting_date.trim()
+      : options?.fallbackAccountingDate;
 
   return {
     rawClientPayload: raw,
@@ -147,7 +154,9 @@ function buildValidationInput(
     category: typeof raw.category === "string" ? raw.category : "GENERAL",
     source: raw.source || "SYSTEM",
     tillId: typeof raw.tillId === "string" ? raw.tillId : raw.till_id,
-    tillSessionId: typeof raw.tillSessionId === "string" ? raw.tillSessionId : raw.till_session_id
+    tillSessionId: typeof raw.tillSessionId === "string" ? raw.tillSessionId : raw.till_session_id,
+    ...(rawAccountingDate !== undefined ? { accountingDate: rawAccountingDate } : {}),
+    allowClientAccountingDate: Boolean(options?.allowClientAccountingDate)
   };
 }
 
@@ -405,6 +414,13 @@ export class LedgerAdminService {
       operationType: string;
     }> = [];
 
+    const batchAccountingDate =
+      typeof body.accountingDate === "string" && body.accountingDate.trim()
+        ? body.accountingDate.trim()
+        : typeof body.accounting_date === "string" && body.accounting_date.trim()
+        ? body.accounting_date.trim()
+        : undefined;
+
     for (let idx = 0; idx < rawEntries.length; idx++) {
       const item = rawEntries[idx];
       if (!item || typeof item !== "object") {
@@ -422,7 +438,10 @@ export class LedgerAdminService {
       const opType = String(item.operationType || item.type || "LEDGER_BULK_ENTRY")
         .trim()
         .toUpperCase();
-      const input = buildValidationInput(item, targetBusinessId, itemBranch);
+      const input = buildValidationInput(item, targetBusinessId, itemBranch, {
+        allowClientAccountingDate: true,
+        fallbackAccountingDate: batchAccountingDate
+      });
       const bp = AccountingValidator.validateLedgerIntent(input);
 
       // Re-check branch authorization per entry if branch differs
@@ -473,7 +492,8 @@ export class LedgerAdminService {
           debitAccountCode: c.blueprint.debitAccountCode,
           creditAccountCode: c.blueprint.creditAccountCode,
           businessReference: c.blueprint.businessReference,
-          operationType: c.operationType
+          operationType: c.operationType,
+          accountingDate: c.blueprint.accountingDate || null
         })),
         nowMs: params.nowMs,
         prepareReads: async (transaction, auth) => {
@@ -496,15 +516,28 @@ export class LedgerAdminService {
               operationType: item.operationType
             });
           }
-          const periodKey = resolvePeriodKeyFromIsoDate(undefined, params.nowMs);
-          const periodRef = params.adminDb
-            .collection(ACCOUNTING_PERIODS_COLLECTION)
-            .doc(buildAccountingPeriodDocId(auth.businessId, periodKey));
-          const periodSnap = await transaction.get(periodRef);
+          const periodKeys = Array.from(
+            new Set(
+              chunk.map((item) =>
+                resolvePeriodKeyFromIsoDate(item.blueprint.accountingDate, params.nowMs)
+              )
+            )
+          );
+          let closedPeriodKey: string | undefined;
+          for (const pk of periodKeys) {
+            const periodRef = params.adminDb
+              .collection(ACCOUNTING_PERIODS_COLLECTION)
+              .doc(buildAccountingPeriodDocId(auth.businessId, pk));
+            const periodSnap = await transaction.get(periodRef);
+            if (periodSnap && periodSnap.exists && periodSnap.data()?.status === "CLOSED") {
+              closedPeriodKey = pk;
+              break;
+            }
+          }
           return {
             locks,
-            periodClosed: Boolean(periodSnap && periodSnap.exists && periodSnap.data()?.status === "CLOSED"),
-            periodKey,
+            periodClosed: Boolean(closedPeriodKey),
+            periodKey: closedPeriodKey || periodKeys[0],
           };
         },
         validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {

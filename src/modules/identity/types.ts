@@ -49,6 +49,8 @@ export interface IdentitySnapshot {
   invitation: any | null; 
   
   permissions: string[];
+  identityVersion?: number;
+  identitySyncState?: "PENDING" | "SYNCING" | "SYNCED" | "FAILED" | "REQUIRES_RECONCILIATION";
   lastResolvedAt: string;
 }
 

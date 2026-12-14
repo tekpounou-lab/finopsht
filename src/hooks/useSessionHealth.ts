@@ -8,14 +8,16 @@ export function useSessionHealth() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
 
+  const uid = user?.uid;
+
   useEffect(() => {
-    if (!user) {
+    if (!uid) {
       SessionHealthService.stopMonitoring();
       return;
     }
 
     SessionHealthService.startMonitoring(
-      (newContext) => {
+      (_newContext) => {
         toast.info("Your permissions and workspace modules have been updated by administration.", {
           description: "Refreshing configuration...",
           duration: 4000
@@ -36,11 +38,11 @@ export function useSessionHealth() {
           navigate("/");
         });
       },
-      5 * 60 * 1000 // every 5 minutes
+      10 * 60 * 1000 // every 10 minutes
     );
 
     return () => {
       SessionHealthService.stopMonitoring();
     };
-  }, [user, logout, navigate]);
+  }, [uid, logout, navigate]);
 }

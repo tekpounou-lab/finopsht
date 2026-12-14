@@ -38,7 +38,23 @@ import {
   normalizeRole,
   validateRoleOperationalProfileCompatibility
 } from "../../domains/rbac/operationalProfilePolicy";
+import { getAssignableRolesForActor } from "../../domains/rbac/identityLifecyclePolicy";
 import { toast } from "sonner";
+import { isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
+
+const INVITE_ROLE_LABELS: Record<string, string> = {
+  EMPLOYEE: "Employé Commercial (EMPLOYEE)",
+  JUNIOR_TELLER: "Guichetier Junior (JUNIOR_TELLER)",
+  SENIOR_TELLER: "Guichetier Senior (SENIOR_TELLER)",
+  HEAD_TELLER: "Chef Caissier (HEAD_TELLER)",
+  MASTER_HEAD_TELLER: "Chef Caissier Principal (MASTER_HEAD_TELLER)",
+  ACCOUNTANT: "Comptable (ACCOUNTANT)",
+  AUDITOR: "Auditeur (AUDITOR)",
+  SUPERVISOR: "Superviseur (SUPERVISOR)",
+  MANAGER: "Manager (MANAGER)",
+  ADMIN: "Administrateur (ADMIN)",
+  OWNER: "Propriétaire (OWNER)"
+};
 
 interface InvitationManagementProps {
   currentBusiness: Business;
@@ -86,6 +102,10 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
   const [isSubmittingSend, setIsSubmittingSend] = useState(false);
 
   const canManageInvitations = ["OWNER", "MANAGER", "ADMIN", "SUPER_ADMIN"].includes(currentRole);
+  const assignableInviteRoles = useMemo(
+    () => getAssignableRolesForActor(currentRole),
+    [currentRole]
+  );
 
   // Filter logic
   const filteredInvitations = useMemo(() => {
@@ -154,8 +174,16 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
       toast.success(`Invitation relancée avec succès pour ${updated.email}`);
       if (onRefresh) onRefresh();
     } catch (error: any) {
-      console.error("[InvitationManagement] Resend error:", error);
-      toast.error(error.message || "Échec de la relance de l'invitation.");
+      if (isQuotaExceededError(error)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[InvitationManagement] Quota Firestore atteint lors de la relance.");
+        toast.error(
+          "Le quota journalier de lectures Firestore (offre gratuite) est atteint. Réessayez demain après la réinitialisation ou mettez à niveau le plan Firestore."
+        );
+      } else {
+        console.error("[InvitationManagement] Resend error:", error);
+        toast.error(error?.message || "Échec de la relance de l'invitation.");
+      }
     } finally {
       setLoadingActionId(null);
     }
@@ -189,8 +217,16 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
       toast.success("L'invitation a été révoquée avec succès.");
       if (onRefresh) onRefresh();
     } catch (error: any) {
-      console.error("[InvitationManagement] Revoke error:", error);
-      toast.error(error.message || "Échec de la révocation.");
+      if (isQuotaExceededError(error)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[InvitationManagement] Quota Firestore atteint lors de la révocation.");
+        toast.error(
+          "Le quota journalier de lectures Firestore (offre gratuite) est atteint. Réessayez demain après la réinitialisation ou mettez à niveau le plan Firestore."
+        );
+      } else {
+        console.error("[InvitationManagement] Revoke error:", error);
+        toast.error(error?.message || "Échec de la révocation.");
+      }
     } finally {
       setLoadingActionId(null);
     }
@@ -275,8 +311,16 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
       setNewOperationalProfile("");
       if (onRefresh) onRefresh();
     } catch (error: any) {
-      console.error("[InvitationManagement] Send error:", error);
-      toast.error(error.message || "Erreur lors de l'envoi de l'invitation.");
+      if (isQuotaExceededError(error)) {
+        markFirestoreQuotaExceeded();
+        console.warn("[InvitationManagement] Quota Firestore atteint lors de l'envoi.");
+        toast.error(
+          "Le quota journalier de lectures Firestore (offre gratuite) est atteint. Réessayez demain après la réinitialisation ou mettez à niveau le plan Firestore."
+        );
+      } else {
+        console.error("[InvitationManagement] Send error:", error);
+        toast.error(error?.message || "Erreur lors de l'envoi de l'invitation.");
+      }
     } finally {
       setIsSubmittingSend(false);
     }
@@ -332,6 +376,38 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
             {status}
           </span>
         );
+    }
+  };
+
+  const renderDeliveryBadge = (deliveryStatus?: string) => {
+    switch (deliveryStatus) {
+      case "SENT":
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-[10px] font-medium rounded">
+            Email envoyé
+          </span>
+        );
+      case "FAILED":
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-rose-500/10 border border-rose-500/20 text-rose-300 text-[10px] font-medium rounded">
+            Échec envoi email
+          </span>
+        );
+      case "SIMULATED":
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-sky-500/10 border border-sky-500/20 text-sky-300 text-[10px] font-medium rounded">
+            Créée (Envoi simulé)
+          </span>
+        );
+      case "CREATED_IN_FIRESTORE":
+      case "QUEUED":
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-slate-800 border border-slate-700 text-slate-300 text-[10px] font-medium rounded">
+            Créée (Firestore)
+          </span>
+        );
+      default:
+        return null;
     }
   };
 
@@ -551,9 +627,14 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
 
                       {/* Role & Assignment */}
                       <td className="p-3.5 space-y-1">
-                        <span className="inline-block px-2 py-0.5 bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 font-semibold rounded text-[11px]">
-                          {invite.role || "EMPLOYEE"}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-block px-2 py-0.5 bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 font-semibold rounded text-[11px]">
+                            {invite.role || "EMPLOYEE"}
+                          </span>
+                          <span className="inline-block px-1.5 py-0.5 bg-slate-800 border border-slate-700 text-slate-300 font-mono rounded text-[10px]">
+                            v{invite.identityVersion || invite.invitationVersion || 1}
+                          </span>
+                        </div>
                         <div className="text-[11px] text-slate-400 flex items-center gap-1">
                           <Building2 className="w-3 h-3 text-slate-500" />
                           <span>{getBranchName(invite.branchId)}</span>
@@ -563,7 +644,12 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
                       </td>
 
                       {/* Status */}
-                      <td className="p-3.5">{renderStatusBadge(invite.status)}</td>
+                      <td className="p-3.5">
+                        <div className="flex flex-col items-start gap-1">
+                          {renderStatusBadge(invite.status)}
+                          {renderDeliveryBadge(invite.deliveryStatus)}
+                        </div>
+                      </td>
 
                       {/* Invited At */}
                       <td className="p-3.5 font-mono text-slate-400 text-[11px]">
@@ -714,14 +800,11 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
                     }}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-indigo-500"
                   >
-                    <option value="EMPLOYEE">Employé Commercial (EMPLOYEE)</option>
-                    <option value="JUNIOR_TELLER">Guichetier Junior</option>
-                    <option value="SENIOR_TELLER">Guichetier Senior</option>
-                    <option value="HEAD_TELLER">Chef Caissier</option>
-                    <option value="MASTER_HEAD_TELLER">Chef Caissier Principal</option>
-                    <option value="ACCOUNTANT">Comptable (ACCOUNTANT)</option>
-                    <option value="MANAGER">Manager</option>
-                    <option value="OWNER">Propriétaire</option>
+                    {assignableInviteRoles.map((r) => (
+                      <option key={r} value={r}>
+                        {INVITE_ROLE_LABELS[r] || r}
+                      </option>
+                    ))}
                   </select>
                 </div>
 

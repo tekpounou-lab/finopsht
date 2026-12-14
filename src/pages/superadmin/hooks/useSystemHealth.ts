@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { db } from "../../../lib/firebase";
 import { collection, query, limit, orderBy, onSnapshot } from "firebase/firestore";
 import { ForensicLog } from "../../../types";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../../utils/resilientFirestore";
 
 export interface SystemMetrics {
   cpuUsage: number;
@@ -40,8 +41,12 @@ export function useSystemHealth() {
     return () => clearInterval(interval);
   }, []);
 
-  // Listen to recent forensic logs
+  // Listen to recent forensic logs (bounded & quota-guarded)
   useEffect(() => {
+    if (isFirestoreQuotaExhausted()) {
+      setLoadingAudit(false);
+      return;
+    }
     try {
       const q = query(collection(db, "forensic_logs"), orderBy("timestamp", "desc"), limit(50));
       const unsub = onSnapshot(
@@ -55,6 +60,7 @@ export function useSystemHealth() {
           setLoadingAudit(false);
         },
         (err) => {
+          if (isQuotaExceededError(err)) markFirestoreQuotaExceeded();
           console.warn("Forensic logs listener fallback:", err);
           setLoadingAudit(false);
         }

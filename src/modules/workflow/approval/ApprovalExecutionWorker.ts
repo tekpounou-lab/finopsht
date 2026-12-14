@@ -127,6 +127,7 @@ export class ApprovalExecutionWorker {
         .collection("payroll_records")
         .where("payroll_cycle_id", "==", cycleId)
         .where("business_id", "==", businessId)
+        .limit(500)
         .get();
 
       const records: PayrollRecord[] = recordsSnap.docs

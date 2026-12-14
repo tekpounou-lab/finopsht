@@ -38,7 +38,7 @@ export function useCompensationModels(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<CompensationModelConfig>(
     "compensation_models",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 100 }
   );
   return data;
 }
@@ -47,7 +47,7 @@ export function usePayrollPolicies(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<PayrollPolicyConfig>(
     "payroll_policies",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 100 }
   );
   return data;
 }
@@ -56,7 +56,7 @@ export function useRoleProfiles(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<RoleProfile>(
     "role_profiles",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 100 }
   );
   return data;
 }
@@ -318,7 +318,7 @@ export function useShiftTemplates(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<any>(
     "shift_templates",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 200 }
   );
   return data;
 }
@@ -327,7 +327,7 @@ export function useEmployeeAssignments(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<any>(
     "employee_assignments",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
   );
   return data;
 }
@@ -336,7 +336,7 @@ export function usePayrollInputsSnapshots(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<PayrollInputSnapshot>(
     "payroll_inputs_snapshots",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 100 }
   );
   return data;
 }
@@ -458,7 +458,7 @@ export function useBranchDepartmentLinks(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<any>(
     "branch_department_links",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 200 }
   );
   return data;
 }
@@ -467,7 +467,7 @@ export function useBranches(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<Branch>(
     "branches",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 100 }
   );
   return data;
 }
@@ -476,7 +476,7 @@ export function useDepartments(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<Department>(
     "departments",
     business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id }
+    { enabled: Boolean(business_id), businessId: business_id, limitCount: 200 }
   );
   return data;
 }

@@ -2,6 +2,7 @@
 import { EventBus } from "./EventBus";
 import { AdminRepository, isValidHealthTenantId } from "../admin/AdminRepository";
 import { durableQueueService } from "../../services/queue/DurableQueueService";
+import { isFirestoreQuotaExhausted } from "../../utils/resilientFirestore";
 
 export interface Job {
   id: string;
@@ -90,7 +91,7 @@ class EnterpriseJobEngine {
   }
 
   public async reportCurrentHealth(): Promise<void> {
-    if (!this.currentBusinessId && !this.isPlatformMode) {
+    if ((!this.currentBusinessId && !this.isPlatformMode) || isFirestoreQuotaExhausted()) {
       return;
     }
     await AdminRepository.reportHealth({
@@ -109,7 +110,7 @@ class EnterpriseJobEngine {
     this.interval = setInterval(() => this.process(), 1000);
     console.log("[JobEngine] Service Started.");
 
-    // Health Reporting
+    // Health Reporting (throttled to 5 minutes to preserve Firestore quota)
     if (this.healthInterval) clearInterval(this.healthInterval);
     this.healthInterval = setInterval(async () => {
       try {
@@ -117,7 +118,7 @@ class EnterpriseJobEngine {
       } catch {
         // Prevent background interval error from bubbling up
       }
-    }, 60000);
+    }, 300000);
   }
 
   private async process(): Promise<void> {

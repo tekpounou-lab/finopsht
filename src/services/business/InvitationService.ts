@@ -8,6 +8,7 @@ import {
   INVITE_SENDER_ROLES,
   validateInviteRoleAssignment
 } from "../../domains/rbac/invitationRolePolicy";
+import { getCanonicalRolePermissions } from "../../domains/rbac/identityLifecyclePolicy";
 
 export { ASSIGNABLE_INVITE_ROLES, INVITE_SENDER_ROLES };
 
@@ -168,8 +169,15 @@ export class InvitationService {
       ...(cleanEmployeeId ? { employeeId: cleanEmployeeId, employee_id: cleanEmployeeId } : {}),
       ...(cleanBranchId ? { branchId: cleanBranchId, branch_id: cleanBranchId } : {}),
       ...(cleanDepartmentId ? { departmentId: cleanDepartmentId, department_id: cleanDepartmentId } : {}),
-      ...(Array.isArray(options?.permissions) ? { permissions: options.permissions } : {}),
+      permissions:
+        Array.isArray(options?.permissions) && options.permissions.length > 0
+          ? options.permissions
+          : getCanonicalRolePermissions(targetRole),
       ...(cleanFirebaseUid ? { firebase_uid: cleanFirebaseUid } : {}),
+      identityVersion: 1,
+      invitationVersion: 1,
+      deliveryStatus: "CREATED_IN_FIRESTORE",
+      deliveryError: null,
       status: "PENDING",
       senderId: sender.uid,
       senderName: sender.name,
@@ -317,6 +325,7 @@ export class InvitationService {
     let acceptedBusinessName = "";
     let acceptedRole = "";
     let acceptedBranchId = "";
+    let acceptedOperationalProfile: string | null = null;
     let acceptedMembershipId = "";
     let acceptedEmployeeId = "";
     let alreadyAccepted = false;
@@ -544,12 +553,16 @@ export class InvitationService {
 
       const profileCompat = { normalizedProfile: prePolicyCheck.normalizedProfile };
 
+      // Explicitly clear obsolete operational_profile/operationalProfile when new role has none
       const profileFields = profileCompat.normalizedProfile
         ? {
             operational_profile: profileCompat.normalizedProfile,
             operationalProfile: profileCompat.normalizedProfile
           }
-        : {};
+        : {
+            operational_profile: null,
+            operationalProfile: null
+          };
 
       // Idempotency branch: already accepted by the SAME authenticated user
       if (rawStatus === "ACCEPTED") {
@@ -582,6 +595,7 @@ export class InvitationService {
         acceptedBusinessId = businessId;
         acceptedBusinessName = businessName;
         acceptedRole = targetRole;
+        acceptedOperationalProfile = profileCompat.normalizedProfile ?? null;
         acceptedBranchId = String(
           memData?.branchId ||
             memData?.branch_id ||
@@ -614,6 +628,19 @@ export class InvitationService {
       }
 
       const existingMemData = memDoc.exists ? memDoc.data() || {} : null;
+
+      // Versioned invitation guard: reject superseded invitations whose identityVersion is older than target state
+      const inviteVersion = Number(inviteData.identityVersion ?? inviteData.invitationVersion ?? 0);
+      const currentTargetVersion = Math.max(
+        Number(existingMemData?.identityVersion ?? 0),
+        Number(preEmpData?.identityVersion ?? 0),
+        Number(existingUserData?.identityVersion ?? 0)
+      );
+      if (inviteVersion > 0 && currentTargetVersion > inviteVersion) {
+        throw new Error("INVITATION_SUPERSEDED");
+      }
+      const effectiveIdentityVersion = Math.max(inviteVersion, currentTargetVersion, 1);
+
       const employeeId =
         (existingMemData && String(existingMemData.employee_id || existingMemData.employeeId || "").trim()) ||
         (hasValidPreLinkedEmpId ? preLinkedEmpIdRaw : "") ||
@@ -643,19 +670,17 @@ export class InvitationService {
           existingUserData?.department_id ||
           ""
       ).trim();
-      const effectivePermissions: string[] | undefined = Array.isArray(inviteData.permissions)
-        ? inviteData.permissions
-        : Array.isArray(existingMemData?.permissions)
-          ? existingMemData.permissions
-          : Array.isArray(existingUserData?.permissions)
-            ? existingUserData.permissions
-            : Array.isArray(preEmpData?.permissions)
-              ? preEmpData.permissions
-              : undefined;
+
+      // Always recompute canonical role permissions (NEVER inherit stale permissions from an old role!)
+      const effectivePermissions: string[] =
+        Array.isArray(inviteData.permissions) && inviteData.permissions.length > 0
+          ? inviteData.permissions
+          : getCanonicalRolePermissions(targetRole);
 
       acceptedBusinessId = businessId;
       acceptedBusinessName = businessName;
       acceptedRole = targetRole;
+      acceptedOperationalProfile = profileCompat.normalizedProfile ?? null;
       acceptedBranchId = effectiveBranchId;
       acceptedMembershipId = membershipId;
       acceptedEmployeeId = employeeId;
@@ -670,6 +695,7 @@ export class InvitationService {
         business_name: businessName,
         employeeId,
         employee_id: employeeId,
+        identityVersion: effectiveIdentityVersion,
         updatedAt: now
       });
 
@@ -681,7 +707,7 @@ export class InvitationService {
         businessId: businessId,
         ...(effectiveBranchId ? { branchId: effectiveBranchId, branch_id: effectiveBranchId } : {}),
         ...(effectiveDepartmentId ? { departmentId: effectiveDepartmentId, department_id: effectiveDepartmentId } : {}),
-        ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
+        permissions: effectivePermissions,
         uid: user.uid,
         firebase_uid: user.uid,
         email: normalizedUserEmail,
@@ -690,6 +716,9 @@ export class InvitationService {
         displayName: (preEmpData?.displayName && String(preEmpData.displayName).trim()) || user.name,
         role: targetRole,
         ...profileFields,
+        identityVersion: effectiveIdentityVersion,
+        identitySyncState: "SYNCING",
+        identitySyncError: null,
         status: "ACTIVE",
         isActive: true,
         onboardingComplete: true,
@@ -698,7 +727,7 @@ export class InvitationService {
       };
       transaction.set(db.doc(`employees/${employeeId}`), employeeData, { merge: true });
 
-      // 3. Create / Merge Membership
+      // 3. Create / Merge Membership (Authoritative SSOT)
       const membershipData = {
         id: membershipId,
         uid: user.uid,
@@ -708,9 +737,12 @@ export class InvitationService {
         businessId: businessId,
         ...(effectiveBranchId ? { branchId: effectiveBranchId, branch_id: effectiveBranchId } : {}),
         ...(effectiveDepartmentId ? { departmentId: effectiveDepartmentId, department_id: effectiveDepartmentId } : {}),
-        ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
+        permissions: effectivePermissions,
         role: targetRole,
         ...profileFields,
+        identityVersion: effectiveIdentityVersion,
+        identitySyncState: "SYNCING",
+        identitySyncError: null,
         status: "ACTIVE",
         joinedAt: existingMemData?.joinedAt || now,
         updatedAt: now,
@@ -736,11 +768,14 @@ export class InvitationService {
           businessId: businessId,
           ...(effectiveBranchId ? { branchId: effectiveBranchId, branch_id: effectiveBranchId } : {}),
           ...(effectiveDepartmentId ? { departmentId: effectiveDepartmentId, department_id: effectiveDepartmentId } : {}),
-          ...(effectivePermissions ? { permissions: effectivePermissions } : {}),
+          permissions: effectivePermissions,
           employee_id: employeeId,
           employeeId: employeeId,
           role: targetRole,
           ...profileFields,
+          identityVersion: effectiveIdentityVersion,
+          identitySyncState: "SYNCING",
+          identitySyncError: null,
           account_status: "ACTIVE",
           accountStatus: "ACTIVE",
           business_status: bizData.status || "ACTIVE",
@@ -764,6 +799,7 @@ export class InvitationService {
           inviteId: resolvedInviteId,
           employeeId,
           role: targetRole,
+          identityVersion: effectiveIdentityVersion,
           branchId: effectiveBranchId || null,
           departmentId: effectiveDepartmentId || null,
           operationalProfile: profileCompat.normalizedProfile
@@ -789,13 +825,23 @@ export class InvitationService {
         db.doc(`users/${user.uid}`).update({
           customClaimsSynced: true,
           customClaimsSyncedAt: syncNow,
-          customClaimsError: null
+          customClaimsError: null,
+          identitySyncState: "SYNCED",
+          identitySyncError: null
         }),
         db.doc(`memberships/${acceptedMembershipId}`).update({
           customClaimsSynced: true,
           customClaimsSyncedAt: syncNow,
-          customClaimsError: null
-        })
+          customClaimsError: null,
+          identitySyncState: "SYNCED",
+          identitySyncError: null
+        }),
+        acceptedEmployeeId
+          ? db.doc(`employees/${acceptedEmployeeId}`).update({
+              identitySyncState: "SYNCED",
+              identitySyncError: null
+            }).catch(() => {})
+          : Promise.resolve()
       ]);
     } catch (err: any) {
       console.error("[InvitationService] Custom Claims sync failed after Firestore write:", err?.message || err);
@@ -805,13 +851,23 @@ export class InvitationService {
         db.doc(`users/${user.uid}`).update({
           customClaimsSynced: false,
           customClaimsError: errMessage,
-          customClaimsFailedAt: syncNow
+          customClaimsFailedAt: syncNow,
+          identitySyncState: "REQUIRES_RECONCILIATION",
+          identitySyncError: errMessage
         }).catch(() => {}),
         db.doc(`memberships/${acceptedMembershipId}`).update({
           customClaimsSynced: false,
           customClaimsError: errMessage,
-          customClaimsFailedAt: syncNow
-        }).catch(() => {})
+          customClaimsFailedAt: syncNow,
+          identitySyncState: "REQUIRES_RECONCILIATION",
+          identitySyncError: errMessage
+        }).catch(() => {}),
+        acceptedEmployeeId
+          ? db.doc(`employees/${acceptedEmployeeId}`).update({
+              identitySyncState: "REQUIRES_RECONCILIATION",
+              identitySyncError: errMessage
+            }).catch(() => {})
+          : Promise.resolve()
       ]);
       throw new Error("CUSTOM_CLAIMS_SYNC_FAILED");
     }
@@ -851,9 +907,8 @@ export class InvitationService {
 
     const userData = userDoc.data() || {};
     const businessId = String(userData.business_id || userData.businessId || "").trim();
-    const role = String(userData.role || "").trim().toUpperCase();
 
-    if (!businessId || isInvalidTenantId(businessId) || !role) {
+    if (!businessId || isInvalidTenantId(businessId)) {
       throw new Error("NO_VALID_TENANT_MEMBERSHIP");
     }
 
@@ -868,30 +923,53 @@ export class InvitationService {
       throw new Error("TENANT_MEMBERSHIP_MISMATCH");
     }
 
+    // Authoritative role comes from membership SSOT first (never stale users copy)
+    const role = String(memData.role || userData.role || "").trim().toUpperCase();
+    if (!role) {
+      throw new Error("NO_VALID_TENANT_MEMBERSHIP");
+    }
+
     const branchId = String(
       memData.branchId || memData.branch_id || userData.branchId || userData.branch_id || ""
     ).trim();
+    const operationalProfile =
+      memData.operational_profile !== undefined
+        ? memData.operational_profile
+        : memData.operationalProfile !== undefined
+          ? memData.operationalProfile
+          : userData.operational_profile ?? null;
+    const identityVersion =
+      Number(memData.identityVersion ?? userData.identityVersion ?? 0) || undefined;
 
     const auth = getAdminAuth();
     await auth.setCustomUserClaims(targetUid, {
       business_id: businessId,
       businessId: businessId,
       role: role,
-      ...(branchId ? { branch_id: branchId, branchId } : {})
+      ...(branchId ? { branch_id: branchId, branchId } : {}),
+      ...(operationalProfile ? { operational_profile: operationalProfile } : {}),
+      ...(identityVersion ? { identityVersion } : {})
     });
 
     const now = FieldValue.serverTimestamp();
     await Promise.all([
       db.doc(`users/${targetUid}`).update({
+        role,
+        operational_profile: operationalProfile ?? null,
+        operationalProfile: operationalProfile ?? null,
         customClaimsSynced: true,
         customClaimsSyncedAt: now,
         customClaimsError: null,
-        emailSyncStatus: "SYNCED"
+        emailSyncStatus: "SYNCED",
+        identitySyncState: "SYNCED",
+        identitySyncError: null
       }),
       db.doc(`memberships/${membershipId}`).update({
         customClaimsSynced: true,
         customClaimsSyncedAt: now,
-        customClaimsError: null
+        customClaimsError: null,
+        identitySyncState: "SYNCED",
+        identitySyncError: null
       })
     ]);
 

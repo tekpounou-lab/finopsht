@@ -1,8 +1,9 @@
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, onSnapshot, runTransaction, QueryConstraint } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, onSnapshot, runTransaction, limit, QueryConstraint } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../../lib/firebase";
 import { Invoice, InvoiceStatus, InvoicePayment } from "../../types/crm";
 import { LedgerTransaction } from "../../types";
 import { PaginatedRepository, PaginatedResult } from "../PaginatedRepository";
+import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../utils/resilientFirestore";
 
 export const InvoiceRepository = {
   /**
@@ -46,11 +47,12 @@ export const InvoiceRepository = {
    */
   async listInvoicesByBusiness(businessId: string, status?: InvoiceStatus): Promise<Invoice[]> {
     const path = `businesses/${businessId}/invoices`;
+    if (isFirestoreQuotaExhausted()) return [];
     try {
       const colRef = collection(db, "businesses", businessId, "invoices");
-      let q = query(colRef);
+      let q = query(colRef, limit(200));
       if (status) {
-        q = query(colRef, where("status", "==", status));
+        q = query(colRef, where("status", "==", status), limit(200));
       }
       const snap = await getDocs(q);
       const invoices: Invoice[] = [];
@@ -59,6 +61,7 @@ export const InvoiceRepository = {
       });
       return invoices.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     } catch (error) {
+      if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
       handleFirestoreError(error, OperationType.LIST, path);
       return [];
     }
@@ -95,10 +98,14 @@ export const InvoiceRepository = {
    * Realtime subscription to invoices
    */
   subscribeToInvoices(businessId: string, onUpdate: (invoices: Invoice[]) => void, onError?: (err: Error) => void) {
+    if (!businessId || isFirestoreQuotaExhausted()) {
+      return () => {};
+    }
     const path = `businesses/${businessId}/invoices`;
     const colRef = collection(db, "businesses", businessId, "invoices");
+    const boundedQuery = query(colRef, limit(200));
     return onSnapshot(
-      colRef,
+      boundedQuery,
       (snapshot) => {
         const invoices: Invoice[] = [];
         snapshot.forEach((d) => {
@@ -108,6 +115,9 @@ export const InvoiceRepository = {
         onUpdate(invoices);
       },
       (error) => {
+        if (isQuotaExceededError(error)) {
+          markFirestoreQuotaExceeded();
+        }
         handleFirestoreError(error, OperationType.GET, path);
         if (onError) onError(error as Error);
       }

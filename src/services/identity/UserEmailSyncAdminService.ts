@@ -3,6 +3,11 @@ import { FieldValue } from "firebase-admin/firestore";
 import { getAdminAuth, getAdminFirestore } from "../../lib/firebaseAdmin";
 import { isInvalidTenantId } from "../../modules/workflow/approval/serverAuthMiddleware";
 
+import {
+  CANONICAL_ROLE_HIERARCHY,
+  getCanonicalRolePermissions
+} from "../../domains/rbac/identityLifecyclePolicy";
+
 export const EMAIL_CHANGE_ALLOWED_ACTOR_ROLES = new Set([
   "SUPER_ADMIN",
   "OWNER",
@@ -11,20 +16,7 @@ export const EMAIL_CHANGE_ALLOWED_ACTOR_ROLES = new Set([
 ]);
 
 const ROLE_PRIVILEGE_RANK: Record<string, number> = {
-  SUPER_ADMIN: 100,
-  OWNER: 80,
-  ADMIN: 70,
-  MANAGER: 60,
-  SUPERVISOR: 50,
-  ACCOUNTANT: 45,
-  MASTER_HEAD_TELLER: 45,
-  HEAD_TELLER: 40,
-  SENIOR_TELLER: 35,
-  JUNIOR_TELLER: 30,
-  TELLER: 30,
-  AUDITOR: 30,
-  EMPLOYEE: 20,
-  UNASSIGNED: 0
+  ...CANONICAL_ROLE_HIERARCHY
 };
 
 export type SyncPhaseStatus = "SYNCED" | "SKIPPED" | "NOT_APPLICABLE" | "FAILED";
@@ -149,16 +141,12 @@ async function queryCollectionByField(
   value: string
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   if (!value) return [];
-  try {
-    const snap = await db.collection(collectionName).where(field, "==", value).get();
-    if (!snap || snap.empty || !Array.isArray(snap.docs)) return [];
-    return snap.docs.map((d: any) => ({
-      id: d.id,
-      data: (typeof d.data === "function" ? d.data() : d.data) || {}
-    }));
-  } catch {
-    return [];
-  }
+  const snap = await db.collection(collectionName).where(field, "==", value).get();
+  if (!snap || snap.empty || !Array.isArray(snap.docs)) return [];
+  return snap.docs.map((d: any) => ({
+    id: d.id,
+    data: (typeof d.data === "function" ? d.data() : d.data) || {}
+  }));
 }
 
 function resolveDocBusinessId(data: Record<string, any> | null | undefined): string {
@@ -837,30 +825,38 @@ export class UserEmailSyncAdminService {
 
           const templateInvite = livePending[0]?.data || {};
           const inviteRole =
-            String(templateInvite.role || preservedRole || "EMPLOYEE").trim().toUpperCase();
+            String(preservedRole || templateInvite.role || "EMPLOYEE").trim().toUpperCase();
           const inviteBranchId =
-            String(templateInvite.branchId || templateInvite.branch_id || preservedBranchId || "").trim() ||
+            String(preservedBranchId || templateInvite.branchId || templateInvite.branch_id || "").trim() ||
             undefined;
           const inviteDeptId =
             String(
-              templateInvite.departmentId || templateInvite.department_id || preservedDepartmentId || ""
+              preservedDepartmentId || templateInvite.departmentId || templateInvite.department_id || ""
             ).trim() || undefined;
           const inviteProfile =
             String(
-              templateInvite.operational_profile ||
+              preservedOperationalProfile ||
+                templateInvite.operational_profile ||
                 templateInvite.operationalProfile ||
-                preservedOperationalProfile ||
                 ""
             ).trim() || undefined;
-          const invitePermissions = Array.isArray(templateInvite.permissions)
-            ? templateInvite.permissions
-            : preservedPermissions;
+          const invitePermissions =
+            Array.isArray(preservedPermissions) && preservedPermissions.length > 0
+              ? preservedPermissions
+              : getCanonicalRolePermissions(inviteRole);
           const inviteName = String(
-            templateInvite.name || txEmpData?.name || txUserData?.name || txUserData?.displayName || ""
+            txEmpData?.name || txUserData?.name || txUserData?.displayName || templateInvite.name || ""
           ).trim();
           const inviteBusinessName =
             resolvedBusinessName ||
             String(templateInvite.businessName || templateInvite.business_name || "").trim();
+          const nextInviteVersion =
+            Math.max(
+              Number(txMemData?.identityVersion || 0),
+              Number(txEmpData?.identityVersion || 0),
+              Number(txUserData?.identityVersion || 0),
+              Number(templateInvite.identityVersion || templateInvite.invitationVersion || 0)
+            ) + 1;
 
           const newInviteDoc: Record<string, any> = {
             id: replacementId,
@@ -876,13 +872,17 @@ export class UserEmailSyncAdminService {
             role: inviteRole,
             ...(inviteProfile
               ? { operational_profile: inviteProfile, operationalProfile: inviteProfile }
-              : {}),
+              : { operational_profile: null, operationalProfile: null }),
             ...(inviteBranchId ? { branchId: inviteBranchId, branch_id: inviteBranchId } : {}),
             ...(inviteDeptId ? { departmentId: inviteDeptId, department_id: inviteDeptId } : {}),
             ...(invitePermissions ? { permissions: invitePermissions } : {}),
             ...(resolvedEmployeeId ? { employeeId: resolvedEmployeeId, employee_id: resolvedEmployeeId } : {}),
             ...(resolvedUid ? { firebase_uid: resolvedUid } : {}),
             ...(livePending[0]?.id ? { previousInvitationId: livePending[0].id } : {}),
+            identityVersion: nextInviteVersion,
+            invitationVersion: nextInviteVersion,
+            deliveryStatus: "CREATED_IN_FIRESTORE",
+            deliveryError: null,
             status: "PENDING",
             senderId: actor.uid,
             senderName: actor.name || actor.email || actor.uid,
@@ -904,6 +904,7 @@ export class UserEmailSyncAdminService {
             revokedReason: "EMAIL_CHANGED",
             revokedAt: nowTs,
             revokedByUid: actor.uid,
+            tokenInvalidatedAt: nowIso,
             ...(replacementId ? { supersededByInvitationId: replacementId } : {}),
             updatedAt: nowTs
           });
