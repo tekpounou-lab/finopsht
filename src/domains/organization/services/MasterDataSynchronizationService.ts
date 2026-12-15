@@ -190,14 +190,11 @@ export class MasterDataSynchronizationService {
 
     // 2. Cascade update to all other referenced collections
     // Employees
-    let empSnap = await getDocs(query(collection(db, "employees"), where("businessId", "==", businessId)));
-    if (empSnap.empty) {
-      empSnap = await getDocs(query(collection(db, "employees"), where("business_id", "==", businessId)));
-    }
+    const empDocs = await this.fetchTenantScopedDocs("employees", businessId);
     const batch = writeBatch(db);
     let count = 0;
 
-    empSnap.docs.forEach(docSnap => {
+    empDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.departmentId === departmentId || data.department_id === departmentId) {
         batch.update(docSnap.ref, {
@@ -211,11 +208,8 @@ export class MasterDataSynchronizationService {
     });
 
     // General Ledger
-    let txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("businessId", "==", businessId)));
-    if (txSnap.empty) {
-      txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", businessId)));
-    }
-    txSnap.docs.forEach(docSnap => {
+    const txDocs = await this.fetchTenantScopedDocs("ledger_transactions", businessId);
+    txDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.departmentId === departmentId || data.department_id === departmentId) {
         batch.update(docSnap.ref, {
@@ -233,6 +227,30 @@ export class MasterDataSynchronizationService {
     }
   }
 
+  /**
+   * Gate 15A O-04: Queries the canonical `business_id` field first (matching all Production composite indexes
+   * and Firestore rules), falling back to legacy `businessId` only if empty, while enforcing strict tenant
+   * presence (fail-closed) and defensive tenant verification on returned docs.
+   */
+  public static async fetchTenantScopedDocs(
+    collectionName: "ledger_transactions" | "employees",
+    businessId: string
+  ) {
+    const cleanBizId = String(businessId || "").trim();
+    if (!cleanBizId) {
+      throw new Error("TENANT_ID_REQUIRED: businessId is required for tenant-scoped master data synchronization.");
+    }
+    let snap = await getDocs(query(collection(db, collectionName), where("business_id", "==", cleanBizId)));
+    if (snap.empty) {
+      snap = await getDocs(query(collection(db, collectionName), where("businessId", "==", cleanBizId)));
+    }
+    return snap.docs.filter((docSnap) => {
+      const data = docSnap.data() || {};
+      const docBiz = String(data.business_id || data.businessId || "").trim();
+      return docBiz === cleanBizId;
+    });
+  }
+
   public static async cascadeRenameBranch(
     businessId: string,
     branchId: string,
@@ -248,14 +266,11 @@ export class MasterDataSynchronizationService {
       updatedAt: new Date().toISOString()
     });
 
-    let empSnap = await getDocs(query(collection(db, "employees"), where("businessId", "==", businessId)));
-    if (empSnap.empty) {
-      empSnap = await getDocs(query(collection(db, "employees"), where("business_id", "==", businessId)));
-    }
+    const empDocs = await this.fetchTenantScopedDocs("employees", businessId);
     const batch = writeBatch(db);
     let count = 0;
 
-    empSnap.docs.forEach(docSnap => {
+    empDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.branchId === branchId || data.branch_id === branchId) {
         batch.update(docSnap.ref, {
@@ -268,11 +283,8 @@ export class MasterDataSynchronizationService {
       }
     });
 
-    let txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("businessId", "==", businessId)));
-    if (txSnap.empty) {
-      txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", businessId)));
-    }
-    txSnap.docs.forEach(docSnap => {
+    const txDocs = await this.fetchTenantScopedDocs("ledger_transactions", businessId);
+    txDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.branchId === branchId || data.branch_id === branchId) {
         batch.update(docSnap.ref, {
@@ -320,14 +332,11 @@ export class MasterDataSynchronizationService {
     });
 
     // Reassign all employees
-    let empSnap = await getDocs(query(collection(db, "employees"), where("businessId", "==", businessId)));
-    if (empSnap.empty) {
-      empSnap = await getDocs(query(collection(db, "employees"), where("business_id", "==", businessId)));
-    }
+    const empDocs = await this.fetchTenantScopedDocs("employees", businessId);
     const batch = writeBatch(db);
     let count = 0;
 
-    empSnap.docs.forEach(docSnap => {
+    empDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.departmentId === sourceDeptId || data.department_id === sourceDeptId) {
         batch.update(docSnap.ref, {
@@ -341,11 +350,8 @@ export class MasterDataSynchronizationService {
     });
 
     // Reassign transactions
-    let txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("businessId", "==", businessId)));
-    if (txSnap.empty) {
-      txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", businessId)));
-    }
-    txSnap.docs.forEach(docSnap => {
+    const txDocs = await this.fetchTenantScopedDocs("ledger_transactions", businessId);
+    txDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.departmentId === sourceDeptId || data.department_id === sourceDeptId) {
         batch.update(docSnap.ref, {
@@ -381,14 +387,11 @@ export class MasterDataSynchronizationService {
     }
 
     // Reassign all employees
-    let empSnap = await getDocs(query(collection(db, "employees"), where("businessId", "==", businessId)));
-    if (empSnap.empty) {
-      empSnap = await getDocs(query(collection(db, "employees"), where("business_id", "==", businessId)));
-    }
+    const empDocs = await this.fetchTenantScopedDocs("employees", businessId);
     const batch = writeBatch(db);
     let count = 0;
 
-    empSnap.docs.forEach(docSnap => {
+    empDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.branchId === sourceBranchId || data.branch_id === sourceBranchId) {
         batch.update(docSnap.ref, {
@@ -402,11 +405,8 @@ export class MasterDataSynchronizationService {
     });
 
     // Reassign transactions
-    let txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("businessId", "==", businessId)));
-    if (txSnap.empty) {
-      txSnap = await getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", businessId)));
-    }
-    txSnap.docs.forEach(docSnap => {
+    const txDocs = await this.fetchTenantScopedDocs("ledger_transactions", businessId);
+    txDocs.forEach(docSnap => {
       const data = docSnap.data();
       if (data.branchId === sourceBranchId || data.branch_id === sourceBranchId) {
         batch.update(docSnap.ref, {
@@ -632,14 +632,11 @@ export class MasterDataSynchronizationService {
     const defaultDept = refreshedDepts[0];
     const defaultBranch = refreshedBranches[0];
 
-    let empSnap = await getDocs(query(collection(db, "employees"), where("businessId", "==", businessId)));
-    if (empSnap.empty) {
-      empSnap = await getDocs(query(collection(db, "employees"), where("business_id", "==", businessId)));
-    }
+    const empDocs = await this.fetchTenantScopedDocs("employees", businessId);
     const batch = writeBatch(db);
     let count = 0;
 
-    empSnap.docs.forEach(docSnap => {
+    empDocs.forEach(docSnap => {
       const data = docSnap.data();
       const currentDeptId = data.departmentId || data.department_id;
       const currentBranchId = data.branchId || data.branch_id;

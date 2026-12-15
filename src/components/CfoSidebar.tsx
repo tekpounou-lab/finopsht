@@ -69,12 +69,11 @@ interface Message {
 export default function CfoSidebar({ isOpen, onClose, currentBusiness, currentBranch }: CfoSidebarProps) {
   const { language } = useI18n();
   const { snapshot } = useAnalytics();
-  const { business, branches, departments, employees } = useBusinessContext();
+  const { business, branches, departments, employees, ledgerTransactions } = useBusinessContext();
   const currentLang = (language === "fr" || language === "ht" || language === "en") ? language : "fr";
 
-  // Data hook inputs
+  // Data hook inputs (reuses role-gated BusinessContext ledgerTransactions — Gate 15A O-03)
   const employeesList = employees || [];
-  const ledgerTransactions = useLedgerTransactions(business?.id);
   const attendanceRecords = useAttendanceRecords(business?.id);
   const payrollRecords = usePayrollRecords(business?.id);
 

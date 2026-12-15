@@ -152,6 +152,95 @@ export function createReversalEntry(
   return reversalTx;
 }
 
+export type LedgerErrorCategory =
+  | "UNAUTHENTICATED"
+  | "PERMISSION_DENIED"
+  | "NETWORK"
+  | "UNEXPECTED";
+
+export interface LedgerReadError {
+  category: LedgerErrorCategory;
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export class LedgerReadException extends Error {
+  public readonly ledgerError: LedgerReadError;
+  public readonly code: string;
+  public readonly category: LedgerErrorCategory;
+  public readonly retryable: boolean;
+
+  constructor(ledgerError: LedgerReadError) {
+    super(ledgerError.message);
+    this.name = "LedgerReadException";
+    this.ledgerError = ledgerError;
+    this.code = ledgerError.code;
+    this.category = ledgerError.category;
+    this.retryable = ledgerError.retryable;
+  }
+}
+
+export function classifyLedgerReadError(error: unknown): LedgerReadError {
+  if (error instanceof LedgerReadException) {
+    return error.ledgerError;
+  }
+  const rawCode = String((error as any)?.code || "").trim().toLowerCase();
+  const rawMsg = String((error as any)?.message || "").toLowerCase();
+
+  if (
+    rawCode === "unauthenticated" ||
+    rawCode.startsWith("auth/") ||
+    rawMsg.includes("unauthenticated") ||
+    rawMsg.includes("not authenticated")
+  ) {
+    return {
+      category: "UNAUTHENTICATED",
+      code: rawCode || "unauthenticated",
+      message: "Session expirée ou non authentifiée. Veuillez vous reconnecter.",
+      retryable: false
+    };
+  }
+
+  if (
+    rawCode === "permission-denied" ||
+    rawMsg.includes("permission-denied") ||
+    rawMsg.includes("missing or insufficient permissions")
+  ) {
+    return {
+      category: "PERMISSION_DENIED",
+      code: rawCode || "permission-denied",
+      message: "Accès refusé aux écritures du Grand Livre pour votre rôle ou votre organisation.",
+      retryable: false
+    };
+  }
+
+  if (
+    rawCode === "unavailable" ||
+    rawCode === "deadline-exceeded" ||
+    rawCode === "network-request-failed" ||
+    rawCode === "resource-exhausted" ||
+    rawMsg.includes("network") ||
+    rawMsg.includes("offline") ||
+    rawMsg.includes("failed to fetch") ||
+    rawMsg.includes("unavailable")
+  ) {
+    return {
+      category: "NETWORK",
+      code: rawCode || "unavailable",
+      message: "Impossible de charger les écritures financières (réseau indisponible). Veuillez réessayer.",
+      retryable: true
+    };
+  }
+
+  return {
+    category: "UNEXPECTED",
+    code: rawCode || "unknown",
+    message: "Erreur inattendue lors du chargement des écritures du Grand Livre. Veuillez réessayer.",
+    retryable: true
+  };
+}
+
 export const LedgerRepository = {
   createReversalEntry,
 
@@ -222,8 +311,13 @@ export const LedgerRepository = {
 
       return options.limitTo ? filtered.slice(0, options.limitTo) : filtered;
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, path);
-      return [];
+      const classified = classifyLedgerReadError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Re-throw structured LedgerReadException below so callers never mistake errors for empty data.
+      }
+      throw new LedgerReadException(classified);
     }
   },
 

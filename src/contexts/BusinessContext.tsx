@@ -46,6 +46,9 @@ import {
   useInvoices
 } from "../hooks/useRepositories";
 import { usePayrollCycle } from "../hooks/usePayrollCycle";
+import { useLedgerTransactionsState } from "../hooks/useLedgerTransactions";
+import { canMountGlobalLedgerListener } from "../hooks/useRealtimeEnterpriseSync";
+import type { LedgerReadError } from "../repositories/LedgerRepository";
 
 // --- Enterprise Business Context State Machine ---
 export type BusinessRuntimeState = 'INITIALIZING' | 'LOADING' | 'READY' | 'REFRESHING' | 'ERROR';
@@ -64,6 +67,9 @@ export interface BusinessContextState {
   // Realtime Enterprise Data lists
   employees: any[];
   ledgerTransactions: any[];
+  ledgerLoading: boolean;
+  ledgerError: LedgerReadError | null;
+  retryLedgerTransactions: () => void;
   events: any[];
   payrollCycles: any[];
   payrollRecords: any[];
@@ -262,11 +268,17 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
     "AUDITOR",
     "HR_PAYROLL"
   ].includes(roleUpper);
-  // Gate admin/finance/HR-wide collections off for basic EMPLOYEE sessions (saves 17 live listeners)
+  // Gate admin/finance/HR-wide collections off for basic EMPLOYEE and unknown/unloaded roles (fail-closed, Gate 15A O-03)
   const adminBusinessId = isEmployeeOnlyRole ? undefined : activeBusinessId;
+  const ledgerBusinessId = canMountGlobalLedgerListener(roleUpper) ? activeBusinessId : undefined;
 
   const employees = useEmployees(activeBusinessId);
-  const ledgerTransactions = useLedgerTransactions(adminBusinessId);
+  const {
+    data: ledgerTransactions,
+    loading: ledgerLoading,
+    error: ledgerError,
+    retry: retryLedgerTransactions
+  } = useLedgerTransactionsState(ledgerBusinessId);
   const events = useEvents(adminBusinessId);
   const { payrollCycles = [] } = usePayrollCycle(canReadTenantWideHrPayroll ? activeBusinessId : undefined);
   const payrollRecords = usePayrollRecords(activeBusinessId);
@@ -722,6 +734,9 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
       navigation,
       references,
       
+      ledgerLoading,
+      ledgerError,
+      retryLedgerTransactions,
       publish,
       subscribe
     }}>

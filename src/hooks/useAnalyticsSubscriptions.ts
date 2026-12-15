@@ -1,9 +1,10 @@
 // src/hooks/useAnalyticsSubscriptions.ts
 import { useState, useEffect, useMemo } from "react";
-import { collection, limit } from "firebase/firestore";
+import { collection, limit, orderBy } from "firebase/firestore";
 import { db } from "../lib/firebase";
 import { tenantQuery } from "../services/firestore/realtimeManager";
 import { FirestoreRealtimeManager } from "../services/firestore/FirestoreRealtimeManager";
+import { toDateOnly } from "../utils/dateNormalization";
 import {
   Employee,
   LedgerTransaction,
@@ -33,6 +34,49 @@ export interface AnalyticsSubscriptions {
   invoices: Invoice[];
   isLoading: boolean;
   error: string | null;
+}
+
+export const ANALYTICS_LEDGER_LIMIT = 500;
+
+/**
+ * Deterministic normalization & descending business-date sort for Analytics ledger transactions (Gate 15A O-02).
+ * Matches Firestore `orderBy("date", "desc")` without contradicting it; malformed/missing dates sort deterministically last.
+ */
+export function sortAnalyticsLedgerTransactions(
+  items: LedgerTransaction[],
+  maxItems: number = ANALYTICS_LEDGER_LIMIT
+): LedgerTransaction[] {
+  const normalizedKey = (tx: LedgerTransaction): string => {
+    const raw =
+      tx.date ||
+      (tx as any).transaction_date ||
+      (tx as any).transactionDate ||
+      (tx as any).createdAt ||
+      (tx as any).created_at ||
+      "";
+    const norm = toDateOnly(raw);
+    return norm || "";
+  };
+
+  return [...items]
+    .sort((a, b) => {
+      const ka = normalizedKey(a);
+      const kb = normalizedKey(b);
+      if (ka && kb) return kb.localeCompare(ka);
+      if (kb) return 1;
+      if (ka) return -1;
+      return String(b.id || "").localeCompare(String(a.id || ""));
+    })
+    .slice(0, maxItems);
+}
+
+export function buildAnalyticsLedgerQuery(businessId: string) {
+  return tenantQuery(
+    collection(db, "ledger_transactions"),
+    businessId,
+    orderBy("date", "desc"),
+    limit(ANALYTICS_LEDGER_LIMIT)
+  );
 }
 
 export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscriptions {
@@ -116,16 +160,15 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       }
     );
 
-    // 2. Transactions query (bounded for Firestore free-tier quota safety)
-    const qTx = tenantQuery(collection(db, "ledger_transactions"), businessId, limit(500));
+    // 2. Transactions query (Gate 15A O-02: deterministic Firestore orderBy("date", "desc") BEFORE limit(500),
+    //    backed by Production-READY composite index CICAgJiUpoMK: business_id ASC, date DESC)
+    const qTx = buildAnalyticsLedgerQuery(businessId);
     const unsubTx = FirestoreRealtimeManager.registerListener(
-      `transactions:${businessId}`,
+      `transactions:${businessId}:date:desc:${ANALYTICS_LEDGER_LIMIT}`,
       "transactions",
       qTx,
       (data) => {
-        const sorted = [...(data as LedgerTransaction[])].sort((a, b) =>
-          String(b.date || (b as any).transaction_date || "").localeCompare(String(a.date || (a as any).transaction_date || ""))
-        );
+        const sorted = sortAnalyticsLedgerTransactions(data as LedgerTransaction[], ANALYTICS_LEDGER_LIMIT);
         console.debug(`[useAnalyticsSubscriptions] Loaded ${sorted.length} transactions`);
         setTransactions(sorted);
         setLoadingStates((prev) => ({ ...prev, tx: false }));

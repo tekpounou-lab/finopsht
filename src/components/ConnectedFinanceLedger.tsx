@@ -39,7 +39,9 @@ export const ConnectedFinanceLedger: React.FC<ConnectedFinanceLedgerProps> = (pr
     branches: liveBranches = [], 
     departments: liveDepartments = [], 
     employees: liveEmployees = [], 
-    ledgerTransactions: liveTransactions = [] 
+    ledgerTransactions: liveTransactions = [],
+    ledgerError,
+    retryLedgerTransactions
   } = useBusinessContext();
   
   const currentRole = props.currentRole || (role as Role) || "EMPLOYEE";
@@ -69,6 +71,31 @@ export const ConnectedFinanceLedger: React.FC<ConnectedFinanceLedgerProps> = (pr
 
   return (
     <Suspense fallback={<div className="text-xs text-slate-500 italic p-4">Chargement du Grand Livre Financier...</div>}>
+      {ledgerError && !props.ledgerTransactions && (
+        <div
+          role="alert"
+          data-testid="ledger-read-error-banner"
+          className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900 flex items-center justify-between gap-4"
+        >
+          <div>
+            <p className="font-semibold">
+              {ledgerError.category === "PERMISSION_DENIED"
+                ? "Accès refusé au Grand Livre"
+                : ledgerError.category === "UNAUTHENTICATED"
+                  ? "Session expirée"
+                  : "Erreur de chargement du Grand Livre"}
+            </p>
+            <p className="text-xs text-red-800 mt-0.5">{ledgerError.message}</p>
+          </div>
+          <button
+            type="button"
+            onClick={retryLedgerTransactions}
+            className="shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+          >
+            Réessayer
+          </button>
+        </div>
+      )}
       <FinanceLedger
         currentRole={currentRole}
         current_business_id={current_business_id}

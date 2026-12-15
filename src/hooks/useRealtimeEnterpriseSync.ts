@@ -3,6 +3,34 @@ import { collection, limit, orderBy } from "firebase/firestore";
 import { db } from "../lib/firebase";
 import { Employee, LedgerTransaction, AttendanceRecord, PayrollRecord, ERPEvent, ForensicLog, Invitation } from "../types";
 import { tenantQuery, realtimeManager } from "../services/firestore/realtimeManager";
+import { LedgerReadError, classifyLedgerReadError } from "../repositories/LedgerRepository";
+
+const GLOBAL_LEDGER_LISTENER_ROLES = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "ADMIN",
+  "OWNER_ADMIN",
+  "MANAGER",
+  "ACCOUNTANT",
+  "HR_PAYROLL",
+  "AUDITOR",
+  "HEAD_TELLER",
+  "MASTER_HEAD_TELLER",
+  "SENIOR_TELLER",
+  "JUNIOR_TELLER",
+  "TELLER"
+]);
+
+/**
+ * Fail-closed guard determining whether a user role is permitted to mount
+ * tenant-wide `ledger_transactions` listeners (Gate 15A O-03).
+ * Returns false for EMPLOYEE, empty/loading roles, and any unknown role.
+ */
+export function canMountGlobalLedgerListener(role: unknown): boolean {
+  const normalized = String(role || "").trim().toUpperCase();
+  if (!normalized || normalized === "EMPLOYEE") return false;
+  return GLOBAL_LEDGER_LISTENER_ROLES.has(normalized);
+}
 
 interface SyncSetters {
   setEmployees: React.Dispatch<React.SetStateAction<Employee[]>>;
@@ -12,6 +40,7 @@ interface SyncSetters {
   setEvents: React.Dispatch<React.SetStateAction<ERPEvent[]>>;
   setForensicLogs: React.Dispatch<React.SetStateAction<ForensicLog[]>>;
   setInvitations: React.Dispatch<React.SetStateAction<Invitation[]>>;
+  onLedgerError?: (error: LedgerReadError) => void;
 }
 
 function processSnapshotDocs<T extends { id: string }>(snap: any, docChanges?: any[]): T[] {
@@ -33,11 +62,16 @@ function processSnapshotDocs<T extends { id: string }>(snap: any, docChanges?: a
   return arr;
 }
 
-export function useRealtimeEnterpriseSync(business_id: string | undefined, setters: SyncSetters) {
+export function useRealtimeEnterpriseSync(
+  business_id: string | undefined,
+  setters: SyncSetters,
+  role?: string | null
+) {
   useEffect(() => {
     if (!business_id) return;
 
     const unsubs: (() => void)[] = [];
+    const allowGlobalLedger = canMountGlobalLedgerListener(role);
 
     // 1. Employees (shares native listener with useEmployees)
     const qEmp = tenantQuery(collection(db, "employees"), business_id);
@@ -48,19 +82,25 @@ export function useRealtimeEnterpriseSync(business_id: string | undefined, sette
       console.warn("[Enterprise Sync] Employees snapshot error:", error);
     }));
     
-    // 2. Ledger (shares native listener with useLedgerTransactions)
-    const qTx = tenantQuery(
-      collection(db, "ledger_transactions"), 
-      business_id,
-      orderBy("date", "desc"),
-      limit(3000)
-    );
-    unsubs.push(realtimeManager.subscribe(`ledger_transactions:${business_id}:business_id_==_${business_id}:date:desc:3000`, qTx, (snap, changes) => {
-      const arr = processSnapshotDocs<LedgerTransaction>(snap, changes);
-      setters.setLedgerTransactions(arr);
-    }, (error) => {
-      console.warn("[Enterprise Sync] Transactions snapshot error:", error);
-    }));
+    // 2. Ledger (Gate 15A O-03: fail-closed — NEVER mount tenant-wide listener for EMPLOYEE or unknown roles)
+    if (allowGlobalLedger) {
+      const qTx = tenantQuery(
+        collection(db, "ledger_transactions"),
+        business_id,
+        orderBy("date", "desc"),
+        limit(3000)
+      );
+      unsubs.push(realtimeManager.subscribe(`ledger_transactions:${business_id}:business_id_==_${business_id}:date:desc:3000`, qTx, (snap, changes) => {
+        const arr = processSnapshotDocs<LedgerTransaction>(snap, changes);
+        setters.setLedgerTransactions(arr);
+      }, (error) => {
+        const classified = classifyLedgerReadError(error);
+        console.warn(`[Enterprise Sync] Transactions snapshot error (${classified.category}):`, classified.code);
+        setters.onLedgerError?.(classified);
+      }));
+    } else {
+      setters.setLedgerTransactions([]);
+    }
     
     // 3. Attendance (shares native listener with useAttendanceRecords)
     const qAtt = tenantQuery(
@@ -125,12 +165,14 @@ export function useRealtimeEnterpriseSync(business_id: string | undefined, sette
     return () => unsubs.forEach(u => u());
   }, [
     business_id,
+    role,
     setters.setEmployees,
     setters.setLedgerTransactions,
     setters.setAttendanceRecords,
     setters.setPayrollRecords,
     setters.setEvents,
     setters.setForensicLogs,
-    setters.setInvitations
+    setters.setInvitations,
+    setters.onLedgerError
   ]);
 }
