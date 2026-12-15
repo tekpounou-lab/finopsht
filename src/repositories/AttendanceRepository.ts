@@ -204,6 +204,9 @@ export const AttendanceRepository = {
     qrSignature?: string;
     badgePayload?: string;
     idempotencyKey?: string;
+    offlineCaptured?: boolean;
+    offlineEventId?: string;
+    localCapturedAt?: string;
     preferDirectFirestore?: boolean;
   }): Promise<any> {
     if (params.preferDirectFirestore) {
@@ -224,44 +227,46 @@ export const AttendanceRepository = {
       deviceId,
       location,
       locationGeo,
-      overrideTimestamp,
-      deviceDate,
-      deviceTime,
       deviceTimezone,
       deviceInfo,
       badgeId,
       qrSignature,
       badgePayload,
-      idempotencyKey
+      idempotencyKey,
+      offlineCaptured,
+      offlineEventId,
+      localCapturedAt
     } = params;
 
-    const localNow = overrideTimestamp || new Date();
     const devMeta = getDeviceMetadata();
-    const dateStr = deviceDate || getDeviceLocalDate(localNow);
-    const timeStr = deviceTime || getDeviceLocalTime(localNow);
     const tzStr = deviceTimezone || devMeta.deviceTimezone;
     const infoStr = deviceInfo || devMeta.userAgent;
 
-    const apiResp = await safeFetchJson<{ success: boolean; session: any; idempotentReplay?: boolean }>("/api/attendance/check-in", {
+    const payload: Record<string, any> = {
+      employeeId,
+      businessId,
+      branchId,
+      method,
+      deviceId: deviceId || devMeta.deviceId,
+      location,
+      locationGeo,
+      deviceTimezone: tzStr,
+      deviceInfo: infoStr,
+      badgeId,
+      qrSignature,
+      badgePayload,
+      idempotencyKey
+    };
+
+    if (offlineCaptured === true) {
+      payload.offlineCaptured = true;
+      payload.offlineEventId = offlineEventId || idempotencyKey;
+      payload.localCapturedAt = localCapturedAt;
+    }
+
+    const apiResp = await safeFetchJson<{ success: boolean; session: any; record?: any; idempotentReplay?: boolean }>("/api/attendance/check-in", {
       method: "POST",
-      body: JSON.stringify({
-        employeeId,
-        businessId,
-        branchId,
-        method,
-        deviceId: deviceId || devMeta.deviceId,
-        location,
-        locationGeo,
-        deviceDate: dateStr,
-        deviceTime: timeStr,
-        deviceTimezone: tzStr,
-        deviceInfo: infoStr,
-        badgeId,
-        qrSignature,
-        badgePayload,
-        idempotencyKey,
-        overrideTimestamp: overrideTimestamp ? overrideTimestamp.toISOString() : undefined
-      })
+      body: JSON.stringify(payload)
     });
 
     if (!apiResp?.session) {
@@ -304,6 +309,9 @@ export const AttendanceRepository = {
     qrSignature?: string;
     badgePayload?: string;
     idempotencyKey?: string;
+    offlineCaptured?: boolean;
+    offlineEventId?: string;
+    localCapturedAt?: string;
     preferDirectFirestore?: boolean;
   }): Promise<any> {
     if (params.preferDirectFirestore) {
@@ -322,44 +330,46 @@ export const AttendanceRepository = {
       businessId,
       method,
       locationGeo,
-      overrideTimestamp,
       deviceId,
-      deviceDate,
-      deviceTime,
       deviceTimezone,
       deviceInfo,
       badgeId,
       qrSignature,
       badgePayload,
-      idempotencyKey
+      idempotencyKey,
+      offlineCaptured,
+      offlineEventId,
+      localCapturedAt
     } = params;
 
-    const localNow = overrideTimestamp || new Date();
     const devMeta = getDeviceMetadata();
-    const dateStrToday = deviceDate || getDeviceLocalDate(localNow);
-    const timeStrToday = deviceTime || getDeviceLocalTime(localNow);
     const tzStr = deviceTimezone || devMeta.deviceTimezone;
     const infoStr = deviceInfo || devMeta.userAgent;
 
+    const payload: Record<string, any> = {
+      sessionId,
+      employeeId,
+      businessId,
+      method,
+      locationGeo,
+      deviceId: deviceId || devMeta.deviceId,
+      deviceTimezone: tzStr,
+      deviceInfo: infoStr,
+      badgeId,
+      qrSignature,
+      badgePayload,
+      idempotencyKey
+    };
+
+    if (offlineCaptured === true) {
+      payload.offlineCaptured = true;
+      payload.offlineEventId = offlineEventId || idempotencyKey;
+      payload.localCapturedAt = localCapturedAt;
+    }
+
     const apiResp = await safeFetchJson<{ success: boolean; session: any; idempotentReplay?: boolean }>("/api/attendance/check-out", {
       method: "POST",
-      body: JSON.stringify({
-        sessionId,
-        employeeId,
-        businessId,
-        method,
-        locationGeo,
-        deviceId: deviceId || devMeta.deviceId,
-        deviceDate: dateStrToday,
-        deviceTime: timeStrToday,
-        deviceTimezone: tzStr,
-        deviceInfo: infoStr,
-        badgeId,
-        qrSignature,
-        badgePayload,
-        idempotencyKey,
-        overrideTimestamp: overrideTimestamp ? overrideTimestamp.toISOString() : undefined
-      })
+      body: JSON.stringify(payload)
     });
 
     if (!apiResp?.session) {
@@ -552,12 +562,6 @@ export const AttendanceRepository = {
    * Rules management
    */
   async getRules(businessId: string): Promise<any> {
-    const docRef = doc(db, "attendance_rules", businessId);
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      return snap.data();
-    }
-
     const defaultRules = {
       business_id: businessId,
       timezone: "America/Port-au-Prince",
@@ -567,11 +571,20 @@ export const AttendanceRepository = {
       criticalLateMinutes: 60,
       nightShiftStart: "18:00",
       nightShiftEnd: "06:00",
-      overtimeRate: 1.5,
-      updatedAt: serverTimestamp()
+      overtimeRate: 1.5
     };
 
-    await setDoc(docRef, defaultRules);
+    try {
+      const docRef = doc(db, "attendance_rules", businessId);
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        return { ...defaultRules, ...snap.data() };
+      }
+    } catch (err) {
+      console.warn("[AttendanceRepository] getRules read fallback:", err);
+    }
+
+    // Pure read-only fallback — NEVER execute setDoc from client reader (employees lack write permission)
     return defaultRules;
   },
 
@@ -677,46 +690,129 @@ export const AttendanceRepository = {
   },
 
   /**
-   * Submits an attendance justification via SSOT repository.
+   * Submits an attendance justification via server-authoritative API (/api/attendance/justifications).
    */
   async submitJustification(params: {
     businessId: string;
-    employeeId: string;
-    employeeName: string;
+    employeeId?: string;
+    employeeName?: string;
     attendanceId: string;
-    date: string;
+    date?: string;
     note: string;
-  }): Promise<void> {
-    const actorUid = auth?.currentUser?.uid;
-    if (!actorUid) {
+    idempotencyKey?: string;
+  }): Promise<any> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
       throw new Error("Authentification Firebase requise pour soumettre une justification.");
     }
 
-    const docRef = doc(collection(db, "attendance_justifications"));
-    await setDoc(docRef, {
-      id: docRef.id,
-      business_id: params.businessId,
-      businessId: params.businessId,
-      employeeId: params.employeeId,
-      employeeName: params.employeeName,
-      attendanceId: params.attendanceId,
-      date: params.date,
-      note: params.note,
-      status: "PENDING",
-      recordedBy: actorUid,
-      actorId: actorUid,
-      createdAt: new Date().toISOString()
-    });
+    const idempotencyKey =
+      params.idempotencyKey ||
+      `just_${params.businessId}_${params.attendanceId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const apiResp = await safeFetchJson<{ success: boolean; justification: any; idempotentReplay?: boolean }>(
+      "/api/attendance/justifications",
+      {
+        method: "POST",
+        headers: {
+          "X-Idempotency-Key": idempotencyKey
+        },
+        body: JSON.stringify({
+          businessId: params.businessId,
+          attendanceId: params.attendanceId,
+          note: params.note,
+          idempotencyKey
+        })
+      }
+    );
+
+    if (!apiResp?.success || !apiResp?.justification) {
+      throw new Error("Échec de l'envoi du justificatif côté serveur.");
+    }
 
     EventBus.publish(EventBus.createEvent({
-      correlationId: `justif_${docRef.id}`,
-      actorId: actorUid,
+      correlationId: `justif_${apiResp.justification.id}`,
+      actorId: auth.currentUser.uid,
       businessId: params.businessId,
       module: "ATTENDANCE",
       aggregate: "ATTENDANCE_JUSTIFICATION",
       type: "AttendanceJustificationSubmitted",
-      payload: { id: docRef.id, employeeId: params.employeeId, attendanceId: params.attendanceId }
+      payload: {
+        id: apiResp.justification.id,
+        employeeId: apiResp.justification.employeeId,
+        attendanceId: params.attendanceId
+      }
     }));
+
+    return apiResp.justification;
+  },
+
+  /**
+   * Loads the authenticated employee's own justifications via /api/attendance/my-justifications.
+   */
+  async getMyJustifications(): Promise<any[]> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      return [];
+    }
+    const apiResp = await safeFetchJson<{ success: boolean; justifications: any[] }>(
+      "/api/attendance/my-justifications",
+      { method: "GET" }
+    );
+    return Array.isArray(apiResp?.justifications) ? apiResp.justifications : [];
+  },
+
+  /**
+   * Loads the authenticated employee's own paginated attendance history, justifications, rules, and cycles
+   * via server-authoritative /api/attendance/my-history.
+   */
+  async getMyAttendanceHistory(params: {
+    startDate?: string;
+    endDate?: string;
+    status?: string;
+    limit?: number;
+    cursor?: number;
+  } = {}): Promise<{
+    employeeLinked: boolean;
+    employeeId: string | null;
+    timezone: string;
+    rules: Record<string, any>;
+    records: AttendanceRecord[];
+    total: number;
+    hasMore: boolean;
+    nextCursor: number | null;
+    justifications: any[];
+    payrollCycles: any[];
+    shifts: any[];
+  }> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification Firebase requise pour consulter votre présence.");
+    }
+    const qs = new URLSearchParams();
+    if (params.startDate) qs.set("startDate", params.startDate);
+    if (params.endDate) qs.set("endDate", params.endDate);
+    if (params.status && params.status !== "ALL") qs.set("status", params.status);
+    if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+    if (typeof params.cursor === "number") qs.set("cursor", String(params.cursor));
+
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const apiResp = await safeFetchJson<any>(`/api/attendance/my-history${suffix}`, {
+      method: "GET"
+    });
+    if (!apiResp?.success) {
+      throw new Error(apiResp?.message || "Impossible de charger votre historique de présence.");
+    }
+    return {
+      employeeLinked: Boolean(apiResp.employeeLinked),
+      employeeId: apiResp.employeeId || null,
+      timezone: apiResp.timezone || "America/Port-au-Prince",
+      rules: apiResp.rules || {},
+      records: Array.isArray(apiResp.records) ? apiResp.records : [],
+      total: Number(apiResp.total || 0),
+      hasMore: Boolean(apiResp.hasMore),
+      nextCursor: typeof apiResp.nextCursor === "number" ? apiResp.nextCursor : null,
+      justifications: Array.isArray(apiResp.justifications) ? apiResp.justifications : [],
+      payrollCycles: Array.isArray(apiResp.payrollCycles) ? apiResp.payrollCycles : [],
+      shifts: Array.isArray(apiResp.shifts) ? apiResp.shifts : []
+    };
   },
   
   /**

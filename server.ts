@@ -53,6 +53,7 @@ import { FinancialAlertAdminService } from "./src/domains/analytics/services/Fin
 import { BadgeAdminService } from "./src/domains/staff/services/BadgeAdminService";
 import { PayrollReversalAdminService } from "./src/domains/payroll/services/PayrollReversalAdminService";
 import { PayrollSealingAdminService } from "./src/domains/payroll/services/PayrollSealingAdminService";
+import { WorkspaceOperationsAdminService } from "./src/domains/workspace/WorkspaceOperationsAdminService";
 import {
   authenticateToken,
   authenticateIdentityOnly,
@@ -2776,6 +2777,42 @@ export async function createApp() {
     return 400;
   };
 
+  const mapWorkspaceErrorToStatus = (code: string): number => {
+    if (
+      code === "EMPLOYEE_IMPERSONATION_FORBIDDEN" ||
+      code === "WORKSPACE_SALES_DISABLED" ||
+      code === "WORKSPACE_SERVICES_DISABLED" ||
+      code === "WORKSPACE_EXPENSE_CLAIMS_DISABLED" ||
+      code === "AUDITOR_READ_ONLY" ||
+      code === "FORBIDDEN_EXPENSE_CLAIM_ROLE" ||
+      code === "FORBIDDEN_CLAIM_OWNER" ||
+      code === "FORBIDDEN_VENDEUR_SERVICES_ACCESS" ||
+      code === "FORBIDDEN_TELLER_COMMERCIAL_ACCESS" ||
+      code === "FORBIDDEN_EMPLOYEE_CASH_ACCESS" ||
+      code === "OVERSIGHT_ROLE_OPERATIONAL_DENY" ||
+      code === "MISSING_OPERATIONAL_PROFILE" ||
+      code === "INVALID_OPERATIONAL_PROFILE" ||
+      code === "RETIRED_OPERATIONAL_PROFILE" ||
+      code === "FORBIDDEN_BARBER_ALIAS" ||
+      code === "FORBIDDEN_ROLE_PROFILE_COMBINATION" ||
+      code === "UNAUTHENTICATED_OR_MISSING_ROLE"
+    ) {
+      return 403;
+    }
+    if (code === "EXPENSE_CLAIM_NOT_FOUND") {
+      return 404;
+    }
+    if (
+      code === "PAYROLL_PERIOD_CLOSED" ||
+      code === "CLOSED_PAYROLL_HISTORY_IMMUTABLE" ||
+      code === "EXPENSE_CLAIM_ALREADY_POSTED" ||
+      code === "INVALID_EXPENSE_CLAIM_TRANSITION"
+    ) {
+      return 409;
+    }
+    return mapLedgerErrorToStatus(code);
+  };
+
   const resolveIdempotencyKey = (req: AuthenticatedRequest): string => {
     const headerKey = req.headers["x-idempotency-key"];
     if (typeof headerKey === "string" && headerKey.trim()) return headerKey.trim();
@@ -3346,7 +3383,7 @@ export async function createApp() {
 
   app.get("/api/staff/badges/employee/:employeeId", authenticateToken, async (req: AuthenticatedRequest, res) => {
     try {
-      const badge = await BadgeAdminService.getActiveBadgeByEmployee({
+      const badgeStatus = await BadgeAdminService.getBadgeStatusByEmployee({
         adminDb: getAdminFirestore(),
         actor: req.user,
         employeeId: req.params.employeeId,
@@ -3354,7 +3391,9 @@ export async function createApp() {
       });
       return res.status(200).json({
         success: true,
-        badge
+        badge: badgeStatus.badge,
+        latestBadge: badgeStatus.latestBadge,
+        effectiveStatus: badgeStatus.effectiveStatus
       });
     } catch (error: any) {
       const code = error?.code || "BADGE_LOOKUP_FAILED";
@@ -3364,6 +3403,33 @@ export async function createApp() {
         error: code,
         code,
         message: error?.message || "Failed to fetch active employee badge."
+      });
+    }
+  });
+
+  app.post("/api/staff/badges/verify", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await BadgeAdminService.verifyBadgePayload({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        badgeId: String(req.body?.badgeId || req.body?.badge_id || ""),
+        signature: String(req.body?.signature || ""),
+        businessId: typeof req.body?.businessId === "string" ? req.body.businessId : undefined,
+        qrPayload: typeof req.body?.qrPayload === "string" ? req.body.qrPayload : undefined
+      });
+      return res.status(result.valid ? 200 : 422).json({
+        success: result.valid,
+        ...result
+      });
+    } catch (error: any) {
+      const code = error?.code || "BADGE_VERIFICATION_FAILED";
+      const status = mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        valid: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to verify employee badge."
       });
     }
   });
@@ -3457,6 +3523,255 @@ export async function createApp() {
         error: code,
         code,
         message: error?.message || "Failed to reverse payroll cycle."
+      });
+    }
+  });
+
+  // =========================================================================
+  // WORKSPACE / VENTES & FINANCES + EXPENSE CLAIMS + TAX POLICY GOVERNANCE
+  // =========================================================================
+
+  app.get("/api/workspace/context", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId =
+        typeof req.query?.businessId === "string" ? req.query.businessId.trim() : undefined;
+      const result = await WorkspaceOperationsAdminService.getWorkspaceContext({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        businessId
+      });
+      return res.status(200).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "WORKSPACE_CONTEXT_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de charger le contexte de l'espace collaborateur."
+      });
+    }
+  });
+
+  app.get("/api/workspace/transactions", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId =
+        typeof req.query?.businessId === "string" ? req.query.businessId.trim() : undefined;
+      const result = await WorkspaceOperationsAdminService.getScopedWorkspaceTransactions({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        businessId
+      });
+      return res.status(200).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "WORKSPACE_TRANSACTIONS_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de récupérer vos opérations."
+      });
+    }
+  });
+
+  app.put("/api/workspace/settings", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await WorkspaceOperationsAdminService.updateWorkspaceSettings({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "WORKSPACE_SETTINGS_UPDATE_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de mettre à jour les paramètres de l'espace."
+      });
+    }
+  });
+
+  app.post("/api/workspace/sales", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await WorkspaceOperationsAdminService.createWorkspaceCommercialTransaction({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "WORKSPACE_SALE_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible d'enregistrer l'opération commerciale."
+      });
+    }
+  });
+
+  app.get("/api/workspace/expense-claims", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const businessId =
+        typeof req.query?.businessId === "string" ? req.query.businessId.trim() : undefined;
+      const result = await WorkspaceOperationsAdminService.getWorkspaceContext({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        businessId
+      });
+      return res.status(200).json({
+        success: true,
+        businessId: result.businessId,
+        expenseClaims: result.expenseClaims
+      });
+    } catch (error: any) {
+      const code = error?.code || "EXPENSE_CLAIMS_FETCH_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de charger les notes de frais."
+      });
+    }
+  });
+
+  app.post("/api/workspace/expense-claims", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await WorkspaceOperationsAdminService.createExpenseClaim({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(result.replayed ? 200 : 201).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "EXPENSE_CLAIM_CREATE_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de créer la note de frais."
+      });
+    }
+  });
+
+  app.post(
+    "/api/workspace/expense-claims/:claimId/submit",
+    authenticateToken,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await WorkspaceOperationsAdminService.submitExpenseClaim({
+          adminDb: getAdminFirestore(),
+          actor: req.user,
+          claimId: req.params.claimId,
+          idempotencyKey: resolveIdempotencyKey(req),
+          body: req.body || {}
+        });
+        return res.status(200).json({ success: true, ...result });
+      } catch (error: any) {
+        const code = error?.code || "EXPENSE_CLAIM_SUBMIT_FAILED";
+        return res.status(mapWorkspaceErrorToStatus(code)).json({
+          success: false,
+          error: code,
+          code,
+          message: error?.message || "Impossible de soumettre la note de frais."
+        });
+      }
+    }
+  );
+
+  app.post(
+    "/api/workspace/expense-claims/:claimId/decision",
+    authenticateToken,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await WorkspaceOperationsAdminService.decideExpenseClaim({
+          adminDb: getAdminFirestore(),
+          actor: req.user,
+          claimId: req.params.claimId,
+          idempotencyKey: resolveIdempotencyKey(req),
+          body: req.body || {}
+        });
+        return res.status(200).json({ success: true, ...result });
+      } catch (error: any) {
+        const code = error?.code || "EXPENSE_CLAIM_DECISION_FAILED";
+        return res.status(mapWorkspaceErrorToStatus(code)).json({
+          success: false,
+          error: code,
+          code,
+          message: error?.message || "Impossible de traiter la décision sur la note de frais."
+        });
+      }
+    }
+  );
+
+  app.post(
+    "/api/workspace/expense-claims/:claimId/post",
+    authenticateToken,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await WorkspaceOperationsAdminService.postExpenseClaimToLedger({
+          adminDb: getAdminFirestore(),
+          actor: req.user,
+          claimId: req.params.claimId,
+          idempotencyKey: resolveIdempotencyKey(req),
+          body: req.body || {}
+        });
+        return res.status(200).json({ success: true, ...result });
+      } catch (error: any) {
+        const code = error?.code || "EXPENSE_CLAIM_POST_FAILED";
+        return res.status(mapWorkspaceErrorToStatus(code)).json({
+          success: false,
+          error: code,
+          code,
+          message: error?.message || "Impossible de comptabiliser la note de frais."
+        });
+      }
+    }
+  );
+
+  app.get("/api/payroll/tax-policy", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const requestedBiz =
+        typeof req.query?.businessId === "string"
+          ? req.query.businessId.trim()
+          : req.user?.business_id || "";
+      const result = await WorkspaceOperationsAdminService.getPayrollTaxGovernance(
+        getAdminFirestore(),
+        requestedBiz,
+        req.user
+      );
+      return res.status(200).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "PAYROLL_TAX_POLICY_READ_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de charger la politique fiscale de paie."
+      });
+    }
+  });
+
+  app.put("/api/payroll/tax-policy", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await WorkspaceOperationsAdminService.updatePayrollTaxGovernance({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body: req.body || {}
+      });
+      return res.status(200).json({ success: true, ...result });
+    } catch (error: any) {
+      const code = error?.code || "PAYROLL_TAX_POLICY_UPDATE_FAILED";
+      return res.status(mapWorkspaceErrorToStatus(code)).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Impossible de mettre à jour la politique fiscale de paie."
       });
     }
   });

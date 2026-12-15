@@ -26,10 +26,190 @@ import {
   DEFAULT_BUSINESS_TIMEZONE,
   TenantAttendanceRulesConfig,
   computeManualOverrideMetrics,
+  getTodayInBusinessTimezone,
   isValidDateOnly,
+  parseTimeToMinutes,
   resolveBusinessTimezone,
   validateOverrideJustification
 } from "./manualOverrideCalculator";
+import {
+  AttendanceRulesExtended,
+  ShiftScheduleInput,
+  calculateCheckInMetrics,
+  calculateCheckOutMetrics,
+  evaluateAttendanceRecordForDisplay,
+  formatTimeInBusinessTimezone
+} from "./attendanceCalculator";
+import { verifyBadgeHmacSignature } from "../staff/services/BadgeAdminService";
+
+const STANDARD_CLOCK_TOLERANCE_MINUTES = 15;
+const OFFLINE_MAX_FUTURE_SKEW_SECONDS = 300; // 5 minutes
+const OFFLINE_MAX_WINDOW_SECONDS = 72 * 3600; // 72 hours
+const OFFLINE_SUPERVISOR_REVIEW_DRIFT_SECONDS = 15 * 60; // 15 minutes
+
+export interface AuthoritativeClockResolution {
+  effectiveIso: string;
+  effectiveDate: string;
+  effectiveTime: string;
+  serverReceivedAt: string;
+  offlineCaptured: boolean;
+  offlineEventId: string | null;
+  localCapturedAt: string | null;
+  clockDriftSeconds: number;
+  requiresSupervisorReview: boolean;
+  timezone: string;
+}
+
+export function resolveAuthoritativePunchTimestamp(params: {
+  timezone: string;
+  deviceDate?: string;
+  deviceTime?: string;
+  overrideTimestamp?: string | Date;
+  offlineCaptured?: boolean;
+  offlineEventId?: string;
+  localCapturedAt?: string;
+  serverNow?: Date;
+}): AuthoritativeClockResolution {
+  const safeTz = resolveBusinessTimezone(params.timezone);
+  const serverNow = params.serverNow ?? new Date();
+  const serverReceivedAt = serverNow.toISOString();
+  const serverDate = getTodayInBusinessTimezone(safeTz, serverNow);
+  const serverTime = formatTimeInBusinessTimezone(safeTz, serverNow);
+
+  // Explicit offline punch contract: requires offlineCaptured === true + offlineEventId + localCapturedAt
+  if (params.offlineCaptured === true) {
+    if (
+      params.overrideTimestamp !== undefined &&
+      params.overrideTimestamp !== null &&
+      String(params.overrideTimestamp).trim() !== ""
+    ) {
+      throw new FinopsException(
+        "TIMESTAMP_SPOOFING_REJECTED",
+        "overrideTimestamp is forbidden; use localCapturedAt with offlineCaptured=true."
+      );
+    }
+
+    const offlineEventId =
+      typeof params.offlineEventId === "string" ? params.offlineEventId.trim() : "";
+    const localCapturedRaw =
+      typeof params.localCapturedAt === "string" ? params.localCapturedAt.trim() : "";
+
+    if (!offlineEventId || !localCapturedRaw) {
+      throw new FinopsException(
+        "INVALID_OFFLINE_PAYLOAD",
+        "Un pointage hors-ligne exige offlineEventId et localCapturedAt (ISO 8601)."
+      );
+    }
+
+    const capturedDate = new Date(localCapturedRaw);
+    if (Number.isNaN(capturedDate.getTime())) {
+      throw new FinopsException(
+        "INVALID_OFFLINE_PAYLOAD",
+        "localCapturedAt est invalide (format ISO 8601 requis)."
+      );
+    }
+
+    const driftSeconds = Math.round((serverNow.getTime() - capturedDate.getTime()) / 1000);
+    if (driftSeconds < -OFFLINE_MAX_FUTURE_SKEW_SECONDS) {
+      throw new FinopsException(
+        "FUTURE_TIMESTAMP_REJECTED",
+        "Impossible d'enregistrer un pointage hors-ligne dans le futur."
+      );
+    }
+    if (driftSeconds > OFFLINE_MAX_WINDOW_SECONDS) {
+      throw new FinopsException(
+        "OFFLINE_WINDOW_EXCEEDED",
+        "Ce pointage hors-ligne dépasse la fenêtre maximale autorisée de 72 heures et nécessite une régularisation manager."
+      );
+    }
+
+    const effectiveDate = getTodayInBusinessTimezone(safeTz, capturedDate);
+    const effectiveTime = formatTimeInBusinessTimezone(safeTz, capturedDate);
+    const requiresSupervisorReview =
+      Math.abs(driftSeconds) > OFFLINE_SUPERVISOR_REVIEW_DRIFT_SECONDS;
+
+    return {
+      effectiveIso: capturedDate.toISOString(),
+      effectiveDate,
+      effectiveTime,
+      serverReceivedAt,
+      offlineCaptured: true,
+      offlineEventId,
+      localCapturedAt: capturedDate.toISOString(),
+      clockDriftSeconds: driftSeconds,
+      requiresSupervisorReview,
+      timezone: safeTz
+    };
+  }
+
+  // Standard online punch: strictly server-authoritative clock; reject spoofed timestamps/dates/times
+  if (
+    params.overrideTimestamp !== undefined &&
+    params.overrideTimestamp !== null &&
+    String(params.overrideTimestamp).trim() !== ""
+  ) {
+    throw new FinopsException(
+      "TIMESTAMP_SPOOFING_REJECTED",
+      "Les horodatages fournis par le client (overrideTimestamp) sont interdits sur les pointages standard."
+    );
+  }
+
+  if (typeof params.deviceDate === "string" && params.deviceDate.trim() !== "") {
+    const normalizedClientDate = toDateOnly(params.deviceDate.trim());
+    if (!isValidDateOnly(normalizedClientDate)) {
+      throw new FinopsException(
+        "INVALID_ATTENDANCE_DATE",
+        "Format de date client invalide (YYYY-MM-DD attendu)."
+      );
+    }
+    if (normalizedClientDate > serverDate) {
+      throw new FinopsException(
+        "FUTURE_TIMESTAMP_REJECTED",
+        "Une date de pointage future est interdite."
+      );
+    }
+    if (normalizedClientDate !== serverDate) {
+      throw new FinopsException(
+        "DATE_SPOOFING_REJECTED",
+        "La date fournie par l'appareil ne correspond pas à la date serveur autoritaire."
+      );
+    }
+  }
+
+  if (typeof params.deviceTime === "string" && params.deviceTime.trim() !== "") {
+    const clientMin = parseTimeToMinutes(params.deviceTime.trim());
+    const serverMin = parseTimeToMinutes(serverTime);
+    if (clientMin === null) {
+      throw new FinopsException(
+        "INVALID_TIME_FORMAT",
+        "Format d'heure client invalide (HH:mm:ss attendu)."
+      );
+    }
+    if (serverMin !== null) {
+      const rawDiff = Math.abs(clientMin - serverMin);
+      const circularDiff = Math.min(rawDiff, 1440 - rawDiff);
+      if (circularDiff > STANDARD_CLOCK_TOLERANCE_MINUTES) {
+        throw new FinopsException(
+          "TIME_SPOOFING_REJECTED",
+          "L'heure fournie par l'appareil s'écarte excessivement de l'horloge serveur autoritaire."
+        );
+      }
+    }
+  }
+
+  return {
+    effectiveIso: serverReceivedAt,
+    effectiveDate: serverDate,
+    effectiveTime: serverTime,
+    serverReceivedAt,
+    offlineCaptured: false,
+    offlineEventId: null,
+    localCapturedAt: null,
+    clockDriftSeconds: 0,
+    requiresSupervisorReview: false,
+    timezone: safeTz
+  };
+}
 
 export interface ServerAttendanceCheckInInput {
   employeeId: string;
@@ -53,6 +233,10 @@ export interface ServerAttendanceCheckInInput {
   badgePayload?: string | Record<string, unknown> | null;
   qrPayloadHash?: string;
   overrideTimestamp?: string | Date;
+  idempotencyKey?: string;
+  offlineCaptured?: boolean;
+  offlineEventId?: string;
+  localCapturedAt?: string;
 }
 
 export interface ServerAttendanceCheckOutInput {
@@ -75,6 +259,10 @@ export interface ServerAttendanceCheckOutInput {
   badgePayload?: string | Record<string, unknown> | null;
   qrPayloadHash?: string;
   overrideTimestamp?: string | Date;
+  idempotencyKey?: string;
+  offlineCaptured?: boolean;
+  offlineEventId?: string;
+  localCapturedAt?: string;
 }
 
 export interface ServerAttendanceOverrideInput {
@@ -774,9 +962,7 @@ export const ServerAttendanceService = {
 
     const matchesBadgeSignature = (doc: Record<string, any> | null, sig: string): boolean => {
       if (!doc || !sig) return false;
-      const storedSig = typeof doc.signature === "string" ? doc.signature.trim() : "";
-      const storedHash = typeof doc.tokenHash === "string" ? doc.tokenHash.trim() : "";
-      return (storedSig !== "" && storedSig === sig) || (storedHash !== "" && storedHash === sig);
+      return verifyBadgeHmacSignature(doc, sig);
     };
 
     // Check for ambiguous duplicate ACTIVE badges across employee_badges
@@ -1399,16 +1585,29 @@ export const ServerAttendanceService = {
       qrPayloadHash: input.qrPayloadHash
     });
 
-    const localNow = input.overrideTimestamp ? new Date(input.overrideTimestamp) : new Date();
-    const localIso = localNow.toISOString();
-    const dateStr = (input.deviceDate && toDateOnly(input.deviceDate)) || formatUtcDate(localNow);
-    const timeStr = input.deviceTime || formatUtcTime(localNow);
-    const tzStr = input.deviceTimezone || "UTC";
+    const { rules: tenantRules, timezone: businessTimezone } =
+      await this.loadTenantAttendanceRulesAndTimezone(adminDb, canonicalBusinessId);
+
+    const resolvedClock = resolveAuthoritativePunchTimestamp({
+      timezone: businessTimezone,
+      deviceDate: input.deviceDate,
+      deviceTime: input.deviceTime,
+      overrideTimestamp: input.overrideTimestamp,
+      offlineCaptured: input.offlineCaptured,
+      offlineEventId: input.offlineEventId,
+      localCapturedAt: input.localCapturedAt
+    });
+
+    const localIso = resolvedClock.effectiveIso;
+    const dateStr = resolvedClock.effectiveDate;
+    const timeStr = resolvedClock.effectiveTime;
+    const tzStr = resolvedClock.timezone;
     const infoStr = input.deviceInfo || "FINOPS-SERVER-API";
     const deviceId = input.deviceId || "KIOSK-API";
     const location = input.location || "Kiosk Terminal";
 
     let isUnplanned = false;
+    let matchedShift: ShiftScheduleInput | null = null;
     try {
       const shiftSnap = await adminDb
         .collection("shifts")
@@ -1417,12 +1616,41 @@ export const ServerAttendanceService = {
         .where("date", "==", dateStr)
         .limit(1)
         .get();
-      if (shiftSnap.empty) isUnplanned = true;
+      if (shiftSnap.empty) {
+        isUnplanned = true;
+      } else {
+        const sData = toRecordData(shiftSnap.docs[0]);
+        if (sData) {
+          matchedShift = {
+            id: sData.id,
+            name: sData.name || sData.title || sData.shiftName || null,
+            startTime: sData.startTime || sData.start_time || null,
+            endTime: sData.endTime || sData.end_time || null,
+            breakMinutes:
+              typeof sData.breakMinutes === "number" ? sData.breakMinutes : null,
+            unpaidBreakMinutes:
+              typeof sData.unpaidBreakMinutes === "number" ? sData.unpaidBreakMinutes : null,
+            plannedHours:
+              typeof sData.plannedHours === "number" ? sData.plannedHours : null
+          };
+        }
+      }
     } catch {
       isUnplanned = true;
     }
 
-    const idemHash = sanitizeIdempotencyKey((input as any).idempotencyKey);
+    const checkInMetrics = calculateCheckInMetrics({
+      date: dateStr,
+      checkInTime: timeStr,
+      shift: matchedShift,
+      rules: tenantRules as AttendanceRulesExtended,
+      explicitPlannedHours: isUnplanned && !matchedShift ? (tenantRules.standardHoursPerDay ?? 0) : undefined,
+      requiresSupervisorReview: resolvedClock.requiresSupervisorReview
+    });
+
+    const idemHash = sanitizeIdempotencyKey(
+      (input as any).idempotencyKey || resolvedClock.offlineEventId
+    );
     const idemDocId = idemHash ? `ci_${canonicalBusinessId}_${idemHash}` : null;
 
     const sessionId = `sess_${crypto.randomBytes(6).toString("hex")}`;
@@ -1471,6 +1699,17 @@ export const ServerAttendanceService = {
       status: "ACTIVE",
       totalMinutes: 0,
       overtimeMinutes: 0,
+      lateMinutes: checkInMetrics.lateMinutes,
+      scheduledStartTime: checkInMetrics.scheduledStartTime,
+      scheduledEndTime: checkInMetrics.scheduledEndTime,
+      shiftId: checkInMetrics.shiftId,
+      shiftName: checkInMetrics.shiftName,
+      offlineCaptured: resolvedClock.offlineCaptured,
+      offlineEventId: resolvedClock.offlineEventId,
+      localCapturedAt: resolvedClock.localCapturedAt,
+      serverReceivedAt: resolvedClock.serverReceivedAt,
+      clockDriftSeconds: resolvedClock.clockDriftSeconds,
+      requiresSupervisorReview: resolvedClock.requiresSupervisorReview,
       createdAt: localIso,
       unplanned: isUnplanned
     };
@@ -1485,19 +1724,40 @@ export const ServerAttendanceService = {
       branchId: canonicalBranchId,
       departmentId: target.departmentId || "DEPT_DEFAULT",
       date: dateStr,
-      checkIn: timeStr,
+      checkIn: checkInMetrics.checkIn,
       checkOut: null,
-      plannedHours: isUnplanned ? 0 : 8,
+      plannedHours: checkInMetrics.plannedHours,
       realHours: 0,
-      variance: isUnplanned ? 0 : -8,
-      status: "NORMAL",
+      actualHours: 0,
+      paidHours: 0,
+      breakMinutes: 0,
+      unpaidBreakMinutes: checkInMetrics.unpaidBreakMinutes,
+      lateMinutes: checkInMetrics.lateMinutes,
+      overtimeMinutes: 0,
+      earlyDepartureMinutes: 0,
+      variance: checkInMetrics.variance,
+      status: checkInMetrics.status,
+      isInProgress: true,
+      isIncomplete: false,
+      scheduledStartTime: checkInMetrics.scheduledStartTime,
+      scheduledEndTime: checkInMetrics.scheduledEndTime,
+      shiftId: checkInMetrics.shiftId,
+      shiftName: checkInMetrics.shiftName,
+      method,
+      timezone: tzStr,
       unplanned: isUnplanned,
+      offlineCaptured: resolvedClock.offlineCaptured,
+      offlineEventId: resolvedClock.offlineEventId,
+      localCapturedAt: resolvedClock.localCapturedAt,
+      serverReceivedAt: resolvedClock.serverReceivedAt,
+      clockDriftSeconds: resolvedClock.clockDriftSeconds,
+      requiresSupervisorReview: resolvedClock.requiresSupervisorReview,
       deviceId,
       deviceTimezone: tzStr,
       recordedBy: actor.uid,
       recordedByRole: decision.canonicalRole,
       actorId: actor.uid,
-      updatedAt: localIso
+      updatedAt: resolvedClock.serverReceivedAt
     };
 
     const statusDoc: Record<string, any> = {
@@ -1514,7 +1774,7 @@ export const ServerAttendanceService = {
       recordedBy: actor.uid,
       recordedByRole: decision.canonicalRole,
       actorId: actor.uid,
-      updatedAt: localIso
+      updatedAt: resolvedClock.serverReceivedAt
     };
 
     const eventDoc: Record<string, any> = {
@@ -1528,6 +1788,9 @@ export const ServerAttendanceService = {
       performedByRole: decision.canonicalRole,
       actorId: actor.uid,
       timestamp: localIso,
+      serverReceivedAt: resolvedClock.serverReceivedAt,
+      offlineCaptured: resolvedClock.offlineCaptured,
+      clockDriftSeconds: resolvedClock.clockDriftSeconds,
       previousState: null,
       newState: JSON.stringify({
         sessionId,
@@ -1536,7 +1799,9 @@ export const ServerAttendanceService = {
         branchId: canonicalBranchId,
         date: dateStr,
         checkIn: timeStr,
-        method
+        status: checkInMetrics.status,
+        method,
+        offlineCaptured: resolvedClock.offlineCaptured
       }),
       deviceInfo: infoStr,
       auditHash
@@ -1603,36 +1868,33 @@ export const ServerAttendanceService = {
 
       // 2. Atomic writes (including mandatory audit_logs inside transaction)
       if (stalePriorSessionRef && stalePriorSessionData && stalePriorSessionData.status === "ACTIVE") {
-        transaction.set(
-          stalePriorSessionRef,
-          {
-            status: "FLAGGED",
-            flaggedReason: "AUTO_FLAGGED_UNCLOSED_PRIOR_DAY_SESSION",
-            supersededBySessionId: sessionId,
-            flaggedAt: localIso,
-            updatedAt: localIso
-          },
-          { merge: true }
-        );
+        const flaggedPayload = {
+          status: "FLAGGED",
+          isIncomplete: true,
+          isInProgress: false,
+          realHours: 0,
+          actualHours: 0,
+          paidHours: 0,
+          variance: null,
+          autoFlagged: true,
+          unclosedPriorSession: true,
+          flaggedReason: "AUTO_FLAGGED_UNCLOSED_PRIOR_DAY_SESSION",
+          supersededBySessionId: sessionId,
+          flaggedAt: resolvedClock.serverReceivedAt,
+          updatedAt: resolvedClock.serverReceivedAt
+        };
+        transaction.set(stalePriorSessionRef, flaggedPayload, { merge: true });
         if (stalePriorLogRef && stalePriorLogData) {
-          transaction.set(
-            stalePriorLogRef,
-            {
-              autoFlagged: true,
-              unclosedPriorSession: true,
-              flaggedReason: "AUTO_FLAGGED_UNCLOSED_PRIOR_DAY_SESSION",
-              updatedAt: localIso
-            },
-            { merge: true }
-          );
+          transaction.set(stalePriorLogRef, flaggedPayload, { merge: true });
           transaction.set(
             adminDb.collection("attendance_records").doc(stalePriorSessionData.sessionId || stalePriorLogData.id),
-            {
-              autoFlagged: true,
-              unclosedPriorSession: true,
-              flaggedReason: "AUTO_FLAGGED_UNCLOSED_PRIOR_DAY_SESSION",
-              updatedAt: localIso
-            },
+            flaggedPayload,
+            { merge: true }
+          );
+        } else if (stalePriorSessionData.sessionId) {
+          transaction.set(
+            adminDb.collection("attendance_records").doc(stalePriorSessionData.sessionId),
+            flaggedPayload,
             { merge: true }
           );
         }
@@ -1646,7 +1908,7 @@ export const ServerAttendanceService = {
           branchId: canonicalBranchId,
           performedBy: actor.uid,
           actorId: actor.uid,
-          timestamp: localIso,
+          timestamp: resolvedClock.serverReceivedAt,
           previousState: JSON.stringify({ activeSessionId: existingStatus.activeSessionId, status: "ACTIVE" }),
           newState: JSON.stringify({ flaggedSessionId: existingStatus.activeSessionId, status: "FLAGGED", supersededBySessionId: sessionId }),
           deviceInfo: infoStr,
@@ -1801,11 +2063,24 @@ export const ServerAttendanceService = {
       qrPayloadHash: input.qrPayloadHash
     });
 
-    const localNow = input.overrideTimestamp ? new Date(input.overrideTimestamp) : new Date();
-    const localIso = localNow.toISOString();
-    const dateStrToday = (input.deviceDate && toDateOnly(input.deviceDate)) || formatUtcDate(localNow);
-    const timeStrToday = input.deviceTime || formatUtcTime(localNow);
-    const tzStr = input.deviceTimezone || "UTC";
+    const { rules: tenantRules, timezone: businessTimezone } =
+      await this.loadTenantAttendanceRulesAndTimezone(adminDb, canonicalBusinessId);
+
+    const resolvedClock = resolveAuthoritativePunchTimestamp({
+      timezone: businessTimezone,
+      deviceDate: input.deviceDate,
+      deviceTime: input.deviceTime,
+      overrideTimestamp: input.overrideTimestamp,
+      offlineCaptured: input.offlineCaptured,
+      offlineEventId: input.offlineEventId,
+      localCapturedAt: input.localCapturedAt
+    });
+
+    const localNow = new Date(resolvedClock.effectiveIso);
+    const localIso = resolvedClock.effectiveIso;
+    const dateStrToday = resolvedClock.effectiveDate;
+    const timeStrToday = resolvedClock.effectiveTime;
+    const tzStr = resolvedClock.timezone;
     const infoStr = input.deviceInfo || "FINOPS-SERVER-API";
     const deviceId = input.deviceId || preSessionData?.checkIn?.deviceId || "KIOSK-API";
 
@@ -1822,7 +2097,9 @@ export const ServerAttendanceService = {
           }
         : null;
 
-    const idemHash = sanitizeIdempotencyKey((input as any).idempotencyKey);
+    const idemHash = sanitizeIdempotencyKey(
+      (input as any).idempotencyKey || resolvedClock.offlineEventId
+    );
     const idemDocId = idemHash ? `co_${canonicalBusinessId}_${idemHash}` : null;
 
     let updatedSession: Record<string, any> | null = null;
@@ -1876,7 +2153,7 @@ export const ServerAttendanceService = {
         checkInTs = new Date(localNow.getTime() - 60000);
       }
 
-      if (input.overrideTimestamp && localNow.getTime() <= checkInTs.getTime()) {
+      if (resolvedClock.offlineCaptured && localNow.getTime() <= checkInTs.getTime()) {
         throw new FinopsException(
           "INVALID_CHECKOUT_TIME",
           "L'heure de sortie ne peut pas être antérieure ou égale à l'heure d'entrée."
@@ -1884,7 +2161,9 @@ export const ServerAttendanceService = {
       }
 
       const dateStr =
-        sessionData?.checkIn?.deviceDate || legacyData?.date || formatUtcDate(checkInTs);
+        sessionData?.checkIn?.deviceDate ||
+        legacyData?.date ||
+        getTodayInBusinessTimezone(tzStr, checkInTs);
 
       // Transactional payroll lock check (GAP-ATT-10)
       await this.verifyPayrollPeriodUnlockedInTransaction(
@@ -1894,12 +2173,50 @@ export const ServerAttendanceService = {
         dateStr
       );
 
-      const diffMs = Math.max(60000, localNow.getTime() - checkInTs.getTime());
-      const totalMinutes = Math.max(1, Math.round(diffMs / 60000));
-      const workedHours = Number((totalMinutes / 60).toFixed(2));
-      const plannedHours =
-        legacyData?.plannedHours !== undefined ? Number(legacyData.plannedHours) : 8;
-      const variance = Number((workedHours - plannedHours).toFixed(2));
+      const checkInTimeStr =
+        legacyData?.checkIn ||
+        sessionData?.checkIn?.deviceTime ||
+        formatTimeInBusinessTimezone(tzStr, checkInTs);
+
+      const explicitPlanned =
+        typeof legacyData?.plannedHours === "number" && Number.isFinite(legacyData.plannedHours)
+          ? legacyData.plannedHours
+          : undefined;
+
+      const shiftHint: ShiftScheduleInput | null =
+        legacyData?.scheduledStartTime || legacyData?.scheduledEndTime || legacyData?.shiftId
+          ? {
+              id: legacyData?.shiftId || sessionData?.shiftId || null,
+              name: legacyData?.shiftName || sessionData?.shiftName || null,
+              startTime: legacyData?.scheduledStartTime || sessionData?.scheduledStartTime || null,
+              endTime: legacyData?.scheduledEndTime || sessionData?.scheduledEndTime || null,
+              unpaidBreakMinutes:
+                typeof legacyData?.unpaidBreakMinutes === "number"
+                  ? legacyData.unpaidBreakMinutes
+                  : null,
+              plannedHours: explicitPlanned ?? null
+            }
+          : null;
+
+      const checkOutMetrics = calculateCheckOutMetrics({
+        date: dateStr,
+        checkInTime: checkInTimeStr,
+        checkOutTime: timeStrToday,
+        checkInIso: checkInTs.toISOString(),
+        checkOutIso: localIso,
+        shift: shiftHint,
+        rules: tenantRules as AttendanceRulesExtended,
+        explicitPlannedHours: explicitPlanned,
+        existingLateMinutes:
+          typeof legacyData?.lateMinutes === "number"
+            ? legacyData.lateMinutes
+            : typeof sessionData?.lateMinutes === "number"
+              ? sessionData.lateMinutes
+              : null,
+        requiresSupervisorReview:
+          resolvedClock.requiresSupervisorReview || Boolean(sessionData?.requiresSupervisorReview)
+      });
+
       const canonicalBranchId =
         decision.canonicalBranchId ||
         sessionData?.branchId ||
@@ -1922,7 +2239,7 @@ export const ServerAttendanceService = {
           deviceId,
           location: "Kiosk Terminal",
           deviceDate: dateStr,
-          deviceTime: legacyData?.checkIn || formatUtcTime(checkInTs),
+          deviceTime: checkInTimeStr,
           deviceTimezone: tzStr,
           deviceInfo: infoStr
         },
@@ -1935,9 +2252,23 @@ export const ServerAttendanceService = {
           deviceTimezone: tzStr,
           deviceInfo: infoStr
         },
-        status: "COMPLETED",
-        totalMinutes,
-        updatedAt: localIso
+        status: checkOutMetrics.isFlagged ? "FLAGGED" : "COMPLETED",
+        totalMinutes: checkOutMetrics.netMinutes,
+        grossMinutes: checkOutMetrics.grossMinutes,
+        breakMinutes: checkOutMetrics.breakMinutes,
+        lateMinutes: checkOutMetrics.lateMinutes,
+        overtimeMinutes: checkOutMetrics.overtimeMinutes,
+        earlyDepartureMinutes: checkOutMetrics.earlyDepartureMinutes,
+        isOvernightShift: checkOutMetrics.isOvernightShift,
+        flaggedReason: checkOutMetrics.flaggedReason,
+        offlineCaptured: resolvedClock.offlineCaptured || Boolean(sessionData?.offlineCaptured),
+        offlineEventId: resolvedClock.offlineEventId || sessionData?.offlineEventId || null,
+        localCapturedAt: resolvedClock.localCapturedAt || sessionData?.localCapturedAt || null,
+        serverReceivedAt: resolvedClock.serverReceivedAt,
+        clockDriftSeconds: resolvedClock.clockDriftSeconds,
+        requiresSupervisorReview:
+          resolvedClock.requiresSupervisorReview || Boolean(sessionData?.requiresSupervisorReview),
+        updatedAt: resolvedClock.serverReceivedAt
       };
 
       const updatedLegacy = {
@@ -1950,22 +2281,46 @@ export const ServerAttendanceService = {
         branchId: canonicalBranchId,
         departmentId: target.departmentId || legacyData?.departmentId || "DEPT_DEFAULT",
         date: dateStr,
-        checkIn:
-          legacyData?.checkIn ||
-          sessionData?.checkIn?.deviceTime ||
-          formatUtcTime(checkInTs),
-        checkOut: timeStrToday,
-        plannedHours,
-        realHours: workedHours,
-        variance,
-        status: "NORMAL",
+        checkIn: checkInTimeStr,
+        checkOut: checkOutMetrics.checkOut,
+        checkOutDate: checkOutMetrics.checkOutDate,
+        isOvernightShift: checkOutMetrics.isOvernightShift,
+        isIncomplete: checkOutMetrics.isIncomplete,
+        isInProgress: false,
+        plannedHours: checkOutMetrics.plannedHours,
+        grossHours: checkOutMetrics.grossHours,
+        realHours: checkOutMetrics.realHours,
+        actualHours: checkOutMetrics.actualHours,
+        paidHours: checkOutMetrics.paidHours,
+        breakMinutes: checkOutMetrics.breakMinutes,
+        unpaidBreakMinutes: checkOutMetrics.unpaidBreakMinutes,
+        lateMinutes: checkOutMetrics.lateMinutes,
+        overtimeMinutes: checkOutMetrics.overtimeMinutes,
+        earlyDepartureMinutes: checkOutMetrics.earlyDepartureMinutes,
+        variance: checkOutMetrics.variance,
+        status: checkOutMetrics.status,
+        autoFlagged: checkOutMetrics.isFlagged,
+        flaggedReason: checkOutMetrics.flaggedReason,
+        scheduledStartTime: legacyData?.scheduledStartTime || sessionData?.scheduledStartTime || null,
+        scheduledEndTime: legacyData?.scheduledEndTime || sessionData?.scheduledEndTime || null,
+        shiftId: legacyData?.shiftId || sessionData?.shiftId || null,
+        shiftName: legacyData?.shiftName || sessionData?.shiftName || null,
+        method,
+        timezone: tzStr,
         unplanned: Boolean(legacyData?.unplanned),
+        offlineCaptured: resolvedClock.offlineCaptured || Boolean(legacyData?.offlineCaptured),
+        offlineEventId: resolvedClock.offlineEventId || legacyData?.offlineEventId || null,
+        localCapturedAt: resolvedClock.localCapturedAt || legacyData?.localCapturedAt || null,
+        serverReceivedAt: resolvedClock.serverReceivedAt,
+        clockDriftSeconds: resolvedClock.clockDriftSeconds,
+        requiresSupervisorReview:
+          resolvedClock.requiresSupervisorReview || Boolean(legacyData?.requiresSupervisorReview),
         deviceId,
         deviceTimezone: tzStr,
         recordedBy: actor.uid,
         recordedByRole: decision.canonicalRole,
         actorId: actor.uid,
-        updatedAt: localIso
+        updatedAt: resolvedClock.serverReceivedAt
       };
 
       // GAP-ATT-11: Only clear activeSessionId if attendance_status still points to THIS sessionId
@@ -3999,5 +4354,546 @@ export const ServerAttendanceService = {
     });
 
     return { request: finalRequest };
+  },
+
+  /**
+   * GATE 12 — Employee-scoped justification submission (Admin SDK, server-authoritative).
+   * Enforces canonical employee identity, record ownership, tenant isolation, non-empty note,
+   * idempotency key, duplicate PENDING guard, and mandatory audit_logs entry.
+   */
+  async submitJustificationWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser,
+    input: {
+      attendanceId?: string;
+      note?: string;
+      idempotencyKey?: string;
+      businessId?: string;
+      business_id?: string;
+    }
+  ): Promise<{ justification: Record<string, any>; idempotentReplay?: boolean }> {
+    const actor = await this.resolveTrustedActor(adminDb, reqUser);
+    const canonicalRole = normalizeCanonicalAttendanceRole(actor.role);
+    if (!canonicalRole || canonicalRole === "AUDITOR" || canonicalRole === "GUEST" || canonicalRole === "UNASSIGNED") {
+      throw new FinopsException(
+        "FORBIDDEN_ATTENDANCE_ROLE",
+        `Role ${canonicalRole || "UNKNOWN"} is not permitted to submit attendance justifications.`
+      );
+    }
+
+    const attendanceId = typeof input?.attendanceId === "string" ? input.attendanceId.trim() : "";
+    if (!attendanceId) {
+      throw new FinopsException(
+        "INVALID_ATTENDANCE_ID",
+        "L'identifiant de la journée de pointage (attendanceId) est obligatoire."
+      );
+    }
+
+    const trimmedNote = typeof input?.note === "string" ? input.note.trim() : "";
+    if (trimmedNote.length < 3) {
+      throw new FinopsException(
+        "REASON_REQUIRED",
+        "Veuillez saisir un motif de justification d'au moins 3 caractères."
+      );
+    }
+    if (trimmedNote.length > 1000) {
+      throw new FinopsException(
+        "INVALID_JUSTIFICATION_NOTE",
+        "Le motif de justification ne peut pas dépasser 1000 caractères."
+      );
+    }
+
+    const canonicalBusinessId = actor.business_id;
+    if (!canonicalBusinessId) {
+      throw new FinopsException("MISSING_TENANT_CONTEXT", "Contexte entreprise manquant.");
+    }
+
+    const claimedBusinessId =
+      (typeof input?.businessId === "string" && input.businessId.trim()) ||
+      (typeof input?.business_id === "string" && input.business_id.trim()) ||
+      null;
+    if (claimedBusinessId && !actor.isSuperAdmin && claimedBusinessId !== canonicalBusinessId) {
+      throw new FinopsException(
+        "CROSS_TENANT_ATTENDANCE_DENIED",
+        "Tentative d'accès inter-entreprise refusée."
+      );
+    }
+
+    // Resolve attendance document from attendance_records or attendance_logs
+    const [recSnap, logSnap] = await Promise.all([
+      adminDb.collection("attendance_records").doc(attendanceId).get(),
+      adminDb.collection("attendance_logs").doc(attendanceId).get()
+    ]);
+    const attDoc = toRecordData(recSnap) || toRecordData(logSnap);
+    if (!attDoc) {
+      throw new FinopsException(
+        "ATTENDANCE_NOT_FOUND",
+        "Enregistrement de pointage introuvable."
+      );
+    }
+
+    const attBiz = extractCanonicalBusinessId(attDoc);
+    if (!attBiz || (!actor.isSuperAdmin && attBiz !== canonicalBusinessId)) {
+      throw new FinopsException(
+        "CROSS_TENANT_ATTENDANCE_DENIED",
+        "Ce pointage appartient à une autre entreprise."
+      );
+    }
+
+    const attEmpId = String(attDoc.employeeId || "").trim();
+    const attEmpUid = String(attDoc.employeeUid || attDoc.firebase_uid || "").trim();
+    const actorSelfIds = new Set(
+      [actor.uid, actor.employeeId].filter((v): v is string => typeof v === "string" && v.trim() !== "")
+    );
+    const isOwnerOfRecord =
+      (attEmpId && actorSelfIds.has(attEmpId)) ||
+      (attEmpUid && attEmpUid === actor.uid);
+
+    if (!isOwnerOfRecord) {
+      throw new FinopsException(
+        "SELF_ATTENDANCE_ONLY",
+        "Vous ne pouvez soumettre un justificatif que pour vos propres journées de pointage."
+      );
+    }
+
+    const effectiveEmployeeId = attEmpId || actor.employeeId || actor.uid;
+    const effectiveBranchId =
+      extractCanonicalBranchId(attDoc) || actor.branchId || "BRANCH_DEFAULT";
+    const attDate = typeof attDoc.date === "string" ? attDoc.date.trim() : "";
+
+    const idemHash = sanitizeIdempotencyKey(input?.idempotencyKey);
+    const idemDocId = idemHash ? `just_${attBiz}_${idemHash}` : null;
+    const nowIso = new Date().toISOString();
+    const justificationId = `just_${crypto.randomBytes(6).toString("hex")}`;
+
+    let createdJustification: Record<string, any> | null = null;
+    let idempotentResult: any = null;
+
+    await adminDb.runTransaction(async (transaction: any) => {
+      const idemRef = idemDocId ? adminDb.collection("attendance_idempotency").doc(idemDocId) : null;
+      const idemSnap = idemRef ? await transaction.get(idemRef) : null;
+      if (idemSnap?.exists) {
+        const stored = idemSnap.data();
+        if (stored?.employeeId !== effectiveEmployeeId || stored?.action !== "SUBMIT_JUSTIFICATION") {
+          throw new FinopsException(
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "Clé d'idempotence déjà utilisée pour une autre opération."
+          );
+        }
+        idempotentResult = stored.response;
+        return;
+      }
+
+      // Guard against duplicate PENDING justifications for the same attendance record
+      const existingPendingQuery = adminDb
+        .collection("attendance_justifications")
+        .where("business_id", "==", attBiz)
+        .where("attendanceId", "==", attendanceId)
+        .where("status", "==", "PENDING");
+      const existingPendingSnap = await transaction.get(existingPendingQuery);
+      if (!existingPendingSnap.empty) {
+        throw new FinopsException(
+          "DUPLICATE_PENDING_JUSTIFICATION",
+          "Un justificatif est déjà en attente de validation pour cette journée."
+        );
+      }
+
+      createdJustification = {
+        id: justificationId,
+        attendanceId,
+        employeeId: effectiveEmployeeId,
+        employeeUid: actor.uid,
+        employeeName: attDoc.employeeName || actor.displayName || actor.email || effectiveEmployeeId,
+        business_id: attBiz,
+        businessId: attBiz,
+        branchId: effectiveBranchId,
+        date: attDate,
+        note: trimmedNote,
+        status: "PENDING",
+        submittedBy: actor.uid,
+        submittedByRole: canonicalRole,
+        recordedBy: actor.uid,
+        actorId: actor.uid,
+        reviewedBy: null,
+        reviewedByRole: null,
+        reviewedAt: null,
+        reviewNote: null,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      transaction.set(
+        adminDb.collection("attendance_justifications").doc(justificationId),
+        createdJustification
+      );
+
+      this.recordAuditEventInTransaction(transaction, adminDb, {
+        businessId: attBiz,
+        actorId: actor.uid,
+        actorName: actor.displayName || actor.email || actor.uid,
+        actorRole: String(canonicalRole),
+        action: "ATTENDANCE_JUSTIFICATION_SUBMITTED",
+        targetEmployeeId: effectiveEmployeeId,
+        result: "SUCCESS",
+        details: `Justification ${justificationId} submitted for attendance ${attendanceId} (${attDate}).`,
+        metadata: { justificationId, attendanceId, date: attDate }
+      });
+
+      const responsePayload = { justification: createdJustification };
+      if (idemRef) {
+        transaction.set(idemRef, {
+          idempotencyKey: idemDocId,
+          action: "SUBMIT_JUSTIFICATION",
+          business_id: attBiz,
+          employeeId: effectiveEmployeeId,
+          actorId: actor.uid,
+          createdAt: nowIso,
+          response: responsePayload
+        });
+      }
+    });
+
+    if (idempotentResult) {
+      return { ...idempotentResult, idempotentReplay: true };
+    }
+    return { justification: createdJustification! };
+  },
+
+  /**
+   * GATE 12 — Employee-scoped justification list sorted newest-first.
+   */
+  async getMyJustificationsWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser
+  ): Promise<{ justifications: Record<string, any>[] }> {
+    const actor = await this.resolveTrustedActor(adminDb, reqUser);
+    const canonicalBusinessId = actor.business_id;
+    if (!canonicalBusinessId) {
+      return { justifications: [] };
+    }
+
+    const candidateEmpIds = Array.from(
+      new Set([actor.employeeId, actor.uid].filter((v): v is string => typeof v === "string" && v.trim() !== ""))
+    );
+
+    const byId = new Map<string, Record<string, any>>();
+    for (const empId of candidateEmpIds) {
+      try {
+        const snap = await adminDb
+          .collection("attendance_justifications")
+          .where("business_id", "==", canonicalBusinessId)
+          .where("employeeId", "==", empId)
+          .get();
+        snap.docs.forEach((doc) => {
+          const data = toRecordData(doc);
+          if (data) byId.set(doc.id, data);
+        });
+      } catch {
+        // Ignore query error for secondary alias
+      }
+    }
+
+    const justifications = Array.from(byId.values()).sort((a, b) => {
+      const ta = new Date(a.createdAt || a.updatedAt || 0).getTime();
+      const tb = new Date(b.createdAt || b.updatedAt || 0).getTime();
+      return tb - ta;
+    });
+
+    return { justifications };
+  },
+
+  /**
+   * GATE 12 — Manager/Owner justification review with strict RBAC, branch scope, and Maker-Checker enforcement.
+   */
+  async reviewJustificationWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser,
+    input: {
+      justificationId: string;
+      decision: "APPROVED" | "REJECTED";
+      reviewNote?: string;
+    }
+  ): Promise<{ justification: Record<string, any> }> {
+    const actor = await this.resolveTrustedActor(adminDb, reqUser);
+    const canonicalRole = normalizeCanonicalAttendanceRole(actor.role);
+    const allowedReviewRoles = new Set(["SUPER_ADMIN", "OWNER", "ADMIN", "OWNER_ADMIN", "MANAGER"]);
+    if (!canonicalRole || !allowedReviewRoles.has(canonicalRole)) {
+      throw new FinopsException(
+        "ADJUSTMENT_APPROVAL_FORBIDDEN",
+        `Role ${canonicalRole || "UNKNOWN"} cannot review attendance justifications.`
+      );
+    }
+
+    const justificationId = typeof input?.justificationId === "string" ? input.justificationId.trim() : "";
+    if (!justificationId) {
+      throw new FinopsException("INVALID_REQUEST_ID", "justificationId is required.");
+    }
+
+    const decision = String(input?.decision || "").trim().toUpperCase();
+    if (decision !== "APPROVED" && decision !== "REJECTED") {
+      throw new FinopsException("INVALID_STATUS", "decision must be APPROVED or REJECTED.");
+    }
+
+    const reviewNote = typeof input?.reviewNote === "string" ? input.reviewNote.trim() : "";
+    if (decision === "REJECTED" && reviewNote.length < 3) {
+      throw new FinopsException(
+        "REASON_REQUIRED",
+        "Un motif de refus (minimum 3 caractères) est obligatoire."
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedJustification: Record<string, any> | null = null;
+
+    await adminDb.runTransaction(async (transaction: any) => {
+      const justRef = adminDb.collection("attendance_justifications").doc(justificationId);
+      const justSnap = await transaction.get(justRef);
+      const existing = toRecordData(justSnap);
+      if (!existing) {
+        throw new FinopsException("ADJUSTMENT_NOT_FOUND", "Justificatif introuvable.");
+      }
+
+      const docBiz = extractCanonicalBusinessId(existing);
+      if (!docBiz || (!actor.isSuperAdmin && docBiz !== actor.business_id)) {
+        throw new FinopsException(
+          "CROSS_TENANT_ATTENDANCE_DENIED",
+          "Ce justificatif appartient à une autre entreprise."
+        );
+      }
+
+      if (canonicalRole === "MANAGER") {
+        const docBranch = extractCanonicalBranchId(existing);
+        const actorBranches = new Set([
+          ...(actor.branchId ? [actor.branchId] : []),
+          ...(actor.authorizedBranchIds || [])
+        ]);
+        if (docBranch && docBranch !== "BRANCH_DEFAULT" && !actorBranches.has(docBranch)) {
+          throw new FinopsException(
+            "BRANCH_SCOPE_VIOLATION",
+            "Manager cannot review a justification outside assigned branch."
+          );
+        }
+      }
+
+      // Strict Maker-Checker: submitter cannot approve/reject their own justification
+      if (
+        existing.submittedBy === actor.uid ||
+        existing.employeeUid === actor.uid ||
+        (actor.employeeId && existing.employeeId === actor.employeeId)
+      ) {
+        throw new FinopsException(
+          "MAKER_CHECKER_VIOLATION",
+          "Séparation des tâches (Maker-Checker) : vous ne pouvez pas valider votre propre justificatif."
+        );
+      }
+
+      if (String(existing.status || "").toUpperCase() !== "PENDING") {
+        throw new FinopsException(
+          "ADJUSTMENT_ALREADY_PROCESSED",
+          `Ce justificatif a déjà été traité (statut: ${existing.status}).`
+        );
+      }
+
+      updatedJustification = {
+        ...existing,
+        status: decision,
+        reviewedBy: actor.uid,
+        reviewedByName: actor.displayName || actor.email || actor.uid,
+        reviewedByRole: canonicalRole,
+        reviewedAt: nowIso,
+        reviewNote: reviewNote || null,
+        updatedAt: nowIso
+      };
+
+      transaction.set(justRef, updatedJustification, { merge: true });
+
+      this.recordAuditEventInTransaction(transaction, adminDb, {
+        businessId: docBiz,
+        actorId: actor.uid,
+        actorName: actor.displayName || actor.email || actor.uid,
+        actorRole: String(canonicalRole),
+        action: `ATTENDANCE_JUSTIFICATION_${decision}`,
+        targetEmployeeId: String(existing.employeeId || ""),
+        result: "SUCCESS",
+        details: `Justification ${justificationId} ${decision} by ${actor.uid}.`,
+        metadata: { justificationId, attendanceId: existing.attendanceId, decision }
+      });
+    });
+
+    return { justification: updatedJustification! };
+  },
+
+  /**
+   * GATE 12 — Employee-scoped paginated attendance history endpoint (/api/attendance/my-history).
+   * Guarantees strict self-isolation, merges attendance_records + attendance_logs cleanly,
+   * returns justifications, tenant rules, timezone, and payroll cycles for full period transparency.
+   */
+  async getMyAttendanceHistoryWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser,
+    params: {
+      startDate?: string;
+      endDate?: string;
+      status?: string;
+      limit?: number;
+      cursor?: number;
+    } = {}
+  ): Promise<{
+    employeeLinked: boolean;
+    employeeId: string | null;
+    timezone: string;
+    rules: TenantAttendanceRulesConfig;
+    records: Record<string, any>[];
+    total: number;
+    hasMore: boolean;
+    nextCursor: number | null;
+    justifications: Record<string, any>[];
+    payrollCycles: Record<string, any>[];
+    shifts: Record<string, any>[];
+  }> {
+    const actor = await this.resolveTrustedActor(adminDb, reqUser);
+    const canonicalBusinessId = actor.business_id;
+    if (!canonicalBusinessId) {
+      throw new FinopsException("MISSING_TENANT_CONTEXT", "Contexte entreprise introuvable.");
+    }
+
+    const { rules, timezone } = await this.loadTenantAttendanceRulesAndTimezone(
+      adminDb,
+      canonicalBusinessId
+    );
+    const todayStr = getTodayInBusinessTimezone(timezone);
+    const canonicalEmpId = actor.employeeId || null;
+    const candidateIds = Array.from(
+      new Set([canonicalEmpId, actor.uid].filter((v): v is string => typeof v === "string" && v.trim() !== ""))
+    );
+
+    const mergedById = new Map<string, Record<string, any>>();
+    const ingestSnapshot = (snap: any) => {
+      if (!snap?.docs) return;
+      for (const d of snap.docs) {
+        const data = toRecordData(d);
+        if (!data) continue;
+        const existing = mergedById.get(d.id);
+        if (!existing) {
+          mergedById.set(d.id, data);
+        } else {
+          const prevTs = new Date(existing.updatedAt || 0).getTime();
+          const nextTs = new Date(data.updatedAt || 0).getTime();
+          if (nextTs >= prevTs) {
+            mergedById.set(d.id, { ...existing, ...data });
+          }
+        }
+      }
+    };
+
+    for (const empId of candidateIds) {
+      const [recSnap, logSnap] = await Promise.all([
+        adminDb
+          .collection("attendance_records")
+          .where("business_id", "==", canonicalBusinessId)
+          .where("employeeId", "==", empId)
+          .get()
+          .catch(() => null),
+        adminDb
+          .collection("attendance_logs")
+          .where("business_id", "==", canonicalBusinessId)
+          .where("employeeId", "==", empId)
+          .get()
+          .catch(() => null)
+      ]);
+      ingestSnapshot(recSnap);
+      ingestSnapshot(logSnap);
+    }
+
+    const startDate = params.startDate && isValidDateOnly(params.startDate) ? params.startDate : null;
+    const endDate = params.endDate && isValidDateOnly(params.endDate) ? params.endDate : null;
+    const statusFilter =
+      typeof params.status === "string" && params.status.trim() && params.status.toUpperCase() !== "ALL"
+        ? params.status.trim().toUpperCase()
+        : null;
+
+    let allRecords: Array<Record<string, any>> = Array.from(mergedById.values())
+      .map((rec): Record<string, any> => {
+        const evalResult = evaluateAttendanceRecordForDisplay(rec, todayStr, rules as AttendanceRulesExtended);
+        return {
+          ...rec,
+          effectiveStatus: evalResult.effectiveStatus,
+          plannedHours: evalResult.plannedHours,
+          actualHours: evalResult.actualHours,
+          paidHours: evalResult.paidHours,
+          variance: evalResult.variance,
+          lateMinutes: evalResult.lateMinutes,
+          overtimeMinutes: evalResult.overtimeMinutes,
+          earlyDepartureMinutes: evalResult.earlyDepartureMinutes,
+          isInProgress: evalResult.isInProgress,
+          isIncomplete: evalResult.isIncomplete
+        };
+      })
+      .filter((rec) => {
+        const d = String(rec.date || "").slice(0, 10);
+        if (startDate && d < startDate) return false;
+        if (endDate && d > endDate) return false;
+        if (statusFilter && String(rec.effectiveStatus || rec.status || "").toUpperCase() !== statusFilter) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const dateCmp = String(b.date || "").localeCompare(String(a.date || ""));
+        if (dateCmp !== 0) return dateCmp;
+        return String(b.checkIn || "").localeCompare(String(a.checkIn || ""));
+      });
+
+    const total = allRecords.length;
+    const safeLimit = Math.min(Math.max(Number(params.limit) || 50, 1), 200);
+    const safeOffset = Math.max(Number(params.cursor) || 0, 0);
+    const pageRecords = allRecords.slice(safeOffset, safeOffset + safeLimit);
+    const hasMore = safeOffset + safeLimit < total;
+
+    const [{ justifications }, cyclesSnap, shiftsSnap] = await Promise.all([
+      this.getMyJustificationsWithAdmin(adminDb, reqUser),
+      adminDb
+        .collection("payroll_cycles")
+        .where("business_id", "==", canonicalBusinessId)
+        .get()
+        .catch(() => null),
+      canonicalEmpId
+        ? adminDb
+            .collection("shifts")
+            .where("business_id", "==", canonicalBusinessId)
+            .where("employeeId", "==", canonicalEmpId)
+            .get()
+            .catch(() => null)
+        : Promise.resolve(null)
+    ]);
+
+    const payrollCycles = (cyclesSnap?.docs || [])
+      .map((d: any) => toRecordData(d))
+      .filter((c: any): c is Record<string, any> => Boolean(c) && !c.deleted)
+      .map((c: any) => ({
+        id: c.id,
+        cycleName: c.cycleName || c.label || c.id,
+        startDate: c.startDate || c.start_date || "",
+        endDate: c.endDate || c.end_date || "",
+        status: c.status || "DRAFT"
+      }));
+
+    const shifts = (shiftsSnap?.docs || [])
+      .map((d: any) => toRecordData(d))
+      .filter((s: any): s is Record<string, any> => Boolean(s));
+
+    return {
+      employeeLinked: Boolean(canonicalEmpId),
+      employeeId: canonicalEmpId,
+      timezone,
+      rules,
+      records: pageRecords,
+      total,
+      hasMore,
+      nextCursor: hasMore ? safeOffset + safeLimit : null,
+      justifications,
+      payrollCycles,
+      shifts
+    };
   }
 };

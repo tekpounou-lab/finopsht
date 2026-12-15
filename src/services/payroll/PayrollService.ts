@@ -12,9 +12,15 @@ import * as firestoreSdk from "firebase/firestore";
 import { doc, setDoc, serverTimestamp, getDocs, query, collection, where } from "firebase/firestore";
 import { db } from "../../lib/firebase";
 import { AccountingEngine } from "../AccountingEngine";
+import { CommissionEngine } from "../CommissionEngine";
 import { FinopsException } from "../../modules/runtime/FinopsException";
 import { EmployeeReceivableService } from "./EmployeeReceivableService";
 import { PayrollLockService } from "./PayrollLockService";
+import {
+  AttendanceRulesExtended,
+  resolvePayrollAttendanceDay
+} from "../../domains/attendance/attendanceCalculator";
+import { getTodayInBusinessTimezone } from "../../domains/attendance/manualOverrideCalculator";
 
 function guardedLimit(count: number) {
   try {
@@ -31,6 +37,7 @@ export interface ProcessPayrollCycleOptions {
   payrollBonuses?: PayrollBonus[];
   payrollDeductions?: PayrollDeduction[];
   ledgerTransactions?: LedgerTransaction[];
+  employeeContracts?: any[];
   taxConfig?: BusinessTaxConfiguration;
   enableTaxes?: boolean;
   policies?: Record<string, any>;
@@ -147,39 +154,59 @@ export const PayrollService = {
       taxConfig = {
         ...taxConfig,
         enableTaxes: policies.enableTaxes,
+        onaEnabled: (policies as any).onaEnabled ?? (taxConfig as any)?.onaEnabled,
+        ofatmaEnabled: (policies as any).ofatmaEnabled ?? (taxConfig as any)?.ofatmaEnabled,
         cnssRateEmployee: policies.onaEmployeeRate ?? taxConfig?.cnssRateEmployee,
         cnssRateEmployer: policies.onaEmployerRate ?? taxConfig?.cnssRateEmployer,
         cnsRateEmployee: policies.ofatmaEmployeeRate ?? taxConfig?.cnsRateEmployee,
         cnsRateEmployer: policies.ofatmaEmployerRate ?? taxConfig?.cnsRateEmployer,
         survivalFloorHTG: policies.survivalFloorHTG ?? taxConfig?.survivalFloorHTG,
         currency: policies.currency || taxConfig?.currency || "HTG",
-      };
+      } as any;
     } else if (taxConfig) {
       taxConfig = {
         ...taxConfig,
         enableTaxes: policies.enableTaxes ?? taxConfig.enableTaxes,
+        onaEnabled: (taxConfig as any).onaEnabled ?? (policies as any).onaEnabled,
+        ofatmaEnabled: (taxConfig as any).ofatmaEnabled ?? (policies as any).ofatmaEnabled,
         cnssRateEmployee: taxConfig.cnssRateEmployee ?? policies.onaEmployeeRate,
         cnssRateEmployer: taxConfig.cnssRateEmployer ?? policies.onaEmployerRate,
         cnsRateEmployee: taxConfig.cnsRateEmployee ?? policies.ofatmaEmployeeRate,
         cnsRateEmployer: taxConfig.cnsRateEmployer ?? policies.ofatmaEmployerRate,
         survivalFloorHTG: taxConfig.survivalFloorHTG ?? policies.survivalFloorHTG,
         currency: taxConfig.currency || policies.currency || "HTG",
-      };
+      } as any;
     } else if (resolvedPolicy) {
       taxConfig = {
         enableTaxes: policies.enableTaxes,
+        onaEnabled: (policies as any).onaEnabled ?? true,
+        ofatmaEnabled: (policies as any).ofatmaEnabled ?? true,
         cnssRateEmployee: policies.onaEmployeeRate,
         cnssRateEmployer: policies.onaEmployerRate,
         cnsRateEmployee: policies.ofatmaEmployeeRate,
         cnsRateEmployer: policies.ofatmaEmployerRate,
         survivalFloorHTG: policies.survivalFloorHTG,
         currency: policies.currency || "HTG",
-      };
+      } as any;
+    } else if (policies && Object.keys(policies).length > 0) {
+      taxConfig = {
+        enableTaxes: policies.enableTaxes,
+        onaEnabled: (policies as any).onaEnabled,
+        ofatmaEnabled: (policies as any).ofatmaEnabled,
+        cnssRateEmployee: policies.onaEmployeeRate ?? policies.cnssRateEmployee,
+        cnssRateEmployer: policies.onaEmployerRate ?? policies.cnssRateEmployer,
+        cnsRateEmployee: policies.ofatmaEmployeeRate ?? policies.cnsRateEmployee,
+        cnsRateEmployer: policies.ofatmaEmployerRate ?? policies.cnsRateEmployer,
+        survivalFloorHTG: policies.survivalFloorHTG,
+        currency: policies.currency || "HTG",
+      } as any;
     }
     const rates = resolveTaxRatesForDate(taxConfig, cycle.startDate || new Date().toISOString());
+    const datedMasterEnabled = (rates as any).masterEnabled !== false;
     const isTaxesEnabled =
       (cycle as any).enableTaxes !== false &&
       options.enableTaxes !== false &&
+      datedMasterEnabled &&
       TaxPolicyEngine.isSocialTaxEnabled(policies) &&
       TaxPolicyEngine.isSocialTaxEnabled(taxConfig);
 
@@ -205,10 +232,43 @@ export const PayrollService = {
 
     if (attendanceRecords.length === 0 && businessId) {
       try {
-        const snap = await getDocs(query(collection(db, "attendance_records"), where("business_id", "==", businessId), ...guardedLimit(500)));
-        attendanceRecords = snap.docs.map((d) => ({ id: d.id, ...d.data() } as AttendanceRecord));
+        const mergedById = new Map<string, AttendanceRecord>();
+        const ingestDocs = (docs: any[]) => {
+          for (const d of docs) {
+            const raw = { id: d.id, ...d.data() } as AttendanceRecord;
+            const dateStr = String(raw.date || "").slice(0, 10);
+            if (cycle.startDate && dateStr && dateStr < cycle.startDate) continue;
+            if (cycle.endDate && dateStr && dateStr > cycle.endDate) continue;
+            const prev = mergedById.get(d.id);
+            if (!prev) {
+              mergedById.set(d.id, raw);
+            } else {
+              const prevTs = new Date(prev.updatedAt || 0).getTime();
+              const nextTs = new Date(raw.updatedAt || 0).getTime();
+              if (nextTs >= prevTs) {
+                mergedById.set(d.id, { ...prev, ...raw });
+              }
+            }
+          }
+        };
+
+        const dateConstraints = [
+          where("business_id", "==", businessId),
+          ...(cycle.startDate ? [where("date", ">=", cycle.startDate)] : []),
+          ...(cycle.endDate ? [where("date", "<=", cycle.endDate)] : [])
+        ];
+
+        const [recSnap, logSnap] = await Promise.all([
+          getDocs(query(collection(db, "attendance_records"), ...dateConstraints)).catch(() =>
+            getDocs(query(collection(db, "attendance_records"), where("business_id", "==", businessId)))
+          ),
+          getDocs(query(collection(db, "attendance_logs"), ...dateConstraints)).catch(() => null)
+        ]);
+        if (recSnap?.docs) ingestDocs(recSnap.docs);
+        if (logSnap?.docs) ingestDocs(logSnap.docs);
+        attendanceRecords = Array.from(mergedById.values());
       } catch (err) {
-        console.warn("[Payroll] Could not fetch attendance_records:", err);
+        console.warn("[Payroll] Could not fetch attendance records/logs:", err);
       }
     }
 
@@ -278,28 +338,51 @@ export const PayrollService = {
             (!cycle.endDate || !att.date || att.date <= cycle.endDate)
         );
 
+        const todayStrForPayroll = getTodayInBusinessTimezone(policies?.timezone);
+        const attendanceRulesForPayroll: AttendanceRulesExtended = {
+          timezone: policies?.timezone,
+          standardHoursPerDay: policies?.standardHoursPerDay,
+          excusedPaid: Boolean(policies?.excusedPaid)
+        };
         const hasAttendanceRecord = empAtt.length > 0;
         const hasWorkedDaysOrPointage = empAtt.some((att) => {
-          const h = att.realHours || (att as any).workedHours || (att as any).hours || att.plannedHours || 0;
-          const statusUpper = (att.status || "").toUpperCase();
-          const isValidStatus = statusUpper !== "ABSENT" && statusUpper !== "UNEXCUSED";
-          return h > 0 || isValidStatus;
+          const resolved = resolvePayrollAttendanceDay(att, todayStrForPayroll, attendanceRulesForPayroll);
+          return resolved.paidHours > 0 || resolved.workedHours > 0 || resolved.isExcusedPaid;
         });
 
         const hasExplicitHours = typeof (emp as any).workedHours === "number" && (emp as any).workedHours > 0;
         const isHourly = (emp as any).paymentModel === "HOURLY" || (emp as any).pay_regime === "HOURLY";
 
-        const hasSalesActivity = ledgerTransactions.some(
-          (tx) =>
+        const hasSalesActivity = ledgerTransactions.some((tx) => {
+          const st = String(tx.status || "").toUpperCase();
+          if (
+            st === "REVERSED" ||
+            st === "CANCELLED" ||
+            st === "CANCELED" ||
+            st === "VOID" ||
+            st === "PENDING" ||
+            st === "REJECTED" ||
+            st === "DRAFT"
+          ) {
+            return false;
+          }
+          const catU = String((tx as any).category || "").toUpperCase();
+          return (
             (tx.employeeId === emp.id || (tx as any).employee_id === emp.id) &&
-            (tx.type === "INCOME" || (tx as any).category === "SALE") &&
+            (tx.type === "INCOME" ||
+              catU === "SALE" ||
+              catU === "SALES" ||
+              catU === "SERVICE" ||
+              catU === "SERVICES" ||
+              catU === "REVENUE") &&
             (!cycle.startDate || !tx.date || tx.date >= cycle.startDate) &&
             (!cycle.endDate || !tx.date || tx.date <= cycle.endDate)
-        );
+          );
+        });
 
         if (hasAttendanceRecord) {
-          if (!hasWorkedDaysOrPointage && !hasExplicitHours && isHourly) {
-            console.debug(`[Payroll] Hourly employee ${emp.id} (${emp.name}) has 0 worked days/pointages in period. Excluded.`);
+          if (!hasWorkedDaysOrPointage && !hasExplicitHours && !hasSalesActivity) {
+            console.debug(`[Payroll] Employee ${emp.id} (${emp.name}) has explicit absent/zero-hour attendance and 0 worked days in period. Excluded.`);
             return false;
           }
           return true;
@@ -376,25 +459,49 @@ export const PayrollService = {
       let tardinessMinutes = 0;
       let unexcusedAbsenceDays = 0;
 
+      const todayStrForPayroll = getTodayInBusinessTimezone(policies?.timezone);
+      const attendanceRulesForPayroll: AttendanceRulesExtended = {
+        timezone: policies?.timezone,
+        standardHoursPerDay: policies?.standardHoursPerDay,
+        excusedPaid: Boolean(policies?.excusedPaid)
+      };
+
       if (empAttendance.length > 0) {
         empAttendance.forEach((att) => {
           const attAny = att as any;
-          const h = (typeof att.realHours === "number" && !isNaN(att.realHours) && att.realHours > 0)
-            ? att.realHours
-            : (typeof attAny.workedHours === "number" && !isNaN(attAny.workedHours) && attAny.workedHours > 0)
-            ? attAny.workedHours
-            : (typeof attAny.hours === "number" && !isNaN(attAny.hours) && attAny.hours > 0)
-            ? attAny.hours
-            : (typeof attAny.totalMinutes === "number" && attAny.totalMinutes > 0)
-            ? attAny.totalMinutes / 60
-            : (att.status !== "ABSENT" ? (att.plannedHours || 8) : 0);
+          // Normalize legacy workedHours / hours / totalMinutes aliases onto actualHours without inventing 8h
+          const normalizedAtt =
+            typeof att.realHours === "number" || typeof att.actualHours === "number"
+              ? att
+              : {
+                  ...att,
+                  realHours:
+                    typeof attAny.workedHours === "number" && Number.isFinite(attAny.workedHours)
+                      ? attAny.workedHours
+                      : typeof attAny.hours === "number" && Number.isFinite(attAny.hours)
+                        ? attAny.hours
+                        : typeof attAny.totalMinutes === "number" && Number.isFinite(attAny.totalMinutes)
+                          ? attAny.totalMinutes / 60
+                          : 0
+                };
 
-          totalWorkedHours += h;
+          const resolved = resolvePayrollAttendanceDay(
+            normalizedAtt,
+            todayStrForPayroll,
+            attendanceRulesForPayroll
+          );
 
-          if (att.status === "LATE") {
-            tardinessMinutes += Math.abs(att.variance && att.variance < 0 ? att.variance * 60 : 15);
+          totalWorkedHours += resolved.paidHours;
+          if (resolved.lateMinutes > 0) {
+            tardinessMinutes += resolved.lateMinutes;
+          } else if (resolved.effectiveStatus === "LATE" || String(att.status || "").toUpperCase() === "LATE") {
+            if (typeof attAny.tardinessMinutes === "number" && attAny.tardinessMinutes > 0) {
+              tardinessMinutes += Math.round(attAny.tardinessMinutes);
+            } else if (typeof att.variance === "number" && att.variance < 0) {
+              tardinessMinutes += Math.round(Math.abs(att.variance) * 60);
+            }
           }
-          if (att.status === "ABSENT") {
+          if (resolved.isUnjustifiedAbsence) {
             unexcusedAbsenceDays += 1;
           }
         });
@@ -468,25 +575,59 @@ export const PayrollService = {
         `absenceDeduction=${absenceHoursDeduction} HTG, tardinessPenalty=${tardinessPenalty} HTG, totalPenalties=${totalPenalties} HTG`
       );
 
-      // 5. Commissions: Applied on GL sales for the period using employee RH rate
+      // 5. Commissions: Applied on GL sales for the period using historical CommissionEngine rates + currency isolation
       // DEF-9B-08: If no commission rate is defined in contract or policies, rate is strictly 0.00 (NO SYNTHETIC 5% FALLBACK).
+      const cycleCurrency = String((cycle as any).currency || policies.currency || "HTG").trim().toUpperCase();
       let commissions = 0;
       let totalSales = 0;
-      const commissionRate =
-        emp.commission_rate ??
-        (emp as any).commissionRate ??
-        (emp as any).commission_percent ??
-        policies.commissions?.defaultSalesRate ??
-        policies.defaultCommissionRate ??
-        0;
+      const defaultEmpCommissionRate = CommissionEngine.resolveCommissionRate(
+        emp,
+        undefined,
+        cycle.endDate || cycle.startDate || undefined,
+        policies.commissions?.defaultSalesRate ?? policies.defaultCommissionRate ?? 0
+      );
 
-      const empSalesTxs = ledgerTransactions.filter(
-        (tx) =>
-          (tx.employeeId === emp.id || tx.employee_id === emp.id || (tx as any).createdBy === emp.id) &&
-          (tx.type === "INCOME" || (tx as any).category === "SALE" || (tx as any).category === "REVENUE") &&
+      const empSalesTxs = ledgerTransactions.filter((tx) => {
+        const st = String(tx.status || "").toUpperCase();
+        if (
+          st === "REVERSED" ||
+          st === "CANCELLED" ||
+          st === "CANCELED" ||
+          st === "VOID" ||
+          st === "PENDING" ||
+          st === "REJECTED" ||
+          st === "DRAFT"
+        ) {
+          return false;
+        }
+        const txCur = String((tx as any).currency || "HTG").trim().toUpperCase();
+        if (txCur !== cycleCurrency) {
+          return false;
+        }
+        const typeU = String(tx.type || "").toUpperCase();
+        const catU = String((tx as any).category || "").toUpperCase();
+        const isCommercialSale =
+          typeU === "INCOME" ||
+          typeU === "SALES" ||
+          typeU === "REVENUE" ||
+          catU === "SALE" ||
+          catU === "SALES" ||
+          catU === "SERVICE" ||
+          catU === "SERVICES" ||
+          catU === "REVENUE" ||
+          catU === "VENTES" ||
+          catU === "RETAIL_SALES";
+
+        return (
+          (tx.employeeId === emp.id ||
+            tx.employee_id === emp.id ||
+            (tx as any).employeeUid === emp.firebase_uid ||
+            (tx as any).createdBy === emp.id) &&
+          isCommercialSale &&
           (!cycle.startDate || tx.date >= cycle.startDate) &&
           (!cycle.endDate || tx.date <= cycle.endDate)
-      );
+        );
+      });
       totalSales = empSalesTxs.reduce(
         (acc, tx) => acc + (tx.amount || (tx.amount_cents ? tx.amount_cents / 100 : 0)),
         0
@@ -498,17 +639,49 @@ export const PayrollService = {
       }
 
       if (paymentModel === "COMMISSION" || paymentModel === "HYBRID") {
-        commissions = Math.round(totalSales * commissionRate * 100) / 100;
+        if (empSalesTxs.length > 0) {
+          let rawComm = 0;
+          for (const tx of empSalesTxs) {
+            const txAmt = tx.amount || (tx.amount_cents ? tx.amount_cents / 100 : 0);
+            const explicitComm =
+              (tx as any).commission_amount ??
+              (tx as any).commission ??
+              (tx as any).metadata?.commissionSnapshot?.commissionAmount;
+            if (explicitComm !== undefined && explicitComm !== null && Number.isFinite(Number(explicitComm))) {
+              rawComm += Number(explicitComm);
+            } else {
+              const txDate = String(tx.date || cycle.startDate || "").substring(0, 10) || undefined;
+              const matchedEmpContract = Array.isArray(options.employeeContracts)
+                ? options.employeeContracts.find(
+                    (c: any) =>
+                      (c.employeeId === emp.id || c.employee_id === emp.id) &&
+                      !["terminated", "expired", "cancelled", "archived"].includes(String(c.status || "").toLowerCase())
+                  )
+                : undefined;
+              const txRate = CommissionEngine.resolveCommissionRate(
+                emp,
+                matchedEmpContract,
+                txDate,
+                policies.commissions?.defaultSalesRate ?? policies.defaultCommissionRate ?? 0
+              );
+              rawComm += txAmt * (txRate ?? 0);
+            }
+          }
+          commissions = Math.round(rawComm * 100) / 100;
+        } else {
+          commissions = Math.round(totalSales * defaultEmpCommissionRate * 100) / 100;
+        }
         if (commissions === 0 && (emp as any).commissions) {
           commissions = Number((emp as any).commissions) || 0;
         }
 
         console.debug(
           `[Payroll Forensics] Step 3 - Commissions for ${emp.id}: ` +
-          `sales=${totalSales} HTG, rate=${commissionRate} (${Math.round(commissionRate * 100)}%), ` +
-          `commission=${commissions} HTG`
+          `sales=${totalSales} ${cycleCurrency}, rate=${defaultEmpCommissionRate} (${Math.round(defaultEmpCommissionRate * 100)}%), ` +
+          `commission=${commissions} ${cycleCurrency}`
         );
       }
+      const commissionRate = defaultEmpCommissionRate;
 
       // 6. Bonuses / Primes according to policies
       const empBonuses = payrollBonuses.filter(
@@ -595,9 +768,23 @@ export const PayrollService = {
       grossPay = Math.max(0, Math.round(grossPay * 100) / 100);
 
       // 9. Taxes & Dual-Side Contributions (ONA/OFATMA + Insurances/Contributions)
+      const hasDatedHistory = Array.isArray((taxConfig as any)?.history) && (taxConfig as any).history.length > 0;
+      const effectiveTaxConfigForCycle = hasDatedHistory
+        ? {
+            ...taxConfig,
+            ...policies,
+            cnssRateEmployee: rates.cnssRateEmployee,
+            cnssRateEmployer: rates.cnssRateEmployer,
+            cnsRateEmployee: rates.cnsRateEmployee,
+            cnsRateEmployer: rates.cnsRateEmployer,
+            onaEnabled: (rates as any).onaEnabled,
+            ofatmaEnabled: (rates as any).ofatmaEnabled,
+            enableTaxes: isTaxesEnabled,
+          }
+        : { ...taxConfig, ...policies };
       const applyTaxes = isTaxesEnabled && !(emp as any).taxExempt && (paymentModel !== "COMMISSION" || Boolean(policies.applyTaxesToCommission));
       const dualResult = applyTaxes
-        ? TaxPolicyEngine.calculateDualSideContributions(grossPay, { ...taxConfig, ...policies }, quinzaineBase)
+        ? TaxPolicyEngine.calculateDualSideContributions(grossPay, effectiveTaxConfigForCycle, quinzaineBase)
         : {
             isTaxesEnabled: false,
             grossPay,
@@ -691,6 +878,13 @@ export const PayrollService = {
         employerPayrollCostTotal: employerPayrollCost,
         additionalContributions: dualResult.additionalContributions,
         enableTaxes: isTaxesEnabled,
+        onaEnabled: applyTaxes && Boolean((rates as any).onaEnabled ?? TaxPolicyEngine.isOnaEnabled(effectiveTaxConfigForCycle)),
+        ofatmaEnabled: applyTaxes && Boolean((rates as any).ofatmaEnabled ?? TaxPolicyEngine.isOfatmaEnabled(effectiveTaxConfigForCycle)),
+        onaEmployeeRate: rates.cnssRateEmployee,
+        onaEmployerRate: rates.cnssRateEmployer,
+        ofatmaEmployeeRate: rates.cnsRateEmployee,
+        ofatmaEmployerRate: rates.cnsRateEmployer,
+        currency: cycleCurrency,
         debts_deduction_cents: Math.round(totalAdvancesDeducted * 100),
         advancesTreated: totalAdvancesDeducted,
         advances: totalAdvancesDeducted,
@@ -1161,4 +1355,132 @@ export const PayrollService = {
     console.debug(`[Payroll] Sealed cycle ${cycle.id} reversed successfully -> new draft ${reversalCycleId}`);
     return { reversalCycle, reversalRecords, recoveryProposals };
   },
+
+  /**
+   * GATE 12 — Deterministic Pre-Payroll Attendance Integrity Audit.
+   * Detects incomplete sessions, flagged sessions, pending offline reviews, and
+   * discrepancies between attendance_records and attendance_logs without mutating any locked cycle.
+   */
+  auditAttendanceForCycle(params: {
+    cycle: Pick<PayrollCycle, "id" | "startDate" | "endDate" | "status">;
+    attendanceRecords: AttendanceRecord[];
+    attendanceLogs?: AttendanceRecord[];
+    rules?: AttendanceRulesExtended | null;
+    todayDateStr?: string;
+  }): {
+    cycleId: string;
+    isCycleLocked: boolean;
+    hasBlockingAnomalies: boolean;
+    incompleteSessions: Array<{ id: string; employeeId: string; date: string; reason: string }>;
+    flaggedSessions: Array<{ id: string; employeeId: string; date: string; reason: string }>;
+    pendingReviewSessions: Array<{ id: string; employeeId: string; date: string; reason: string }>;
+    openInProgressSessions: Array<{ id: string; employeeId: string; date: string; reason: string }>;
+    sourceDiscrepancies: Array<{ id: string; employeeId: string; date: string; field: string; recordValue: any; logValue: any }>;
+    summary: {
+      totalEvaluated: number;
+      blockingCount: number;
+      discrepancyCount: number;
+    };
+  } {
+    const { cycle, attendanceRecords, attendanceLogs = [], rules } = params;
+    const todayStr = params.todayDateStr || getTodayInBusinessTimezone(rules?.timezone);
+    const cycleStatus = String(cycle.status || "").toUpperCase();
+    const isCycleLocked =
+      cycleStatus === "LOCKED" || cycleStatus === "SEALED" || cycleStatus === "PAID";
+
+    const inRange = (r: AttendanceRecord) => {
+      const d = String(r.date || "").slice(0, 10);
+      if (cycle.startDate && d && d < cycle.startDate) return false;
+      if (cycle.endDate && d && d > cycle.endDate) return false;
+      return true;
+    };
+
+    const scopedRecords = (attendanceRecords || []).filter(inRange);
+    const scopedLogs = (attendanceLogs || []).filter(inRange);
+
+    const incompleteSessions: Array<{ id: string; employeeId: string; date: string; reason: string }> = [];
+    const flaggedSessions: Array<{ id: string; employeeId: string; date: string; reason: string }> = [];
+    const pendingReviewSessions: Array<{ id: string; employeeId: string; date: string; reason: string }> = [];
+    const openInProgressSessions: Array<{ id: string; employeeId: string; date: string; reason: string }> = [];
+
+    for (const rec of scopedRecords) {
+      const resolved = resolvePayrollAttendanceDay(rec, todayStr, rules);
+      if (!resolved.hasBlockingAnomaly) continue;
+      const item = {
+        id: rec.id,
+        employeeId: rec.employeeId,
+        date: rec.date,
+        reason: resolved.anomalyReason || "ATTENDANCE_ANOMALY"
+      };
+      if (resolved.effectiveStatus === "FLAGGED") {
+        flaggedSessions.push(item);
+      } else if (resolved.effectiveStatus === "INCOMPLETE") {
+        incompleteSessions.push(item);
+      } else if (resolved.effectiveStatus === "PENDING_REVIEW") {
+        pendingReviewSessions.push(item);
+      } else if (resolved.effectiveStatus === "IN_PROGRESS") {
+        openInProgressSessions.push(item);
+      }
+    }
+
+    const sourceDiscrepancies: Array<{
+      id: string;
+      employeeId: string;
+      date: string;
+      field: string;
+      recordValue: any;
+      logValue: any;
+    }> = [];
+
+    if (scopedLogs.length > 0) {
+      const recMap = new Map(scopedRecords.map((r) => [r.id, r]));
+      const logMap = new Map(scopedLogs.map((l) => [l.id, l]));
+      for (const [id, rec] of recMap.entries()) {
+        const log = logMap.get(id);
+        if (!log) continue;
+        if (String(rec.status || "") !== String(log.status || "")) {
+          sourceDiscrepancies.push({
+            id,
+            employeeId: rec.employeeId,
+            date: rec.date,
+            field: "status",
+            recordValue: rec.status,
+            logValue: log.status
+          });
+        }
+        if (Math.abs(Number(rec.realHours || 0) - Number(log.realHours || 0)) > 0.01) {
+          sourceDiscrepancies.push({
+            id,
+            employeeId: rec.employeeId,
+            date: rec.date,
+            field: "realHours",
+            recordValue: rec.realHours,
+            logValue: log.realHours
+          });
+        }
+      }
+    }
+
+    const blockingCount =
+      incompleteSessions.length +
+      flaggedSessions.length +
+      pendingReviewSessions.length +
+      openInProgressSessions.length;
+
+    return {
+      cycleId: cycle.id,
+      isCycleLocked,
+      hasBlockingAnomalies: blockingCount > 0 || sourceDiscrepancies.length > 0,
+      incompleteSessions,
+      flaggedSessions,
+      pendingReviewSessions,
+      openInProgressSessions,
+      sourceDiscrepancies,
+      summary: {
+        totalEvaluated: scopedRecords.length,
+        blockingCount,
+        discrepancyCount: sourceDiscrepancies.length
+      }
+    };
+  }
 };

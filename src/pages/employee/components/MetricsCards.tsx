@@ -10,6 +10,26 @@ interface MetricsCardsProps {
   tw: any;
 }
 
+const parseTimestampMs = (raw: any): number => {
+  if (!raw) return 0;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw?.toDate === "function") return raw.toDate().getTime();
+  if (typeof raw?.seconds === "number") return raw.seconds * 1000;
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const pickFiniteNumber = (...candidates: any[]): number | undefined => {
+  for (const val of candidates) {
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (typeof val === "string" && val.trim() !== "") {
+      const n = Number(val);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return undefined;
+};
+
 export const MetricsCards: React.FC<MetricsCardsProps> = ({
   employee,
   scorecard,
@@ -17,16 +37,95 @@ export const MetricsCards: React.FC<MetricsCardsProps> = ({
   tw,
 }) => {
   const attendanceRate: number | null = scorecard ? (scorecard.attendanceConsistencyScore ?? null) : null;
-  const latenessRate = scorecard ? (scorecard.latenessScore ?? 0) : 0;
-  const totalHoursWorked = scorecard ? (scorecard.totalHours ?? 0) : 0;
-  
+  const latenessRate = scorecard ? (Number(scorecard.latenessScore) || 0) : 0;
+  const totalHoursWorked = scorecard ? (Number(scorecard.totalHours) || 0) : 0;
+
+  const now = new Date();
+  const fallbackMonthLabel = now
+    .toLocaleDateString("fr-FR", { month: "long", year: "numeric" })
+    .toUpperCase();
+  const fallbackDayLabel = now.toLocaleDateString("fr-FR", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+
+  const isActiveContract = Boolean(
+    contract && String((contract as any).status || "active").toLowerCase() !== "terminated"
+  );
+  const contractTs = isActiveContract
+    ? parseTimestampMs(
+        (contract as any)?.updatedAt ||
+          (contract as any)?.updated_at ||
+          contract?.generatedAt ||
+          (contract as any)?.createdAt
+      )
+    : 0;
+  const employeeTs = parseTimestampMs(
+    (employee as any)?.updatedAt || (employee as any)?.updated_at || (employee as any)?.createdAt
+  );
+  const preferContract = isActiveContract && (contractTs === 0 || contractTs >= employeeTs - 1000);
+
+  const contractSalary = isActiveContract
+    ? pickFiniteNumber(
+        contract?.salaryBaseHtg,
+        (contract as any)?.salary_base_htg,
+        (contract as any)?.baseSalary,
+        (contract as any)?.base_salary
+      )
+    : undefined;
+  const employeeSalary = pickFiniteNumber(
+    employee.baseSalary,
+    employee.salaryBaseHtg,
+    (employee as any).salary_base_htg,
+    (employee as any).base_salary,
+    typeof (employee as any).base_salary_cents === "number"
+      ? (employee as any).base_salary_cents / 100
+      : undefined
+  );
+
+  const resolvedBaseSalary = preferContract
+    ? (contractSalary ?? employeeSalary ?? 0)
+    : (employeeSalary ?? contractSalary ?? 0);
+
+  const resolvedPaymentModel = String(
+    (preferContract
+      ? contract?.payRegime || employee.paymentModel || employee.payRegime
+      : employee.paymentModel || employee.payRegime || contract?.payRegime) || "FIXE"
+  ).toUpperCase();
+
+  const resolvedContractType = String(
+    (preferContract
+      ? contract?.contractType || employee.contractType
+      : employee.contractType || contract?.contractType) || "cdi"
+  ).toUpperCase();
+
+  const resolvedCurrency = String(
+    scorecard?.currency ||
+      (isActiveContract ? (contract as any)?.currency : undefined) ||
+      (employee as any)?.currency ||
+      "HTG"
+  )
+    .trim()
+    .toUpperCase() || "HTG";
+
+  const resolvedCommissions = scorecard ? Number(scorecard.commissions) || 0 : 0;
+
   // Format currency
   const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat("fr-HT", {
-      style: "currency",
-      currency: "HTG",
-      maximumFractionDigits: 0,
-    }).format(amount);
+    try {
+      return new Intl.NumberFormat("fr-HT", {
+        style: "currency",
+        currency: resolvedCurrency,
+        maximumFractionDigits: 0,
+      }).format(amount);
+    } catch {
+      return new Intl.NumberFormat("fr-HT", {
+        style: "currency",
+        currency: "HTG",
+        maximumFractionDigits: 0,
+      }).format(amount);
+    }
   };
 
   return (
@@ -45,13 +144,13 @@ export const MetricsCards: React.FC<MetricsCardsProps> = ({
               </span>
             ) : (
               <span className="text-[8px] font-mono px-2 py-0.5 bg-emerald-500/10 text-emerald-400 rounded-lg border border-emerald-500/20 font-black tracking-widest">
-                ● {scorecard?.currentMonthLabel || "JUILLET 2026"}
+                ● {scorecard?.currentMonthLabel || fallbackMonthLabel}
               </span>
             )}
           </div>
           
           <div className="flex items-baseline gap-1">
-            <span className="text-4xl font-black font-mono tracking-tighter text-slate-100">
+            <span className="text-4xl font-black font-mono tracking-tighter text-slate-100 tabular-nums">
               {attendanceRate !== null ? `${attendanceRate.toFixed(1)}%` : "N/D"}
             </span>
             <span className="text-xs font-mono text-slate-500 ml-2">assiduité mois</span>
@@ -60,18 +159,18 @@ export const MetricsCards: React.FC<MetricsCardsProps> = ({
           <div className="mt-6 space-y-3">
             <div className="flex justify-between items-center text-[11px] font-bold">
               <span className="text-slate-500 uppercase tracking-widest">{tw.heuresValidees || "Heures ce mois"}</span>
-              <span className="text-slate-200 font-mono">{totalHoursWorked.toFixed(1)}h</span>
+              <span className="text-slate-200 font-mono tabular-nums">{totalHoursWorked.toFixed(1)}h</span>
             </div>
             <div className="flex justify-between items-center text-[11px] font-bold">
               <span className="text-slate-500 uppercase tracking-widest">{tw.scorePonctualite || "Taux Retard"}</span>
-              <span className="text-rose-400 font-mono">{latenessRate.toFixed(1)}%</span>
+              <span className="text-rose-400 font-mono tabular-nums">{latenessRate.toFixed(1)}%</span>
             </div>
           </div>
         </div>
         
         <div className="mt-8 pt-4 border-t border-slate-900">
           <p className="text-[10px] font-mono text-slate-500 leading-tight">
-            Mis à jour au {scorecard?.currentDayLabel || "31 Juillet 2026"} • SSOT Engine
+            Mis à jour au {scorecard?.currentDayLabel || fallbackDayLabel} • SSOT Engine
           </p>
         </div>
       </div>
@@ -85,26 +184,26 @@ export const MetricsCards: React.FC<MetricsCardsProps> = ({
               {tw.kpiSalairesTitle || "COMPENSATION"}
             </h3>
             <span className="text-[8px] font-mono px-2 py-0.5 bg-cyan-500/10 text-cyan-400 rounded-lg border border-cyan-500/20 font-black tracking-widest uppercase">
-              {employee.paymentModel || "FIXE"}
+              {resolvedPaymentModel}
             </span>
           </div>
 
           <div className="flex items-baseline gap-2">
-            <span className="text-4xl font-black font-mono tracking-tighter text-slate-100">
-              {formatCurrency(employee.baseSalary || 0)}
+            <span className="text-4xl font-black font-mono tracking-tighter text-slate-100 tabular-nums">
+              {formatCurrency(resolvedBaseSalary)}
             </span>
           </div>
 
           <div className="mt-6 space-y-3">
             <div className="flex justify-between items-center text-[11px] font-bold">
               <span className="text-slate-500 uppercase tracking-widest">{tw.commsEarned || "Commissions"}</span>
-              <span className="text-emerald-400 font-mono">
-                {scorecard ? formatCurrency(scorecard.commissions) : "HTG 0"}
+              <span className="text-emerald-400 font-mono tabular-nums">
+                {formatCurrency(resolvedCommissions)}
               </span>
             </div>
             <div className="flex justify-between items-center text-[11px] font-bold">
               <span className="text-slate-500 uppercase tracking-widest">{tw.modePaye || "Régime"}</span>
-              <span className="text-slate-200 uppercase tracking-tighter">{employee.contractType || "cdi"}</span>
+              <span className="text-slate-200 uppercase tracking-tighter">{resolvedContractType}</span>
             </div>
           </div>
         </div>

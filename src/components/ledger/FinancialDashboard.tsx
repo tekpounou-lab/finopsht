@@ -364,18 +364,119 @@ export const FinancialDashboard: React.FC<FinancialDashboardProps> = ({
           </div>
 
           {/* Card 4: Runway Trésorerie */}
-          <div className="p-5 rounded-2xl bg-slate-900/60 border border-slate-800 backdrop-blur-md shadow-sm space-y-2">
-            <div className="flex items-center justify-between text-slate-400 text-xs font-bold uppercase tracking-wider">
-              <span>Cash Runway Estimé</span>
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            </div>
-            <div className="text-2xl font-bold font-mono text-emerald-400">
-              {ratios.cashRunwayMonths} mois
-            </div>
-            <p className="text-xs text-slate-400">
-              Capacité d'autonomie au rythme de dépenses actuel.
-            </p>
-          </div>
+          {(() => {
+            const expensesCents = incomeStatement.operatingExpenses.totalOperatingExpensesCents;
+            const rawMonths = ratios.cashRunwayMonths;
+            const safeMonths = Number.isFinite(rawMonths) ? Math.max(0, rawMonths) : 0;
+
+            let headline = "";
+            let statusLabel = "";
+            let valueClass = "text-emerald-400";
+            let statusClass = "text-emerald-400";
+            let secondaryInfo = "";
+            let description = "Capacité d'autonomie au rythme de dépenses actuel.";
+
+            if (expensesCents <= 0) {
+              if (!Number.isFinite(rawMonths) || safeMonths > 0) {
+                headline = "Illimité";
+                statusLabel = "Sans charge";
+                valueClass = "text-emerald-400";
+                statusClass = "text-emerald-400";
+                secondaryInfo = "Aucune charge sur la période";
+                description = "Trésorerie disponible sans dépense d'exploitation enregistrée.";
+              } else {
+                headline = "0,0 mois";
+                statusLabel = "À surveiller";
+                valueClass = "text-amber-400";
+                statusClass = "text-amber-400";
+                secondaryInfo = "Trésorerie à 0 · 0 charge";
+                description = "Aucune réserve de trésorerie ni dépense enregistrée.";
+              }
+            } else {
+              const burnContext = `Charges : ${formatMoney(expensesCents)}`;
+              if (safeMonths <= 0) {
+                headline = "0,0 mois";
+                statusLabel = "Critique";
+                valueClass = "text-rose-400";
+                statusClass = "text-rose-400";
+                secondaryInfo = burnContext;
+              } else if (safeMonths < 1) {
+                const days = Math.max(1, Math.round(safeMonths * 30));
+                headline = `${safeMonths.toLocaleString("fr-FR", {
+                  minimumFractionDigits: 1,
+                  maximumFractionDigits: 1
+                })} mois`;
+                statusLabel = "Critique";
+                valueClass = "text-rose-400";
+                statusClass = "text-rose-400";
+                secondaryInfo = `≈ ${days} jour${days > 1 ? "s" : ""} · ${burnContext}`;
+              } else if (safeMonths < 12) {
+                headline = `${safeMonths.toLocaleString("fr-FR", {
+                  minimumFractionDigits: 1,
+                  maximumFractionDigits: 1
+                })} mois`;
+                const isComfortable = safeMonths >= 6;
+                const isWarning = safeMonths >= 3 && safeMonths < 6;
+                statusLabel = isComfortable ? "Confortable" : isWarning ? "Vigilance" : "Critique";
+                valueClass = isComfortable
+                  ? "text-emerald-400"
+                  : isWarning
+                    ? "text-amber-400"
+                    : "text-rose-400";
+                statusClass = valueClass;
+                secondaryInfo = burnContext;
+              } else if (safeMonths < 120) {
+                let years = Math.floor(safeMonths / 12);
+                let remMonths = Math.round(safeMonths - years * 12);
+                if (remMonths === 12) {
+                  years += 1;
+                  remMonths = 0;
+                }
+                const yearText = `${years} an${years > 1 ? "s" : ""}`;
+                const monthText = remMonths > 0 ? ` ${remMonths} mois` : "";
+                headline = `${safeMonths.toLocaleString("fr-FR", {
+                  minimumFractionDigits: 1,
+                  maximumFractionDigits: 1
+                })} mois`;
+                statusLabel = "Confortable";
+                valueClass = "text-emerald-400";
+                statusClass = "text-emerald-400";
+                secondaryInfo = `≈ ${yearText}${monthText} · ${burnContext}`;
+              } else {
+                headline = "> 10 ans";
+                statusLabel = "Très élevé";
+                valueClass = "text-emerald-400";
+                statusClass = "text-emerald-400";
+                secondaryInfo = `${Math.round(safeMonths).toLocaleString("fr-FR")} mois · ${burnContext}`;
+              }
+            }
+
+            return (
+              <div className="p-5 rounded-2xl bg-slate-900/60 border border-slate-800 backdrop-blur-md shadow-sm flex flex-col justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-slate-400 text-xs font-bold uppercase tracking-wider">
+                    <span className="truncate">Cash Runway Estimé</span>
+                    <span className={`inline-flex items-center gap-1.5 text-[11px] font-semibold normal-case tracking-normal whitespace-nowrap shrink-0 ${statusClass}`}>
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>{statusLabel}</span>
+                    </span>
+                  </div>
+                  <div className={`text-2xl font-bold font-mono tabular-nums tracking-tight whitespace-nowrap ${valueClass}`}>
+                    {headline}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2.5 border-t border-slate-800/80">
+                  <div className="text-xs font-medium text-slate-300 tabular-nums leading-snug">
+                    {secondaryInfo}
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    {description}
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 

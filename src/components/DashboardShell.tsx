@@ -106,7 +106,42 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
     events = [],
     employeeContracts = [],
     employeeBadges = [],
+    salaryAdvances = [],
+    payrollBonuses = [],
+    payrollDeductions = [],
+    attendanceRules,
+    businessSettings,
+    settings,
   } = useBusinessContext();
+
+  const workspaceBusinessSettings = useMemo(
+    () => ({
+      ...(liveBusiness?.settings || {}),
+      ...(settings || {}),
+      ...(businessSettings || {}),
+      ...(attendanceRules
+        ? {
+            attendanceRules,
+            standardHoursPerDay:
+              attendanceRules.standardHoursPerDay ??
+              businessSettings?.standardHoursPerDay ??
+              settings?.standardHoursPerDay ??
+              liveBusiness?.settings?.standardHoursPerDay,
+            workingDays:
+              attendanceRules.workingDays ??
+              businessSettings?.workingDays ??
+              settings?.workingDays ??
+              liveBusiness?.settings?.workingDays,
+            holidays:
+              attendanceRules.holidays ??
+              businessSettings?.holidays ??
+              settings?.holidays ??
+              liveBusiness?.settings?.holidays,
+          }
+        : {}),
+    }),
+    [liveBusiness?.settings, settings, businessSettings, attendanceRules]
+  );
 
   // Canonical resolution of tenant business ID with zero fake fallbacks
   const resolvedBusinessId = useMemo(() => {
@@ -576,12 +611,18 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 departments={liveDepartments}
                 attendanceRecords={attendanceRecords}
                 payrollRecords={payrollRecords}
+                payrollCycles={payrollCycles}
+                salaryAdvances={salaryAdvances}
+                payrollBonuses={payrollBonuses}
+                payrollDeductions={payrollDeductions}
                 leaves={leaves}
                 events={events}
                 forensicLogs={forensicLogs}
-                transactions={ledgerTransactions}
+                transactions={currentRole === "EMPLOYEE" ? [] : ledgerTransactions}
                 employeeBadges={employeeBadges}
                 employeeContracts={employeeContracts}
+                businessSettings={workspaceBusinessSettings}
+                attendanceRules={attendanceRules}
                 onAddAttendanceSim={() => {}}
                 onAddLeaveRequestSim={() => {}}
                 language="fr"

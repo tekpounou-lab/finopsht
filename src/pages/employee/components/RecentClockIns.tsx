@@ -1,12 +1,30 @@
 import React from "react";
-import { History, CheckCircle2, XCircle, AlertCircle, RefreshCw } from "lucide-react";
+import { History, CheckCircle2, XCircle, AlertCircle, RefreshCw, Clock } from "lucide-react";
 import { AttendanceRecord } from "../../../types";
+import {
+  evaluateAttendanceRecordForDisplay,
+  formatDateOnlyFR,
+  type CanonicalAttendanceStatus,
+} from "../../../domains/attendance/attendanceCalculator";
+import { getTodayInBusinessTimezone } from "../../../domains/attendance/manualOverrideCalculator";
 
 interface RecentClockInsProps {
   records: AttendanceRecord[];
   employeeId: string;
   tw: any;
 }
+
+const STATUS_LABEL_FR: Record<CanonicalAttendanceStatus, string> = {
+  NORMAL: "Normal",
+  LATE: "En retard",
+  OVERTIME: "Heures sup.",
+  IN_PROGRESS: "En cours",
+  INCOMPLETE: "Incomplet",
+  ABSENT: "Absent",
+  EXCUSED: "Justifié",
+  FLAGGED: "Anomalie",
+  PENDING_REVIEW: "En révision",
+};
 
 export const RecentClockIns: React.FC<RecentClockInsProps> = ({
   records,
@@ -15,33 +33,44 @@ export const RecentClockIns: React.FC<RecentClockInsProps> = ({
 }) => {
   const employeeRecords = records
     .filter((r) => r.employeeId === employeeId)
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-    .slice(0, 8); // Keep the latest 8 entries
+    .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")))
+    .slice(0, 8);
 
-  const getStatusIcon = (status: AttendanceRecord["status"]) => {
+  const getStatusIcon = (status: CanonicalAttendanceStatus) => {
     switch (status) {
       case "NORMAL":
       case "OVERTIME":
+      case "EXCUSED":
         return <CheckCircle2 className="w-4 h-4 text-emerald-400" />;
+      case "IN_PROGRESS":
+        return <Clock className="w-4 h-4 text-cyan-400" />;
       case "ABSENT":
+      case "FLAGGED":
+      case "INCOMPLETE":
         return <XCircle className="w-4 h-4 text-rose-400" />;
-      case "PENDING_VERIFICATION":
-        return <RefreshCw className="w-4 h-4 text-amber-400 animate-spin" />;
+      case "PENDING_REVIEW":
+        return <RefreshCw className="w-4 h-4 text-amber-400" />;
       default:
         return <AlertCircle className="w-4 h-4 text-amber-400" />;
     }
   };
 
-  const getStatusBadge = (status: AttendanceRecord["status"]) => {
+  const getStatusBadge = (status: CanonicalAttendanceStatus) => {
     switch (status) {
       case "NORMAL":
         return "bg-emerald-500/10 border-emerald-500/20 text-emerald-400";
       case "OVERTIME":
+      case "IN_PROGRESS":
         return "bg-cyan-500/10 border-cyan-500/20 text-cyan-400";
+      case "EXCUSED":
+        return "bg-indigo-500/10 border-indigo-500/20 text-indigo-300";
       case "LATE":
-        return "bg-rose-500/10 border-rose-500/20 text-rose-400";
-      case "PENDING_VERIFICATION":
+      case "PENDING_REVIEW":
         return "bg-amber-500/10 border-amber-500/20 text-amber-400";
+      case "ABSENT":
+      case "FLAGGED":
+      case "INCOMPLETE":
+        return "bg-rose-500/10 border-rose-500/20 text-rose-400";
       default:
         return "bg-slate-500/10 border-slate-500/20 text-slate-400";
     }
@@ -73,28 +102,34 @@ export const RecentClockIns: React.FC<RecentClockInsProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/40 text-[11px] font-mono text-slate-300">
-              {employeeRecords.map((r) => (
-                <tr key={r.id} className="hover:bg-slate-950/40 transition-colors">
-                  <td className="py-3 font-bold text-slate-200">
-                    {new Date(r.date).toLocaleDateString()}
-                  </td>
-                  <td className="py-3 text-emerald-400 font-bold">{r.checkIn || "--:--"}</td>
-                  <td className="py-3 text-cyan-400 font-bold">{r.checkOut || "--:--"}</td>
-                  <td className="py-3 text-slate-400">
-                    {r.realHours > 0 ? `${r.realHours.toFixed(1)} h` : "--"}
-                  </td>
-                  <td className="py-3 text-right">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[8px] font-black tracking-widest uppercase ${getStatusBadge(
-                        r.status
-                      )}`}
-                    >
-                      {getStatusIcon(r.status)}
-                      {r.status}
-                    </span>
-                  </td>
-                </tr>
-              ))}
+              {(() => {
+                const todayStr = getTodayInBusinessTimezone();
+                return employeeRecords.map((r) => {
+                  const ev = evaluateAttendanceRecordForDisplay(r, todayStr);
+                  return (
+                  <tr key={r.id} className="hover:bg-slate-950/40 transition-colors">
+                    <td className="py-3 font-bold text-slate-200">
+                      {formatDateOnlyFR(r.date)}
+                    </td>
+                    <td className="py-3 text-emerald-400 font-bold">{r.checkIn || "--:--"}</td>
+                    <td className="py-3 text-cyan-400 font-bold">{r.checkOut || "--:--"}</td>
+                    <td className="py-3 text-slate-400">
+                      {ev.actualHours > 0 ? `${ev.actualHours.toFixed(1)} h` : "--"}
+                    </td>
+                    <td className="py-3 text-right">
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[8px] font-black tracking-widest uppercase ${getStatusBadge(
+                          ev.effectiveStatus
+                        )}`}
+                      >
+                        {getStatusIcon(ev.effectiveStatus)}
+                        {STATUS_LABEL_FR[ev.effectiveStatus] || ev.effectiveStatus}
+                      </span>
+                    </td>
+                  </tr>
+                  );
+                });
+              })()}
             </tbody>
           </table>
         </div>

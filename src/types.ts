@@ -238,13 +238,44 @@ export interface AttendanceRecord {
   checkOutDate?: string | null; // YYYY-MM-DD (next day for overnight shift)
   isOvernightShift?: boolean;
   isIncomplete?: boolean;
+  isInProgress?: boolean;
   breakMinutes?: number;
+  unpaidBreakMinutes?: number;
+  breakMinutesApplied?: number;
   grossHours?: number;
   timezone?: string;
-  plannedHours: number;
+  plannedHours: number | null;
   realHours: number;
-  variance: number; // real - planned (hours): positive for overtime (+), negative for shortfall (-)
-  status: "NORMAL" | "LATE" | "ABSENT" | "EXCUSED" | "OVERTIME" | "PENDING_VERIFICATION";
+  actualHours?: number;
+  paidHours?: number;
+  lateMinutes?: number;
+  overtimeMinutes?: number;
+  earlyDepartureMinutes?: number;
+  variance: number | null; // real - planned (hours): positive for overtime (+), negative for shortfall (-), null when open/incomplete
+  status:
+    | "NORMAL"
+    | "LATE"
+    | "IN_PROGRESS"
+    | "INCOMPLETE"
+    | "ABSENT"
+    | "EXCUSED"
+    | "FLAGGED"
+    | "OVERTIME"
+    | "PENDING_REVIEW"
+    | "PENDING_VERIFICATION";
+  scheduledStartTime?: string | null;
+  scheduledEndTime?: string | null;
+  shiftId?: string | null;
+  shiftName?: string | null;
+  method?: string;
+  offlineCaptured?: boolean;
+  offlineEventId?: string | null;
+  localCapturedAt?: string | null;
+  serverReceivedAt?: string | null;
+  clockDriftSeconds?: number | null;
+  requiresSupervisorReview?: boolean;
+  autoFlagged?: boolean;
+  flaggedReason?: string | null;
   overrideReason?: string;
   overrideBy?: string;
   overriddenBy?: string;
@@ -256,6 +287,7 @@ export interface PayrollCycle {
   id: string;
   business_id: string;
   cycleName: string; // e.g. "Quinzaine 1 - Mai 2026"
+  periodKey?: string;
   cycleType?: "REGULAR_FIRST_HALF" | "REGULAR_SECOND_HALF" | "BONUS";
   effectiveAccountingDate?: string; // Financial effective posting date (e.g. YYYY-MM-15 or YYYY-MM-LASTDAY)
   label?: string;
@@ -491,7 +523,8 @@ export interface LedgerTransaction {
   status: "PENDING" | "POSTED" | "LOCKED" | "REVERSED";
   paymentMethod?: "CASH" | "BANK" | "MONCASH" | "NATCASH" | "CARD" | "WIRE" | "NON_CASH";
   payment_method?: string;
-  source: "MANUAL" | "CSV_IMPORT" | "PAYROLL_ENGINE" | "SYSTEM" | "AI_AUTOMATION";
+  transactionKind?: "SALE" | "SERVICE";
+  source: "MANUAL" | "CSV_IMPORT" | "PAYROLL_ENGINE" | "SYSTEM" | "AI_AUTOMATION" | "WORKSPACE" | "EXPENSE_CLAIM";
   debit_account?: string; // Double entry tracking
   credit_account?: string; // Double entry tracking
   debit_account_code?: string;

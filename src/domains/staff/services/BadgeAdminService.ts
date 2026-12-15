@@ -45,6 +45,98 @@ export function computeQrPayloadHash(qrPayload: string): string {
   return crypto.createHash("sha256").update(qrPayload.trim(), "utf8").digest("hex");
 }
 
+let EPHEMERAL_BADGE_HMAC_SECRET: string | null = null;
+
+export function getBadgeHmacSecret(): string {
+  const configured =
+    process.env.BADGE_HMAC_SECRET ||
+    process.env.SESSION_SECRET ||
+    process.env.CSRF_SECRET;
+  if (configured && configured.trim().length >= 16) {
+    return configured.trim();
+  }
+  if (!EPHEMERAL_BADGE_HMAC_SECRET) {
+    EPHEMERAL_BADGE_HMAC_SECRET = crypto.randomBytes(32).toString("hex");
+  }
+  return EPHEMERAL_BADGE_HMAC_SECRET;
+}
+
+export interface BadgeHmacInput {
+  badgeId: string;
+  employeeId: string;
+  businessId: string;
+  branchId: string;
+  role: string;
+  nonce: string;
+  issuedAt: string;
+}
+
+export function computeBadgeHmacSignature(input: BadgeHmacInput): string {
+  const canonical = [
+    "FINOPS_BADGE_V2",
+    input.badgeId.trim(),
+    input.employeeId.trim(),
+    input.businessId.trim(),
+    input.branchId.trim(),
+    input.role.trim().toUpperCase(),
+    input.nonce.trim(),
+    input.issuedAt.trim()
+  ].join("|");
+  const digest = crypto
+    .createHmac("sha256", getBadgeHmacSecret())
+    .update(canonical, "utf8")
+    .digest("hex");
+  return `hmac_${digest}`;
+}
+
+export function verifyBadgeHmacSignature(
+  badge: Record<string, any>,
+  candidateSignature: string
+): boolean {
+  const trimmed = String(candidateSignature || "").trim();
+  if (!trimmed) return false;
+
+  const storedSig = String(badge.signature || "").trim();
+  const storedTokenHash = String(badge.tokenHash || "").trim();
+  const secVersion = Number(badge.securityVersion || 1);
+
+  if (secVersion >= 2 && badge.nonce && badge.issuedAt) {
+    const expected = computeBadgeHmacSignature({
+      badgeId: String(badge.id || badge.badge_id || ""),
+      employeeId: String(badge.employeeId || badge.employee_id || ""),
+      businessId: extractBusinessId(badge),
+      branchId: String(badge.branchId || badge.branch_id || "BRANCH_DEFAULT"),
+      role: String(badge.role || "EMPLOYEE"),
+      nonce: String(badge.nonce),
+      issuedAt: String(badge.issuedAt)
+    });
+    const a = Buffer.from(trimmed, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
+    // Also check stored signature in case ephemeral secret rotated across restarts while DB signature matches
+    if (storedSig) {
+      const sBuf = Buffer.from(storedSig, "utf8");
+      if (a.length === sBuf.length && crypto.timingSafeEqual(a, sBuf)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Legacy securityVersion 1 compatibility (timing-safe comparison against stored signature/tokenHash)
+  const candidates = [storedSig, storedTokenHash].filter(Boolean);
+  for (const ref of candidates) {
+    const a = Buffer.from(trimmed, "utf8");
+    const b = Buffer.from(ref, "utf8");
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isEmployeeInactive(empData: Record<string, any> | null | undefined): boolean {
   if (!empData) return true;
   if (empData.active === false || empData.isActive === false) return true;
@@ -245,9 +337,21 @@ export class BadgeAdminService {
         }
 
         const badgeId = generateSecureToken("bdg");
-        const signature = generateSecureToken("sig");
+        const nonce = crypto.randomBytes(16).toString("hex");
         const empRole = String(empData.role || "EMPLOYEE").trim();
         const departmentId = String(empData.departmentId || empData.department_id || "DEP_DEFAULT").trim();
+        const empFirebaseUid = String(empData.firebase_uid || empData.uid || empData.userId || "").trim();
+        const empEmail = String(empData.email || "").trim().toLowerCase();
+
+        const signature = computeBadgeHmacSignature({
+          badgeId,
+          employeeId,
+          businessId: auth.businessId,
+          branchId: empBranchId,
+          role: empRole,
+          nonce,
+          issuedAt: serverIsoDate
+        });
 
         const qrPayloadObj = {
           badge_id: badgeId,
@@ -255,10 +359,13 @@ export class BadgeAdminService {
           business_id: auth.businessId,
           branch_id: empBranchId,
           role: empRole,
+          nonce,
+          v: 2,
           signature
         };
         const qrPayload = JSON.stringify(qrPayloadObj);
         const qrPayloadHash = computeQrPayloadHash(qrPayload);
+        const tokenHash = crypto.createHash("sha256").update(signature, "utf8").digest("hex");
 
         const expiresDate = new Date(serverIsoDate);
         expiresDate.setFullYear(expiresDate.getFullYear() + 1);
@@ -270,12 +377,16 @@ export class BadgeAdminService {
           branchId: empBranchId,
           departmentId,
           role: empRole,
+          ...(empFirebaseUid ? { firebase_uid: empFirebaseUid, employee_uid: empFirebaseUid } : {}),
+          ...(empEmail ? { employee_email: empEmail } : {}),
           issuedAt: serverIsoDate,
+          nonce,
+          signatureAlgorithm: "HMAC-SHA256",
           signature,
           qrPayload,
           qrPayloadHash,
           type: badgeType,
-          tokenHash: signature,
+          tokenHash,
           status: initialStatus,
           createdAt: serverIsoDate,
           expiresAt: expiresDate.toISOString(),
@@ -283,7 +394,7 @@ export class BadgeAdminService {
           activatedAt: initialStatus === "ACTIVE" ? serverIsoDate : null,
           activatedBy: initialStatus === "ACTIVE" ? auth.uid : null,
           lastUsedAt: null,
-          securityVersion: 1,
+          securityVersion: 2,
           ...(body?.hardwareId ? { hardwareId: String(body.hardwareId) } : {}),
           ...(body?.serialNumber ? { serialNumber: String(body.serialNumber) } : {})
         };
@@ -625,6 +736,174 @@ export class BadgeAdminService {
       .find((b: ExtendedEmployeeBadge) => b.status === "ACTIVE" && !isBadgeExpired(b));
 
     return valid || null;
+  }
+
+  /**
+   * Retrieves both the active badge (if any) and the latest badge record (including PENDING / REVOKED / EXPIRED)
+   * so the employee workspace can display accurate badge lifecycle status without exposing colleagues' badges.
+   */
+  public static async getBadgeStatusByEmployee(params: {
+    adminDb: any;
+    actor: AuthenticatedUser | undefined;
+    employeeId: string;
+    businessId?: string;
+  }): Promise<{ badge: ExtendedEmployeeBadge | null; latestBadge: ExtendedEmployeeBadge | null; effectiveStatus: "ACTIVE" | "PENDING" | "REVOKED" | "EXPIRED" | "NONE" }> {
+    const { adminDb, actor, employeeId } = params;
+    if (!actor?.uid) {
+      throw new FinopsException("UNAUTHENTICATED", "Authentication is required.");
+    }
+    const roleUpper = String(actor.role || "").toUpperCase();
+    const businessId = String(params.businessId || actor.business_id || "").trim();
+
+    if (!employeeId) {
+      throw new FinopsException("MISSING_EMPLOYEE_ID", "employeeId is required.");
+    }
+    if (!businessId) {
+      throw new FinopsException("MISSING_BUSINESS_ID", "businessId is required.");
+    }
+    if (!actor.isSuperAdmin && actor.business_id && actor.business_id !== businessId) {
+      throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Cross-tenant badge lookup is forbidden.");
+    }
+
+    const empSnap = await adminDb.collection("employees").doc(employeeId).get();
+    if (!empSnap.exists) {
+      throw new FinopsException("TARGET_EMPLOYEE_NOT_FOUND", `Employee '${employeeId}' not found.`);
+    }
+    const empData = empSnap.data() || {};
+    if (extractBusinessId(empData) !== businessId) {
+      throw new FinopsException("TENANT_ISOLATION_VIOLATION", "Employee belongs to another business.");
+    }
+
+    const isSelf =
+      actor.uid === employeeId ||
+      actor.uid === empData.firebase_uid ||
+      actor.uid === empData.uid;
+
+    if (!isSelf && !actor.isSuperAdmin && !BADGE_READ_ROLES.has(roleUpper)) {
+      throw new FinopsException("FORBIDDEN_ROLE", `Role '${roleUpper}' cannot view employee badges.`);
+    }
+
+    if (roleUpper === "MANAGER" && !isSelf) {
+      const empBranchId = extractBranchId(empData);
+      if (empBranchId && actor.branch_id && empBranchId !== actor.branch_id) {
+        throw new FinopsException("FORBIDDEN_BRANCH_ACCESS", "Cannot access badge outside assigned branch.");
+      }
+    }
+
+    const snap = await adminDb
+      .collection("employee_badges")
+      .where("business_id", "==", businessId)
+      .where("employeeId", "==", employeeId)
+      .get();
+
+    if (snap.empty) {
+      return { badge: null, latestBadge: null, effectiveStatus: "NONE" };
+    }
+
+    const allBadges = snap.docs
+      .map((d: any) => ({ id: d.id, ...d.data() } as ExtendedEmployeeBadge))
+      .sort((a: ExtendedEmployeeBadge, b: ExtendedEmployeeBadge) => {
+        const ta = new Date(a.updatedAt || a.createdAt || a.issuedAt || 0).getTime();
+        const tb = new Date(b.updatedAt || b.createdAt || b.issuedAt || 0).getTime();
+        return tb - ta;
+      });
+
+    const active = allBadges.find(
+      (b: ExtendedEmployeeBadge) =>
+        String(b.status || "").toUpperCase() === "ACTIVE" && !isBadgeExpired(b)
+    ) || null;
+
+    if (active) {
+      return { badge: active, latestBadge: active, effectiveStatus: "ACTIVE" };
+    }
+
+    const latest = allBadges[0] || null;
+    if (!latest) {
+      return { badge: null, latestBadge: null, effectiveStatus: "NONE" };
+    }
+    const statusUpper = String(latest.status || "").toUpperCase();
+    if (statusUpper === "PENDING") {
+      return { badge: null, latestBadge: latest, effectiveStatus: "PENDING" };
+    }
+    if (statusUpper === "REVOKED" || statusUpper === "SUSPENDED") {
+      return { badge: null, latestBadge: latest, effectiveStatus: "REVOKED" };
+    }
+    if (isBadgeExpired(latest)) {
+      return { badge: null, latestBadge: latest, effectiveStatus: "EXPIRED" };
+    }
+    return { badge: null, latestBadge: latest, effectiveStatus: "NONE" };
+  }
+
+  /**
+   * Server-side cryptographic verification of a scanned badge payload (for kiosk/attendance validation)
+   * without requiring client downloads of colleagues' badges.
+   */
+  public static async verifyBadgePayload(params: {
+    adminDb: any;
+    actor: AuthenticatedUser | undefined;
+    badgeId: string;
+    signature: string;
+    businessId?: string;
+    qrPayload?: string;
+  }): Promise<{
+    valid: boolean;
+    reason?: string;
+    badgeId?: string;
+    employeeId?: string;
+    branchId?: string;
+    status?: string;
+    securityVersion?: number;
+  }> {
+    const { adminDb, actor, badgeId, signature, qrPayload } = params;
+    if (!actor?.uid) {
+      throw new FinopsException("UNAUTHENTICATED", "Authentication is required.");
+    }
+    const businessId = String(params.businessId || actor.business_id || "").trim();
+    if (!businessId) {
+      throw new FinopsException("MISSING_BUSINESS_ID", "businessId is required.");
+    }
+    if (!actor.isSuperAdmin && actor.business_id && actor.business_id !== businessId) {
+      throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Cross-tenant badge verification is forbidden.");
+    }
+
+    const trimmedBadgeId = String(badgeId || "").trim();
+    const trimmedSig = String(signature || "").trim();
+    if (!trimmedBadgeId || !trimmedSig) {
+      return { valid: false, reason: "BADGE_CREDENTIALS_MISSING" };
+    }
+
+    const badgeSnap = await adminDb.collection("employee_badges").doc(trimmedBadgeId).get();
+    if (!badgeSnap.exists) {
+      return { valid: false, reason: "BADGE_NOT_FOUND" };
+    }
+    const badgeData = { id: badgeSnap.id, ...badgeSnap.data() } as Record<string, any>;
+    if (extractBusinessId(badgeData) !== businessId) {
+      return { valid: false, reason: "BADGE_TENANT_MISMATCH" };
+    }
+    const statusUpper = String(badgeData.status || "").trim().toUpperCase();
+    if (statusUpper !== "ACTIVE") {
+      return { valid: false, reason: `BADGE_${statusUpper || "INACTIVE"}`, status: statusUpper };
+    }
+    if (isBadgeExpired(badgeData)) {
+      return { valid: false, reason: "BADGE_EXPIRED", status: "EXPIRED" };
+    }
+    if (!verifyBadgeHmacSignature(badgeData, trimmedSig)) {
+      return { valid: false, reason: "BADGE_SIGNATURE_INVALID" };
+    }
+    if (qrPayload && badgeData.qrPayloadHash) {
+      const candidateHash = computeQrPayloadHash(qrPayload);
+      if (candidateHash !== badgeData.qrPayloadHash) {
+        return { valid: false, reason: "BADGE_PAYLOAD_HASH_MISMATCH" };
+      }
+    }
+    return {
+      valid: true,
+      badgeId: badgeSnap.id,
+      employeeId: String(badgeData.employeeId || ""),
+      branchId: String(badgeData.branchId || ""),
+      status: "ACTIVE",
+      securityVersion: Number(badgeData.securityVersion || 1)
+    };
   }
 
   /**

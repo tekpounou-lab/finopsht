@@ -1,51 +1,138 @@
-import React, { useState, useMemo, useEffect } from "react";
-import { 
-  TrendingUp, 
-  TrendingDown, 
-  DollarSign, 
-  Receipt, 
-  PlusCircle, 
-  CheckCircle2, 
-  Clock, 
-  Wallet, 
-  FileText, 
-  X, 
-  ShoppingBag, 
-  Calculator, 
-  AlertCircle, 
-  ArrowUpRight, 
-  Filter,
+import React, { useState, useMemo, useEffect, useCallback } from "react";
+import {
+  TrendingUp,
+  Receipt,
+  PlusCircle,
+  CheckCircle2,
+  XCircle,
+  Calculator,
   Search,
   Sparkles,
   Lock,
   ShieldCheck,
-  CalendarDays
+  CalendarDays,
+  X,
+  ShoppingBag,
+  Briefcase,
+  ChevronLeft,
+  ChevronRight,
+  Send,
+  BookOpenCheck,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { toast } from "sonner";
-import { collection, limit } from "firebase/firestore";
-import { db, auth } from "../../../lib/firebase";
-import { tenantQuery, realtimeManager } from "../../../services/firestore/realtimeManager";
-import { Employee, LedgerTransaction, AttendanceRecord, EmployeeContract, PayrollRecord, PayrollInputSnapshot } from "../../../types";
-import { LedgerRepository } from "../../../repositories/LedgerRepository";
-import { CommissionEngine } from "../../../services/CommissionEngine";
 import {
-  canRecordCommercialSales,
-  canRecordCommercialServices,
-  extractRawOperationalProfileFromRecord
-} from "../../../domains/rbac/operationalProfilePolicy";
+  Employee,
+  LedgerTransaction,
+  AttendanceRecord,
+  EmployeeContract,
+  PayrollRecord,
+  PayrollCycle,
+  PayrollInputSnapshot,
+  SalaryAdvance,
+  PayrollBonus,
+  PayrollDeduction,
+} from "../../../types";
+import {
+  EffectiveWorkspaceControls,
+  ExpenseClaim,
+} from "../../../types/workspace";
+import { CommissionEngine } from "../../../services/CommissionEngine";
+import { extractRawOperationalProfileFromRecord, isExecutiveRbacRole } from "../../../domains/rbac/operationalProfilePolicy";
+import {
+  canDecideExpenseClaimRole,
+  evaluateWorkspaceCommercialAccess,
+  getHaitiLocalDate,
+  resolveEffectiveWorkspaceControls,
+} from "../../../domains/workspace/workspaceSettingsPolicy";
+import { WorkspacePayrollSimulator } from "../../../services/payroll/WorkspacePayrollSimulator";
+import { safeFetchJson } from "../../../utils/safeFetch";
+import { toDateOnly } from "../../../utils/dateNormalization";
+import { auth } from "../../../lib/firebase";
 
-interface MySalesAndExpensesSectionProps {
+export interface MySalesAndExpensesSectionProps {
   employee: Employee;
   contract?: EmployeeContract;
   transactions: LedgerTransaction[];
   attendanceRecords: AttendanceRecord[];
   payrollRecords?: PayrollRecord[];
+  payrollCycles?: PayrollCycle[];
   payrollInputsSnapshots?: PayrollInputSnapshot[];
+  salaryAdvances?: SalaryAdvance[];
+  payrollBonuses?: PayrollBonus[];
+  payrollDeductions?: PayrollDeduction[];
+  businessSettings?: any;
+  workspaceControls?: EffectiveWorkspaceControls;
+  payrollTaxPolicy?: Record<string, any>;
+  payrollTaxHistory?: Record<string, any>[];
+  expenseClaims?: ExpenseClaim[];
   deptName: string;
   branchName: string;
   onAddTransactionSim?: (tx: LedgerTransaction) => void;
+  onRefreshWorkspaceData?: () => Promise<void> | void;
   tw?: any;
+}
+
+const EXCLUDED_KPI_STATUSES = new Set([
+  "REVERSED",
+  "CANCELLED",
+  "CANCELED",
+  "VOID",
+  "PENDING",
+  "REJECTED",
+  "DRAFT",
+]);
+
+const SALE_CATEGORIES = [
+  { value: "Vente Produits", label: "Vente Produits & Marchandises" },
+  { value: "Vente Accessoires", label: "Vente Accessoires & Fournitures" },
+  { value: "Vente Comptoir", label: "Vente Directe Comptoir" },
+];
+
+const SERVICE_CATEGORIES = [
+  { value: "Prestation Service", label: "Prestation de Service / Soin" },
+  { value: "Conseil & Accompagnement", label: "Conseil & Accompagnement" },
+  { value: "Abonnement SaaS", label: "Abonnement / Forfait Service" },
+  { value: "Maintenance & Support", label: "Maintenance & Intervention" },
+];
+
+function sanitizeUserError(err: any, fallback: string): string {
+  const raw = typeof err?.message === "string" ? err.message.trim() : "";
+  if (!raw || raw.startsWith("{") || raw.startsWith("[")) return fallback;
+  return raw.length > 200 ? `${raw.slice(0, 200)}…` : raw;
+}
+
+function getTxAmount(tx: LedgerTransaction): number {
+  if (typeof tx.amount === "number" && Number.isFinite(tx.amount)) {
+    return Math.abs(tx.amount);
+  }
+  const cents = (tx as any).amount_cents ?? (tx as any).amountCents;
+  if (typeof cents === "number" && Number.isFinite(cents)) {
+    return Math.abs(cents) / 100;
+  }
+  return 0;
+}
+
+function getTxCurrency(tx: LedgerTransaction): "HTG" | "USD" {
+  return String(tx.currency || "HTG").trim().toUpperCase() === "USD" ? "USD" : "HTG";
+}
+
+function getTxDate(tx: LedgerTransaction): string {
+  return (
+    toDateOnly(tx.date) ||
+    toDateOnly((tx as any).accountingDate) ||
+    toDateOnly((tx as any).accounting_date) ||
+    toDateOnly((tx as any).transactionDate) ||
+    toDateOnly((tx as any).createdAt) ||
+    ""
+  );
+}
+
+function newIdempotencyKey(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps> = ({
@@ -54,126 +141,212 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
   transactions,
   attendanceRecords,
   payrollRecords = [],
-  payrollInputsSnapshots = [],
-  deptName,
-  branchName,
+  payrollCycles = [],
+  salaryAdvances = [],
+  payrollBonuses = [],
+  payrollDeductions = [],
+  businessSettings,
+  workspaceControls,
+  payrollTaxPolicy,
+  payrollTaxHistory = [],
+  expenseClaims: propExpenseClaims = [],
   onAddTransactionSim,
-  tw,
+  onRefreshWorkspaceData,
 }) => {
-  const [periodScope, setPeriodScope] = useState<"ACTIVE_RUNNING" | "CLOSED_PAYROLL" | "ALL">("ACTIVE_RUNNING");
+  const [periodScope, setPeriodScope] = useState<"ACTIVE_RUNNING" | "CLOSED_PAYROLL" | "ALL">(
+    "ACTIVE_RUNNING"
+  );
   const [filterType, setFilterType] = useState<"ALL" | "INCOME" | "EXPENSE" | "ADVANCE">("ALL");
+  const [filterCurrency, setFilterCurrency] = useState<"ALL" | "HTG" | "USD">("ALL");
+  const [filterStatus, setFilterStatus] = useState<"ALL" | "POSTED" | "REVERSED" | "PENDING">("ALL");
+  const [filterStartDate, setFilterStartDate] = useState("");
+  const [filterEndDate, setFilterEndDate] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [isLogSaleModalOpen, setIsLogSaleModalOpen] = useState(false);
-  const [isLogExpenseModalOpen, setIsLogExpenseModalOpen] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 10;
 
-  // New Sale Form State
-  const [saleDescription, setSaleDescription] = useState("");
-  const [saleAmount, setSaleAmount] = useState("");
-  const [saleCategory, setSaleCategory] = useState("Vente Produits");
-  const [salePaymentMethod, setSalePaymentMethod] = useState<"CASH" | "MONCASH" | "NATCASH" | "BANK" | "CARD">("MONCASH");
-  const [isSubmittingSale, setIsSubmittingSale] = useState(false);
+  // Commercial "Nouvelle transaction" modal state (shared modal for SALE & SERVICE)
+  const [isTxModalOpen, setIsTxModalOpen] = useState(false);
+  const [txMode, setTxMode] = useState<"SALE" | "SERVICE">("SALE");
+  const [txDescription, setTxDescription] = useState("");
+  const [txAmount, setTxAmount] = useState("");
+  const [txCurrency, setTxCurrency] = useState<"HTG" | "USD">(
+    String((contract as any)?.currency || (employee as any)?.currency || "HTG").toUpperCase() === "USD"
+      ? "USD"
+      : "HTG"
+  );
+  const [txDate, setTxDate] = useState<string>(() => getHaitiLocalDate());
+  const [txCategory, setTxCategory] = useState<string>("Vente Produits");
+  const [txPaymentMethod, setTxPaymentMethod] = useState<
+    "CASH" | "MONCASH" | "NATCASH" | "BANK" | "CARD"
+  >("MONCASH");
+  const [txIdemKey, setTxIdemKey] = useState<string>(() => newIdempotencyKey("ws_sale"));
+  const txLastSigRef = React.useRef<string>("");
+  const [isSubmittingTx, setIsSubmittingTx] = useState(false);
 
-  // New Expense Form State
-  const [expenseDescription, setExpenseDescription] = useState("");
-  const [expenseAmount, setExpenseAmount] = useState("");
-  const [expenseCategory, setExpenseCategory] = useState("Frais Déplacement");
+  // Expense Claims state & modal
+  const [localClaims, setLocalClaims] = useState<ExpenseClaim[]>(propExpenseClaims);
+  const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
+  const [expDescription, setExpDescription] = useState("");
+  const [expAmount, setExpAmount] = useState("");
+  const [expCurrency, setExpCurrency] = useState<"HTG" | "USD">("HTG");
+  const [expDate, setExpDate] = useState<string>(() => getHaitiLocalDate());
+  const [expCategory, setExpCategory] = useState("Frais Déplacement");
+  const [expReceiptRef, setExpReceiptRef] = useState("");
+  const [expIdemKey, setExpIdemKey] = useState<string>(() => newIdempotencyKey("ws_exp"));
+  const expLastSigRef = React.useRef<string>("");
   const [isSubmittingExpense, setIsSubmittingExpense] = useState(false);
-  const [localLedgerTransactions, setLocalLedgerTransactions] = useState<LedgerTransaction[]>([]);
+  const [processingClaimId, setProcessingClaimId] = useState<string | null>(null);
+  const [rejectingClaimId, setRejectingClaimId] = useState<string | null>(null);
+  const [rejectionReasonInput, setRejectionReasonInput] = useState("");
+  const [settlementModeByClaim, setSettlementModeByClaim] = useState<
+    Record<string, "PAYABLE" | "CASH" | "BANK">
+  >({});
+
+  // Payroll simulation selectors
+  const [selectedCycleId, setSelectedCycleId] = useState<string>("AUTO_CURRENT");
+  const [selectedSimCurrency, setSelectedSimCurrency] = useState<"HTG" | "USD">("HTG");
+
+  useEffect(() => {
+    setLocalClaims(propExpenseClaims || []);
+  }, [propExpenseClaims]);
+
+  const effectiveControls = useMemo<EffectiveWorkspaceControls>(() => {
+    if (workspaceControls) return workspaceControls;
+    return resolveEffectiveWorkspaceControls(businessSettings, {
+      branchId: employee.branchId || (employee as any).branch_id,
+      employeeId: employee.id,
+    });
+  }, [workspaceControls, businessSettings, employee]);
 
   const rawProfileInfo = useMemo(
     () => extractRawOperationalProfileFromRecord(employee as unknown as Record<string, unknown>),
     [employee]
   );
-  const profileInputForCheck = rawProfileInfo.conflict ? "__CONFLICT__" : rawProfileInfo.rawValue;
+  const profileInput = rawProfileInfo.conflict ? "__CONFLICT__" : rawProfileInfo.rawValue;
+  const isExec = isExecutiveRbacRole(employee.role);
+
   const salesDecision = useMemo(
     () =>
-      canRecordCommercialSales(employee.role, profileInputForCheck, {
-        allowLegacyBarberAlias: true,
-        allowExecutiveRoleBypass: true
+      evaluateWorkspaceCommercialAccess({
+        role: employee.role,
+        operationalProfile: profileInput,
+        rawProfileConflict: rawProfileInfo.conflict,
+        controls: effectiveControls,
+        mode: "SALE",
+        allowExecutiveRoleBypass: isExec,
       }),
-    [employee.role, profileInputForCheck]
+    [employee.role, profileInput, rawProfileInfo.conflict, effectiveControls, isExec]
   );
+
   const servicesDecision = useMemo(
     () =>
-      canRecordCommercialServices(employee.role, profileInputForCheck, {
-        allowLegacyBarberAlias: true,
-        allowExecutiveRoleBypass: true
+      evaluateWorkspaceCommercialAccess({
+        role: employee.role,
+        operationalProfile: profileInput,
+        rawProfileConflict: rawProfileInfo.conflict,
+        controls: effectiveControls,
+        mode: "SERVICE",
+        allowExecutiveRoleBypass: isExec,
       }),
-    [employee.role, profileInputForCheck]
+    [employee.role, profileInput, rawProfileInfo.conflict, effectiveControls, isExec]
   );
-  const canCreateAnyCommercialEntry = salesDecision.allowed || servicesDecision.allowed;
 
-  // Live SSOT Firestore subscription fallback for employee transactions
-  useEffect(() => {
-    if (!employee || !auth.currentUser) return;
+  const expenseDecision = useMemo(
+    () =>
+      evaluateWorkspaceCommercialAccess({
+        role: employee.role,
+        operationalProfile: profileInput,
+        rawProfileConflict: rawProfileInfo.conflict,
+        controls: effectiveControls,
+        mode: "EXPENSE_CLAIM",
+        allowExecutiveRoleBypass: isExec,
+      }),
+    [employee.role, profileInput, rawProfileInfo.conflict, effectiveControls, isExec]
+  );
+
+  const canDecideClaims = useMemo(
+    () => canDecideExpenseClaimRole(employee.role),
+    [employee.role]
+  );
+
+  const currentActorUid = auth?.currentUser?.uid || employee.firebase_uid || employee.id;
+
+  const refreshClaimsOnly = useCallback(async () => {
     const bizId = employee.business_id || (employee as any).businessId;
-    if (!bizId) return;
+    if (!bizId || !auth?.currentUser) return;
+    try {
+      const res = await safeFetchJson<{ expenseClaims?: ExpenseClaim[] }>(
+        `/api/workspace/expense-claims?businessId=${encodeURIComponent(bizId)}`
+      );
+      if (Array.isArray(res?.expenseClaims)) {
+        setLocalClaims(res.expenseClaims);
+      }
+    } catch (err: any) {
+      toast.error(
+        sanitizeUserError(err, "Impossible d'actualiser les notes de frais.")
+      );
+    }
+  }, [employee.business_id, (employee as any).businessId]);
 
-    const q = tenantQuery(collection(db, "ledger_transactions"), bizId, limit(300));
-    const unsub = realtimeManager.subscribe(
-      `emp_ledger_transactions:${bizId}:${employee.id}`,
-      q,
-      (snap) => {
-        const fetched: LedgerTransaction[] = [];
-        snap.forEach((docSnap: any) => {
-          const d = docSnap.data() as LedgerTransaction;
-          const rEmpId = d.employeeId || (d as any).employee_id;
-          const rCreatedBy = (d as any).createdBy || (d as any).created_by;
-          const rEmail = (d as any).employee_email?.toLowerCase().trim();
-          if (
-            rEmpId === employee.id ||
-            rCreatedBy === employee.id ||
-            rEmpId === (employee as any).employee_id ||
-            (employee.email && rEmail === employee.email.toLowerCase().trim())
-          ) {
-            fetched.push({ id: docSnap.id, ...d });
-          }
-        });
-        setLocalLedgerTransactions(fetched);
-      },
-      (err) => console.warn("[MySalesAndExpensesSection] Firestore subscription notice:", err)
-    );
-    return () => unsub();
-  }, [employee]);
+  // Scoped transactions for this collaborator (no duplicate client onSnapshot!)
+  const employeeIdSet = useMemo(
+    () =>
+      new Set(
+        [
+          employee.id,
+          (employee as any).employee_id,
+          employee.firebase_uid,
+          (employee as any).uid,
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim())
+      ),
+    [employee]
+  );
 
-  // Combine prop transactions and live Firestore localLedgerTransactions
-  const combinedTransactions = useMemo(() => {
-    const map = new Map<string, LedgerTransaction>();
-    (transactions || []).forEach(t => { if (t && t.id) map.set(t.id, t); });
-    localLedgerTransactions.forEach(t => { if (t && t.id) map.set(t.id, t); });
-    return Array.from(map.values());
-  }, [transactions, localLedgerTransactions]);
-
-  // Resolution of transactions linked to this employee
   const myTransactions = useMemo(() => {
-    return combinedTransactions.filter(
-      (t) =>
-        t.employeeId === employee.id ||
-        (t as any).employee_id === employee.id ||
-        (t as any).createdBy === employee.id ||
-        (t as any).created_by === employee.id ||
-        (employee.email && (t as any).createdBy && (t as any).createdBy.toLowerCase().trim() === employee.email.toLowerCase().trim()) ||
-        (employee.email && (t as any).created_by && (t as any).created_by.toLowerCase().trim() === employee.email.toLowerCase().trim()) ||
-        (employee.email && (t as any).employee_email && (t as any).employee_email.toLowerCase().trim() === employee.email.toLowerCase().trim())
-    );
-  }, [combinedTransactions, employee]);
+    const empEmail = String(employee.email || "").trim().toLowerCase();
+    return (transactions || []).filter((t) => {
+      if (!t) return false;
+      const ids = [
+        t.employeeId,
+        (t as any).employee_id,
+        (t as any).employeeUid,
+        (t as any).employee_uid,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim());
+      if (ids.some((id) => employeeIdSet.has(id))) return true;
+      const txEmails = [
+        (t as any).employeeEmail,
+        (t as any).employee_email,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase());
+      if (empEmail && txEmails.includes(empEmail)) return true;
+      const createdBy = String((t as any).createdBy || (t as any).signerId || "").trim();
+      if (!ids.length && createdBy && employeeIdSet.has(createdBy)) return true;
+      return false;
+    });
+  }, [transactions, employeeIdSet, employee.email]);
 
-  // Filter closed payroll records for this employee
   const closedPayrollRecords = useMemo(() => {
-    if (!payrollRecords) return [];
-    return payrollRecords.filter((p) =>
-      ["VALIDATED", "APPROVED", "PAID", "LOCKED"].includes((p.status || "").toUpperCase())
+    return (payrollRecords || []).filter((p) =>
+      ["VALIDATED", "APPROVED", "PAID", "LOCKED", "SEALED", "FINALIZED", "CLOSED"].includes(
+        String(p.status || "").toUpperCase()
+      )
     );
   }, [payrollRecords]);
 
-  // Helper function to check if a transaction belongs to an already closed payroll period
+  // Fixed getClosedPayrollInfo (removed broken dayOfMonth <= 15 unconditional heuristic!)
   const getClosedPayrollInfo = useMemo(() => {
     return (t: LedgerTransaction): { isClosed: boolean; periodLabel?: string } => {
-      // 1. Explicit status or flags on transaction
+      const st = String(t.status || "").toUpperCase();
       if (
-        (t.status as string) === "LOCKED" ||
-        (t.status as string) === "PAID" ||
-        (t.status as string) === "CLOSED" ||
+        st === "LOCKED" ||
+        st === "PAID" ||
+        st === "CLOSED" ||
         (t as any).isLocked === true ||
         (t as any).payroll_synced === true ||
         (t as any).is_closed === true
@@ -184,545 +357,1208 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
         };
       }
 
-      if (!t.date) return { isClosed: false };
+      const tDateStr = getTxDate(t);
+      if (!tDateStr) return { isClosed: false };
+      const tYearMonth = tDateStr.slice(0, 7);
+      const dayOfMonth = parseInt(tDateStr.slice(8, 10), 10);
 
-      const tDateStr = t.date.substring(0, 10);
-      const tYearMonth = tDateStr.substring(0, 7);
-      const dayOfMonth = parseInt(tDateStr.substring(8, 10), 10);
+      for (const c of payrollCycles || []) {
+        const cStatus = String(c.status || "").toUpperCase();
+        if (!["CLOSED", "SEALED", "PAID", "FINALIZED", "LOCKED"].includes(cStatus)) continue;
+        const start = toDateOnly((c as any).period_start || (c as any).periodStart || c.startDate);
+        const end = toDateOnly((c as any).period_end || (c as any).periodEnd || c.endDate);
+        if (start && end && tDateStr >= start && tDateStr <= end) {
+          return { isClosed: true, periodLabel: c.periodKey || c.id };
+        }
+      }
 
-      // 2. Check against closed payroll records
       for (const p of closedPayrollRecords) {
-        if ((p as any).period_start && (p as any).period_end) {
-          const start = String((p as any).period_start).substring(0, 10);
-          const end = String((p as any).period_end).substring(0, 10);
-          if (tDateStr >= start && tDateStr <= end) {
-            return { isClosed: true, periodLabel: p.cycleId || "Quinzaine Clôturée" };
-          }
+        const start = toDateOnly((p as any).period_start || (p as any).periodStart);
+        const end = toDateOnly((p as any).period_end || (p as any).periodEnd);
+        if (start && end && tDateStr >= start && tDateStr <= end) {
+          return { isClosed: true, periodLabel: p.cycleId || "Période Clôturée" };
         }
 
-        const cycle = (p.cycleId || p.payroll_cycle_id || "").toUpperCase();
-        const pYearMonth = p.generated_at ? String(p.generated_at).substring(0, 7) : "";
-
+        const cycle = String(p.cycleId || p.payroll_cycle_id || "").toUpperCase();
+        const pYearMonth = p.generated_at ? String(p.generated_at).slice(0, 7) : "";
         const isSameMonth =
           pYearMonth === tYearMonth ||
           cycle.includes(tYearMonth) ||
           cycle.includes(tYearMonth.replace("-", ""));
 
         if (isSameMonth) {
-          if ((cycle.includes("Q1") || cycle.includes("QUINZAINE_1") || cycle.includes("FIRST")) && dayOfMonth <= 15) {
+          if (
+            (cycle.includes("Q1") || cycle.includes("QUINZAINE_1") || cycle.includes("FIRST")) &&
+            dayOfMonth <= 15
+          ) {
             return { isClosed: true, periodLabel: p.cycleId || "Quinzaine 1 Clôturée" };
           }
-          if ((cycle.includes("Q2") || cycle.includes("QUINZAINE_2") || cycle.includes("SECOND")) && dayOfMonth >= 16) {
+          if (
+            (cycle.includes("Q2") || cycle.includes("QUINZAINE_2") || cycle.includes("SECOND")) &&
+            dayOfMonth >= 16
+          ) {
             return { isClosed: true, periodLabel: p.cycleId || "Quinzaine 2 Clôturée" };
           }
-        }
-
-        // Generic fallback if a closed payroll record exists for current month and date <= 15
-        if (isSameMonth && dayOfMonth <= 15) {
-          return { isClosed: true, periodLabel: p.cycleId || "Quinzaine Clôturée" };
         }
       }
 
       return { isClosed: false };
     };
-  }, [closedPayrollRecords]);
+  }, [closedPayrollRecords, payrollCycles]);
 
-  // Partition employee transactions by closed status
-  const closedTransactions = useMemo(() => {
-    return myTransactions.filter((t) => getClosedPayrollInfo(t).isClosed);
-  }, [myTransactions, getClosedPayrollInfo]);
+  const closedTransactions = useMemo(
+    () => myTransactions.filter((t) => getClosedPayrollInfo(t).isClosed),
+    [myTransactions, getClosedPayrollInfo]
+  );
 
-  const activeRunningTransactions = useMemo(() => {
-    return myTransactions.filter((t) => !getClosedPayrollInfo(t).isClosed);
-  }, [myTransactions, getClosedPayrollInfo]);
+  const activeRunningTransactions = useMemo(
+    () => myTransactions.filter((t) => !getClosedPayrollInfo(t).isClosed),
+    [myTransactions, getClosedPayrollInfo]
+  );
 
-  // Active transaction set according to chosen period scope
   const activeSet = useMemo(() => {
     if (periodScope === "CLOSED_PAYROLL") return closedTransactions;
     if (periodScope === "ALL") return myTransactions;
-    return activeRunningTransactions; // Default: ACTIVE_RUNNING (unclosed period)
+    return activeRunningTransactions;
   }, [periodScope, closedTransactions, myTransactions, activeRunningTransactions]);
 
-  // Current Month calculations
-  const currentDate = new Date();
-  const currentMonthPrefix = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, "0")}`;
+  // Separate HTG and USD KPI aggregates, strictly excluding REVERSED / CANCELLED / PENDING
+  const kpiSummary = useMemo(() => {
+    const empty = { sales: 0, commissions: 0, advances: 0, excludedCount: 0 };
+    const result: Record<"HTG" | "USD", typeof empty> = {
+      HTG: { ...empty },
+      USD: { ...empty },
+    };
 
-  // Sales & Commissions for active set
-  const totalSales = activeSet
-    .filter((t) => t.type === "INCOME")
-    .reduce((acc, t) => acc + (t.amount || (t.amount_cents ? t.amount_cents / 100 : 0)), 0);
+    for (const tx of activeSet) {
+      const cur = getTxCurrency(tx);
+      const st = String(tx.status || "POSTED").toUpperCase();
+      const type = String(tx.type || "").toUpperCase();
+      const amt = getTxAmount(tx);
 
-  const commRate = useMemo(() => {
-    return CommissionEngine.resolveCommissionRate(employee, contract);
-  }, [employee, contract]);
-
-  const totalCommissions = activeSet
-    .filter((t) => t.type === "INCOME")
-    .reduce((acc, t) => {
-      const comm = (t as any).commission !== undefined ? Number((t as any).commission) : (commRate > 0 && t.amount ? t.amount * commRate : 0);
-      return acc + comm;
-    }, 0);
-
-  // Reimbursable Expenses & Advances for active set
-  const totalExpenses = activeSet
-    .filter((t) => t.type === "EXPENSE")
-    .reduce((acc, t) => acc + (t.amount || (t.amount_cents ? t.amount_cents / 100 : 0)), 0);
-
-  const totalAdvances = activeSet
-    .filter((t) => t.type === "ADVANCE")
-    .reduce((acc, t) => acc + (t.amount || (t.amount_cents ? t.amount_cents / 100 : 0)), 0);
-
-  // Live Payroll Projection (Prorated for Active Quinzaine Period)
-  const baseRate = employee.baseSalary || contract?.salaryBaseHtg || 0;
-  // Quinzaine base salary = Half monthly base salary
-  const projectedQuinzaineBase = Math.round(baseRate / 2);
-  
-  const projectedGross = projectedQuinzaineBase + totalCommissions;
-  const estOna = projectedGross > 0 ? Math.round(projectedGross * 0.06) : 0;
-  const estOfatma = projectedGross > 0 ? Math.round(projectedGross * 0.02) : 0;
-  const totalDeductions = estOna + estOfatma + totalAdvances;
-  const projectedNetPay = Math.max(0, projectedGross - totalDeductions);
-
-  // Filtered List for Table
-  const filteredTransactions = activeSet.filter((t) => {
-    if (filterType !== "ALL" && t.type !== filterType) return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchDesc = t.description?.toLowerCase().includes(q);
-      const matchCat = t.category?.toLowerCase().includes(q);
-      const matchId = t.id?.toLowerCase().includes(q);
-      if (!matchDesc && !matchCat && !matchId) return false;
+      if (type === "INCOME") {
+        if (EXCLUDED_KPI_STATUSES.has(st)) {
+          result[cur].excludedCount += 1;
+          continue;
+        }
+        result[cur].sales += amt;
+        const txDate = getTxDate(tx) || undefined;
+        const rate = CommissionEngine.resolveCommissionRate(employee, contract, txDate) ?? 0;
+        const snapComm =
+          (tx as any).commission_amount ??
+          (tx as any).commission ??
+          (tx as any).metadata?.commissionSnapshot?.commissionAmount;
+        const comm =
+          snapComm !== undefined && snapComm !== null
+            ? Number(snapComm) || 0
+            : rate > 0
+              ? amt * rate
+              : 0;
+        result[cur].commissions += comm;
+      } else if (type === "ADVANCE" && !EXCLUDED_KPI_STATUSES.has(st)) {
+        result[cur].advances += amt;
+      }
     }
-    return true;
-  });
 
-  // Handle Log Sale
-  const handleSaveSale = async (e: React.FormEvent) => {
+    return result;
+  }, [activeSet, employee, contract]);
+
+  // Expense claims KPI summary per currency
+  const claimsSummary = useMemo(() => {
+    const res = {
+      HTG: { approvedOrPosted: 0, pending: 0 },
+      USD: { approvedOrPosted: 0, pending: 0 },
+    };
+    for (const c of localClaims) {
+      const cur = c.currency === "USD" ? "USD" : "HTG";
+      if (!employeeIdSet.has(String(c.employeeId || "").trim()) && c.employeeUid !== currentActorUid) {
+        continue;
+      }
+      if (c.status === "APPROVED" || c.status === "POSTED") {
+        res[cur].approvedOrPosted += Number(c.amount || 0);
+      } else if (c.status === "PENDING") {
+        res[cur].pending += Number(c.amount || 0);
+      }
+    }
+    return res;
+  }, [localClaims, employeeIdSet, currentActorUid]);
+
+  // Unified Payroll Simulation via WorkspacePayrollSimulator (SSOT!)
+  const mergedTaxConfig = useMemo(() => {
+    const baseHistory =
+      Array.isArray(payrollTaxHistory) && payrollTaxHistory.length > 0
+        ? payrollTaxHistory
+        : Array.isArray(businessSettings?.tax_config?.history)
+          ? businessSettings.tax_config.history
+          : [];
+    if (!payrollTaxPolicy && baseHistory.length === 0) return undefined;
+    return {
+      ...(businessSettings?.tax_config || {}),
+      ...(payrollTaxPolicy || {}),
+      ...(baseHistory.length > 0 ? { history: baseHistory } : {}),
+    };
+  }, [businessSettings?.tax_config, payrollTaxPolicy, payrollTaxHistory]);
+
+  const simulation = useMemo(() => {
+    return WorkspacePayrollSimulator.simulate({
+      employee,
+      contract,
+      transactions: myTransactions,
+      expenseClaims: localClaims,
+      payrollRecords,
+      payrollCycles,
+      salaryAdvances,
+      payrollBonuses,
+      payrollDeductions,
+      businessSettings,
+      taxConfig: mergedTaxConfig,
+      selectedCycleId: selectedCycleId === "AUTO_CURRENT" ? null : selectedCycleId,
+      referenceDate: getHaitiLocalDate(),
+    });
+  }, [
+    employee,
+    contract,
+    myTransactions,
+    localClaims,
+    payrollRecords,
+    payrollCycles,
+    salaryAdvances,
+    payrollBonuses,
+    payrollDeductions,
+    businessSettings,
+    mergedTaxConfig,
+    selectedCycleId,
+  ]);
+
+  useEffect(() => {
+    if (
+      simulation.currencies.length > 0 &&
+      !simulation.currencies.includes(selectedSimCurrency)
+    ) {
+      setSelectedSimCurrency(simulation.primaryCurrency);
+    }
+  }, [simulation.currencies, simulation.primaryCurrency, selectedSimCurrency]);
+
+  const activeSimBreakdown =
+    simulation.byCurrency[selectedSimCurrency] ||
+    simulation.byCurrency[simulation.primaryCurrency];
+
+  // Filtered & paginated table rows
+  const filteredTransactions = useMemo(() => {
+    return activeSet
+      .filter((t) => {
+        if (filterType !== "ALL" && String(t.type || "").toUpperCase() !== filterType) {
+          return false;
+        }
+        if (filterCurrency !== "ALL" && getTxCurrency(t) !== filterCurrency) {
+          return false;
+        }
+        if (filterStatus !== "ALL") {
+          const st = String(t.status || "POSTED").toUpperCase();
+          if (filterStatus === "REVERSED") {
+            if (st !== "REVERSED" && st !== "CANCELLED" && st !== "CANCELED" && st !== "VOID") {
+              return false;
+            }
+          } else if (st !== filterStatus) {
+            return false;
+          }
+        }
+        const txDate = getTxDate(t);
+        if (filterStartDate && txDate && txDate < filterStartDate) return false;
+        if (filterEndDate && txDate && txDate > filterEndDate) return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase();
+          const matchDesc = String(t.description || "").toLowerCase().includes(q);
+          const matchCat = String(t.category || "").toLowerCase().includes(q);
+          const matchId = String(t.id || "").toLowerCase().includes(q);
+          if (!matchDesc && !matchCat && !matchId) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => getTxDate(b).localeCompare(getTxDate(a)));
+  }, [
+    activeSet,
+    filterType,
+    filterCurrency,
+    filterStatus,
+    filterStartDate,
+    filterEndDate,
+    searchQuery,
+  ]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredTransactions.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedTransactions = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredTransactions.slice(start, start + pageSize);
+  }, [filteredTransactions, safePage]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [periodScope, filterType, filterCurrency, filterStatus, filterStartDate, filterEndDate, searchQuery]);
+
+  const openTransactionModal = (mode: "SALE" | "SERVICE") => {
+    const decision = mode === "SERVICE" ? servicesDecision : salesDecision;
+    if (!decision.allowed) {
+      toast.error(decision.reason);
+      return;
+    }
+    setTxMode(mode);
+    setTxCategory(mode === "SERVICE" ? SERVICE_CATEGORIES[0].value : SALE_CATEGORIES[0].value);
+    setTxDate(getHaitiLocalDate());
+    setTxDescription("");
+    setTxAmount("");
+    txLastSigRef.current = "";
+    setTxIdemKey(newIdempotencyKey(`ws_${mode.toLowerCase()}`));
+    setIsTxModalOpen(true);
+  };
+
+  const openExpenseModal = () => {
+    if (!expenseDecision.allowed) {
+      toast.error(expenseDecision.reason);
+      return;
+    }
+    setExpDescription("");
+    setExpAmount("");
+    setExpCurrency("HTG");
+    setExpDate(getHaitiLocalDate());
+    setExpCategory("Frais Déplacement");
+    setExpReceiptRef("");
+    expLastSigRef.current = "";
+    setExpIdemKey(newIdempotencyKey("ws_exp"));
+    setIsExpenseModalOpen(true);
+  };
+
+  const previewRateForModal = useMemo(
+    () => CommissionEngine.resolveCommissionRate(employee, contract, txDate || undefined) ?? 0,
+    [employee, contract, txDate]
+  );
+
+  // Submit SALE / SERVICE via backend-enforced POST /api/workspace/sales
+  const handleSaveCommercialTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
-    const isServiceCategory = saleCategory !== "Vente Produits";
-    const activeDecision = isServiceCategory ? servicesDecision : salesDecision;
-    if (!activeDecision.allowed) {
-      toast.error(activeDecision.reason || "Opération commerciale non autorisée pour votre profil opérationnel.");
+    if (isSubmittingTx) return;
+
+    const decision = txMode === "SERVICE" ? servicesDecision : salesDecision;
+    if (!decision.allowed) {
+      toast.error(decision.reason);
       return;
     }
 
-    const parsedAmount = parseFloat(saleAmount);
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
-      toast.error("Veuillez saisir un montant de vente valide.");
+    const parsedAmount = parseFloat(txAmount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      toast.error("Veuillez saisir un montant valide strictement supérieur à zéro.");
       return;
     }
 
-    setIsSubmittingSale(true);
+    const bizId = employee.business_id || (employee as any).businessId;
+    if (!bizId) {
+      toast.error("Contexte d'entreprise introuvable.");
+      return;
+    }
+
+    const resolvedDescription =
+      txDescription.trim() ||
+      `${txMode === "SERVICE" ? "Prestation de service" : "Vente directe"} — ${employee.name}`;
+    const resolvedDate = txDate || getHaitiLocalDate();
+    const payloadSig = JSON.stringify({
+      bizId,
+      txMode,
+      amountCents: Math.round(parsedAmount * 100),
+      txCurrency,
+      txPaymentMethod,
+      resolvedDate,
+      txCategory,
+      resolvedDescription,
+    });
+    let effectiveKey = txIdemKey;
+    if (!effectiveKey || (txLastSigRef.current && txLastSigRef.current !== payloadSig)) {
+      effectiveKey = newIdempotencyKey(`ws_${txMode.toLowerCase()}`);
+      setTxIdemKey(effectiveKey);
+    }
+    txLastSigRef.current = payloadSig;
+
+    setIsSubmittingTx(true);
     try {
-      const calculatedCommission = Math.round(parsedAmount * commRate);
-      const newTx: LedgerTransaction = {
-        id: `TX-SALE-${Date.now()}`,
-        business_id: employee.business_id || "BIZ_DEFAULT",
-        branchId: employee.branchId || "BRANCH_DEFAULT",
-        departmentId: employee.departmentId || "DEPT_DEFAULT",
-        employeeId: employee.id,
-        employee_email: employee.email,
-        employee_name: employee.name,
-        type: "INCOME",
-        amount: parsedAmount,
-        amount_cents: Math.round(parsedAmount * 100),
-        description: saleDescription.trim() || `Vente directe - ${employee.name}`,
-        date: new Date().toISOString().split("T")[0],
-        category: saleCategory,
-        currency: "HTG",
-        status: "POSTED",
-        payment_method: salePaymentMethod,
-        source: "MANUAL",
-        isImmutable: false,
-        signerId: employee.id,
-        commission_claimed: false,
-        debit_account: "1010",
-        credit_account: "4000",
-        ...( { commission: calculatedCommission } as any)
-      };
+      const res = await safeFetchJson<{
+        entry: LedgerTransaction;
+        transactionId: string;
+        replayed?: boolean;
+      }>("/api/workspace/sales", {
+        method: "POST",
+        headers: {
+          "x-idempotency-key": effectiveKey,
+        },
+        body: JSON.stringify({
+          businessId: bizId,
+          transactionKind: txMode,
+          amount: parsedAmount,
+          amountCents: Math.round(parsedAmount * 100),
+          currency: txCurrency,
+          paymentMethod: txPaymentMethod,
+          accountingDate: resolvedDate,
+          category: txCategory,
+          description: resolvedDescription,
+          businessReference: effectiveKey,
+        }),
+      });
 
-      await LedgerRepository.save(newTx);
-      if (onAddTransactionSim) onAddTransactionSim(newTx);
+      if (res?.entry && onAddTransactionSim) {
+        onAddTransactionSim(res.entry);
+      }
+      await onRefreshWorkspaceData?.();
 
-      toast.success(`Vente de ${parsedAmount.toLocaleString("fr-FR")} HTG enregistrée avec succès! Commission: +${calculatedCommission.toLocaleString("fr-FR")} HTG.`);
-      setSaleDescription("");
-      setSaleAmount("");
-      setIsLogSaleModalOpen(false);
+      txLastSigRef.current = "";
+      setTxIdemKey(newIdempotencyKey(`ws_${txMode.toLowerCase()}`));
+      toast.success(
+        `${txMode === "SERVICE" ? "Prestation de service" : "Vente"} de ${parsedAmount.toLocaleString("fr-FR")} ${txCurrency} enregistrée.`
+      );
+      setIsTxModalOpen(false);
     } catch (err: any) {
-      console.error("Error saving sale:", err);
-      toast.error("Erreur lors de l'enregistrement de la vente: " + (err.message || "Accès refusé"));
+      toast.error(
+        sanitizeUserError(err, "Impossible d'enregistrer l'opération commerciale.")
+      );
     } finally {
-      setIsSubmittingSale(false);
+      setIsSubmittingTx(false);
     }
   };
 
-  // Handle Log Expense
-  const handleSaveExpense = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsedAmount = parseFloat(expenseAmount);
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
-      toast.error("Veuillez saisir un montant de frais valide.");
+  // Submit Note de frais (DRAFT or PENDING) via POST /api/workspace/expense-claims
+  const handleSaveExpenseClaim = async (submitImmediately: boolean) => {
+    if (isSubmittingExpense) return;
+    if (!expenseDecision.allowed) {
+      toast.error(expenseDecision.reason);
       return;
     }
 
+    const parsedAmount = parseFloat(expAmount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      toast.error("Veuillez saisir un montant de note de frais valide.");
+      return;
+    }
+    if (!expDescription.trim()) {
+      toast.error("Le motif de la dépense est obligatoire.");
+      return;
+    }
+
+    const bizId = employee.business_id || (employee as any).businessId;
+    if (!bizId) {
+      toast.error("Contexte d'entreprise introuvable.");
+      return;
+    }
+
+    const resolvedExpDate = expDate || getHaitiLocalDate();
+    const expPayloadSig = JSON.stringify({
+      bizId,
+      amountCents: Math.round(parsedAmount * 100),
+      expCurrency,
+      resolvedExpDate,
+      expCategory,
+      description: expDescription.trim(),
+      receiptRef: expReceiptRef.trim(),
+      submitImmediately,
+    });
+    let effectiveExpKey = expIdemKey;
+    if (!effectiveExpKey || (expLastSigRef.current && expLastSigRef.current !== expPayloadSig)) {
+      effectiveExpKey = newIdempotencyKey("ws_exp");
+      setExpIdemKey(effectiveExpKey);
+    }
+    expLastSigRef.current = expPayloadSig;
+
     setIsSubmittingExpense(true);
     try {
-      const newTx: LedgerTransaction = {
-        id: `TX-EXP-${Date.now()}`,
-        business_id: employee.business_id || "BIZ_DEFAULT",
-        branchId: employee.branchId || "BRANCH_DEFAULT",
-        departmentId: employee.departmentId || "DEPT_DEFAULT",
-        employeeId: employee.id,
-        employee_email: employee.email,
-        employee_name: employee.name,
-        type: "EXPENSE",
-        amount: parsedAmount,
-        amount_cents: Math.round(parsedAmount * 100),
-        description: expenseDescription.trim() || `Note de frais - ${employee.name}`,
-        date: new Date().toISOString().split("T")[0],
-        category: expenseCategory,
-        currency: "HTG",
-        status: "PENDING",
-        payment_method: "CASH",
-        source: "MANUAL",
-        isImmutable: false,
-        signerId: employee.id,
-        debit_account: "6000",
-        credit_account: "1010",
-      };
+      const res = await safeFetchJson<{ claim: ExpenseClaim }>("/api/workspace/expense-claims", {
+        method: "POST",
+        headers: {
+          "x-idempotency-key": `${effectiveExpKey}_${submitImmediately ? "sub" : "dft"}`,
+        },
+        body: JSON.stringify({
+          businessId: bizId,
+          amount: parsedAmount,
+          amountCents: Math.round(parsedAmount * 100),
+          currency: expCurrency,
+          expenseDate: resolvedExpDate,
+          category: expCategory,
+          description: expDescription.trim(),
+          receiptRef: expReceiptRef.trim(),
+          submitImmediately,
+        }),
+      });
 
-      await LedgerRepository.save(newTx);
-      if (onAddTransactionSim) onAddTransactionSim(newTx);
+      if (res?.claim) {
+        setLocalClaims((prev) => [
+          res.claim,
+          ...prev.filter((c) => c.id !== res.claim.id),
+        ]);
+      }
+      await refreshClaimsOnly();
+      await onRefreshWorkspaceData?.();
 
-      toast.success(`Demande de remboursement de ${parsedAmount.toLocaleString("fr-FR")} HTG soumise pour validation RH.`);
-      setExpenseDescription("");
-      setExpenseAmount("");
-      setIsLogExpenseModalOpen(false);
+      expLastSigRef.current = "";
+      setExpIdemKey(newIdempotencyKey("ws_exp"));
+      toast.success(
+        submitImmediately
+          ? `Note de frais de ${parsedAmount.toLocaleString("fr-FR")} ${expCurrency} soumise pour approbation.`
+          : "Brouillon de note de frais enregistré."
+      );
+      setIsExpenseModalOpen(false);
     } catch (err: any) {
-      console.error("Error saving expense:", err);
-      toast.error("Erreur lors de la soumission de la note de frais.");
+      toast.error(sanitizeUserError(err, "Impossible d'enregistrer la note de frais."));
     } finally {
       setIsSubmittingExpense(false);
     }
   };
 
+  const handleSubmitDraftClaim = async (claim: ExpenseClaim) => {
+    if (processingClaimId) return;
+    setProcessingClaimId(claim.id);
+    try {
+      const res = await safeFetchJson<{ claim: ExpenseClaim }>(
+        `/api/workspace/expense-claims/${encodeURIComponent(claim.id)}/submit`,
+        {
+          method: "POST",
+          headers: { "x-idempotency-key": `sub_${claim.id}` },
+          body: JSON.stringify({ businessId: claim.business_id }),
+        }
+      );
+      if (res?.claim) {
+        setLocalClaims((prev) => prev.map((c) => (c.id === claim.id ? res.claim : c)));
+      }
+      toast.success("Note de frais soumise pour approbation.");
+    } catch (err: any) {
+      toast.error(sanitizeUserError(err, "Impossible de soumettre le brouillon."));
+    } finally {
+      setProcessingClaimId(null);
+    }
+  };
+
+  const handleDecideClaim = async (
+    claim: ExpenseClaim,
+    decision: "APPROVED" | "REJECTED",
+    reason?: string
+  ) => {
+    if (processingClaimId) return;
+    setProcessingClaimId(claim.id);
+    try {
+      const res = await safeFetchJson<{ claim: ExpenseClaim }>(
+        `/api/workspace/expense-claims/${encodeURIComponent(claim.id)}/decision`,
+        {
+          method: "POST",
+          headers: { "x-idempotency-key": `dec_${claim.id}_${decision}` },
+          body: JSON.stringify({
+            businessId: claim.business_id,
+            decision,
+            ...(reason ? { rejectionReason: reason } : {}),
+          }),
+        }
+      );
+      if (res?.claim) {
+        setLocalClaims((prev) => prev.map((c) => (c.id === claim.id ? res.claim : c)));
+      }
+      setRejectingClaimId(null);
+      setRejectionReasonInput("");
+      toast.success(
+        decision === "APPROVED" ? "Note de frais approuvée." : "Note de frais rejetée."
+      );
+    } catch (err: any) {
+      toast.error(sanitizeUserError(err, "Impossible de traiter la décision."));
+    } finally {
+      setProcessingClaimId(null);
+    }
+  };
+
+  const handlePostClaimToLedger = async (claim: ExpenseClaim) => {
+    if (processingClaimId) return;
+    const settlementMode = settlementModeByClaim[claim.id] || "PAYABLE";
+    setProcessingClaimId(claim.id);
+    try {
+      const res = await safeFetchJson<{ claim: ExpenseClaim; ledgerEntry?: LedgerTransaction }>(
+        `/api/workspace/expense-claims/${encodeURIComponent(claim.id)}/post`,
+        {
+          method: "POST",
+          headers: { "x-idempotency-key": `post_${claim.id}_${settlementMode}` },
+          body: JSON.stringify({ businessId: claim.business_id, settlementMode }),
+        }
+      );
+      if (res?.claim) {
+        setLocalClaims((prev) => prev.map((c) => (c.id === claim.id ? res.claim : c)));
+      }
+      if (res?.ledgerEntry && onAddTransactionSim) {
+        onAddTransactionSim(res.ledgerEntry);
+      }
+      await onRefreshWorkspaceData?.();
+      toast.success("Note de frais comptabilisée au Grand Livre officiel.");
+    } catch (err: any) {
+      toast.error(sanitizeUserError(err, "Impossible de comptabiliser la note de frais."));
+    } finally {
+      setProcessingClaimId(null);
+    }
+  };
+
+  const activeCurrencyKpi = kpiSummary[selectedSimCurrency] || kpiSummary.HTG;
+
   return (
     <div className="space-y-8">
-      {/* SECTION HEADER & ACTION BUTTONS */}
-      <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-slate-800/60 pb-6">
+      {/* HEADER & ACTION BUTTONS (Phase 2: two distinct commercial buttons + Phase 3 expense claim button) */}
+      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 border-b border-slate-800/60 pb-6">
         <div>
           <h3 className="text-lg font-black text-slate-100 uppercase tracking-tight flex items-center gap-2">
             <TrendingUp className="w-5 h-5 text-emerald-400" />
-            Mes Ventes, Commissions & Notes de Frais
+            Ventes, Services, Notes de Frais & Simulation de Paie
           </h3>
           <p className="text-xs text-slate-400 font-mono mt-0.5">
-            Suivi en temps réel de votre chiffre d'affaires, commissions acquises et simulation de paie en cours.
+            Saisie sécurisée, séparation HTG/USD et estimation synchronisée avec le moteur de paie.
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2.5">
-          {canCreateAnyCommercialEntry ? (
+          <button
+            type="button"
+            disabled={!salesDecision.allowed}
+            title={salesDecision.reason}
+            onClick={() => openTransactionModal("SALE")}
+            className={`px-4 py-2 font-black text-xs uppercase tracking-wider rounded-xl transition flex items-center gap-2 ${
+              salesDecision.allowed
+                ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20 cursor-pointer"
+                : "bg-slate-900 text-slate-500 border border-slate-800 cursor-not-allowed opacity-70"
+            }`}
+          >
+            <ShoppingBag className="w-4 h-4" />
+            Saisir une vente
+          </button>
+
+          <button
+            type="button"
+            disabled={!servicesDecision.allowed}
+            title={servicesDecision.reason}
+            onClick={() => openTransactionModal("SERVICE")}
+            className={`px-4 py-2 font-black text-xs uppercase tracking-wider rounded-xl transition flex items-center gap-2 border ${
+              servicesDecision.allowed
+                ? "bg-cyan-500 hover:bg-cyan-400 text-slate-950 border-cyan-400 shadow-lg shadow-cyan-500/20 cursor-pointer"
+                : "bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed opacity-70"
+            }`}
+          >
+            <Briefcase className="w-4 h-4" />
+            Saisir un service
+          </button>
+
+          {expenseDecision.allowed ? (
             <button
-              onClick={() => {
-                if (!salesDecision.allowed && servicesDecision.allowed) {
-                  setSaleCategory("Prestation Service");
-                } else {
-                  setSaleCategory("Vente Produits");
-                }
-                setIsLogSaleModalOpen(true);
-              }}
-              className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase tracking-wider rounded-xl transition flex items-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer"
+              type="button"
+              onClick={openExpenseModal}
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs uppercase tracking-wider rounded-xl transition flex items-center gap-2 cursor-pointer"
             >
-              <PlusCircle className="w-4 h-4" />
-              {servicesDecision.allowed ? "Saisir Vente / Service" : "Saisir une Vente"}
+              <Receipt className="w-4 h-4 text-cyan-400" />
+              Déclarer une note de frais
             </button>
           ) : (
             <span
-              title={salesDecision.reason}
+              title={expenseDecision.reason}
               className="px-3.5 py-2 bg-slate-900 text-slate-500 border border-slate-800 font-bold text-xs rounded-xl flex items-center gap-2"
             >
               <Lock className="w-3.5 h-3.5 text-amber-400" />
-              Ventes/Services verrouillés ({employee.role})
+              Notes de frais verrouillées
             </span>
           )}
-          <button
-            onClick={() => setIsLogExpenseModalOpen(true)}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs uppercase tracking-wider rounded-xl transition flex items-center gap-2 cursor-pointer"
-          >
-            <Receipt className="w-4 h-4 text-cyan-400" />
-            Déclarer une Note de Frais
-          </button>
         </div>
       </div>
 
-      {/* PERIOD SCOPE SELECTOR */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-4 rounded-2xl bg-slate-950 border border-slate-800">
-        <div className="flex items-center gap-2">
+      {/* PERIOD SCOPE & SIMULATION CURRENCY BAR */}
+      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 p-4 rounded-2xl bg-slate-950 border border-slate-800">
+        <div className="flex flex-wrap items-center gap-2">
           <CalendarDays className="w-4 h-4 text-cyan-400" />
-          <span className="text-xs font-mono font-bold text-slate-200 uppercase tracking-wider">Filtrer par Période de Paie :</span>
-        </div>
-
-        <div className="flex flex-wrap gap-2 w-full sm:w-auto">
-          <button
-            onClick={() => setPeriodScope("ACTIVE_RUNNING")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-mono font-bold transition cursor-pointer flex items-center gap-2 border ${
-              periodScope === "ACTIVE_RUNNING"
-                ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/50 shadow-md shadow-emerald-500/10"
-                : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            Période En Cours (Non Clôturée)
-            <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-950 text-emerald-400 font-black">
-              {activeRunningTransactions.length}
-            </span>
-          </button>
-
-          <button
-            onClick={() => setPeriodScope("CLOSED_PAYROLL")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-mono font-bold transition cursor-pointer flex items-center gap-2 border ${
-              periodScope === "CLOSED_PAYROLL"
-                ? "bg-cyan-500/20 text-cyan-300 border-cyan-500/50 shadow-md shadow-cyan-500/10"
-                : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
-            }`}
-          >
-            <Lock className="w-3.5 h-3.5 text-cyan-400" />
-            Périodes Clôturées
-            <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-slate-800 text-slate-300 font-black">
-              {closedTransactions.length}
-            </span>
-          </button>
-
-          <button
-            onClick={() => setPeriodScope("ALL")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-mono font-bold transition cursor-pointer flex items-center gap-2 border ${
-              periodScope === "ALL"
-                ? "bg-slate-800 text-slate-100 border-slate-700"
-                : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
-            }`}
-          >
-            Toutes les Périodes
-            <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 text-slate-400 font-black">
-              {myTransactions.length}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {/* CLOSED PAYROLL NOTICE BANNER */}
-      {closedPayrollRecords.length > 0 && periodScope === "ACTIVE_RUNNING" && (
-        <div className="p-4 rounded-2xl bg-cyan-950/30 border border-cyan-500/30 text-xs font-mono text-cyan-200 flex items-start gap-3">
-          <ShieldCheck className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <span className="font-bold text-cyan-300 block uppercase">
-              Règle SSOT — Isolation de la Paie Clôturée
-            </span>
-            <p className="text-slate-300 text-[11px] leading-relaxed">
-              La paie d'une quinzaine précédente a été clôturée. Les ventes, commissions et avances correspondantes sont enregistrées dans le bulletin scellé.
-              Le tableau ci-dessous filtre automatiquement les données pour afficher <strong>uniquement la quinzaine active en cours</strong> afin qu'aucun montant déjà payé ne soit recomptabilisé.
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* KPI METRICS OVERVIEW */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* CARD 1: TOTAL SALES */}
-        <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-col justify-between space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-wider">Ventes Réalisées</span>
-            <div className="w-8 h-8 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400">
-              <ShoppingBag className="w-4 h-4" />
-            </div>
-          </div>
-          <div>
-            <div className="text-2xl font-black font-mono text-slate-100 tracking-tight">
-              {totalSales.toLocaleString("fr-FR")} HTG
-            </div>
-            <span className="text-[10px] font-mono text-slate-500 mt-1 block">
-              {periodScope === "ACTIVE_RUNNING" ? "Volume quinzaine en cours" : "Volume sélectionné"}
-            </span>
-          </div>
-        </div>
-
-        {/* CARD 2: COMMISSIONS EARNED */}
-        <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-col justify-between space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-wider">Commissions Acquises</span>
-            <div className="w-8 h-8 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400">
-              <TrendingUp className="w-4 h-4" />
-            </div>
-          </div>
-          <div>
-            <div className="text-2xl font-black font-mono text-cyan-400 tracking-tight">
-              +{totalCommissions.toLocaleString("fr-FR")} HTG
-            </div>
-            <span className="text-[10px] font-mono text-slate-500 mt-1 block">
-              Taux commission: {CommissionEngine.formatCommissionRateDisplay(commRate)}
-            </span>
-          </div>
-        </div>
-
-        {/* CARD 3: EXPENSES & ADVANCES */}
-        <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-col justify-between space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-wider">Frais & Avances</span>
-            <div className="w-8 h-8 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
-              <Receipt className="w-4 h-4" />
-            </div>
-          </div>
-          <div>
-            <div className="text-2xl font-black font-mono text-amber-400 tracking-tight">
-              {(totalExpenses + totalAdvances).toLocaleString("fr-FR")} HTG
-            </div>
-            <div className="text-[10px] font-mono text-slate-500 mt-1 flex justify-between">
-              <span>Frais: {totalExpenses} HTG</span>
-              <span>Avances: {totalAdvances} HTG</span>
-            </div>
-          </div>
-        </div>
-
-        {/* CARD 4: LIVE PROJECTED NET PAY */}
-        <div className="p-5 rounded-2xl bg-gradient-to-br from-cyan-950/40 to-slate-950 border border-cyan-500/30 flex flex-col justify-between space-y-3 shadow-xl">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-mono font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1">
-              <Sparkles className="w-3 h-3 text-cyan-400" /> Paie Net Provisoire
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center text-cyan-300">
-              <Calculator className="w-4 h-4" />
-            </div>
-          </div>
-          <div>
-            <div className="text-2xl font-black font-mono text-cyan-300 tracking-tight">
-              {projectedNetPay.toLocaleString("fr-FR")} HTG
-            </div>
-            <span className="text-[10px] font-mono text-slate-400 mt-1 block">
-              Provisoire quinzaine active (post-déductions)
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* LIVE PAYROLL PROJECTION BREAKDOWN BANNER */}
-      <div className="p-6 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-          <h4 className="text-xs font-black text-slate-200 uppercase tracking-wider flex items-center gap-2">
-            <Calculator className="w-4 h-4 text-cyan-400" />
-            Simulation Bulletin de Paie — Quinzaine En Cours ({currentDate.toLocaleDateString("fr-FR", { month: "long", year: "numeric" }).toUpperCase()})
-          </h4>
-          <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-0.5 rounded uppercase font-bold">
-            PROJECTION TEMPS RÉEL
+          <span className="text-xs font-mono font-bold text-slate-200 uppercase tracking-wider">
+            Périmètre :
           </span>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs font-mono">
-          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-            <span className="text-[9px] text-slate-400 uppercase block">Base Quinzaine</span>
-            <span className="text-slate-200 font-bold">{projectedQuinzaineBase.toLocaleString("fr-FR")} HTG</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-            <span className="text-[9px] text-slate-400 uppercase block">+ Commissions</span>
-            <span className="text-emerald-400 font-bold">+{totalCommissions.toLocaleString("fr-FR")} HTG</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-            <span className="text-[9px] text-slate-400 uppercase block">= Salaire Brut</span>
-            <span className="text-cyan-300 font-bold">{projectedGross.toLocaleString("fr-FR")} HTG</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-            <span className="text-[9px] text-slate-400 uppercase block">- Retenue ONA (6%)</span>
-            <span className="text-rose-400 font-bold">-{estOna.toLocaleString("fr-FR")} HTG</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-            <span className="text-[9px] text-slate-400 uppercase block">- Retenue OFATMA (2%)</span>
-            <span className="text-rose-400 font-bold">-{estOfatma.toLocaleString("fr-FR")} HTG</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-cyan-950/60 border border-cyan-500/30">
-            <span className="text-[9px] text-cyan-300 uppercase block font-bold">ESTIMATION NET</span>
-            <span className="text-cyan-300 font-black text-sm">{projectedNetPay.toLocaleString("fr-FR")} HTG</span>
-          </div>
-        </div>
-      </div>
-
-      {/* FILTER & SEARCH BAR */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-        <div className="flex items-center gap-1.5 overflow-x-auto w-full sm:w-auto pb-1 sm:pb-0">
-          {(["ALL", "INCOME", "EXPENSE", "ADVANCE"] as const).map((t) => (
+          {(
+            [
+              { id: "ACTIVE_RUNNING", label: "Période en cours", count: activeRunningTransactions.length },
+              { id: "CLOSED_PAYROLL", label: "Périodes clôturées", count: closedTransactions.length },
+              { id: "ALL", label: "Tout", count: myTransactions.length },
+            ] as const
+          ).map((scope) => (
             <button
-              key={t}
-              onClick={() => setFilterType(t)}
-              className={`px-3 py-1.5 rounded-lg text-[10px] font-mono font-bold uppercase tracking-wider transition cursor-pointer border ${
-                filterType === t
-                  ? "bg-cyan-500 text-slate-950 border-cyan-400 font-black"
+              key={scope.id}
+              type="button"
+              onClick={() => setPeriodScope(scope.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition cursor-pointer flex items-center gap-2 border ${
+                periodScope === scope.id
+                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/50"
                   : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
               }`}
             >
-              {t === "ALL" && "Toutes les opérations"}
-              {t === "INCOME" && "Ventes (Revenus)"}
-              {t === "EXPENSE" && "Notes de Frais"}
-              {t === "ADVANCE" && "Avances Reçues"}
+              <span>{scope.label}</span>
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-950 text-slate-300 font-black">
+                {scope.count}
+              </span>
             </button>
           ))}
         </div>
 
-        <div className="relative w-full sm:w-64">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Rechercher une opération..."
-            className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-1.5 pr-8 rounded-xl text-xs text-slate-200 outline-none font-sans"
-          />
-          <Search className="w-3.5 h-3.5 text-slate-500 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-mono text-slate-400 uppercase">Devise affichée :</span>
+          {(["HTG", "USD"] as const).map((cur) => (
+            <button
+              key={cur}
+              type="button"
+              onClick={() => setSelectedSimCurrency(cur)}
+              className={`px-3 py-1 rounded-lg text-xs font-mono font-black border transition cursor-pointer ${
+                selectedSimCurrency === cur
+                  ? "bg-cyan-500 text-slate-950 border-cyan-400"
+                  : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
+              }`}
+            >
+              {cur}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* TRANSACTIONS TABLE */}
+      {/* KPI METRICS OVERVIEW (Strictly separated by currency & excluding reversed/cancelled/pending) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-col justify-between space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-wider">
+              Ventes Valides ({selectedSimCurrency})
+            </span>
+            <ShoppingBag className="w-4 h-4 text-emerald-400" />
+          </div>
+          <div>
+            <div className="text-2xl font-black font-mono text-slate-100">
+              {activeCurrencyKpi.sales.toLocaleString("fr-FR")} {selectedSimCurrency}
+            </div>
+            <span className="text-[10px] font-mono text-slate-500 mt-1 block">
+              {activeCurrencyKpi.excludedCount > 0
+                ? `${activeCurrencyKpi.excludedCount} opération(s) annulée(s)/en attente exclue(s)`
+                : "Hors écritures annulées ou en attente"}
+            </span>
+          </div>
+        </div>
+
+        <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-col justify-between space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-wider">
+              Commissions ({selectedSimCurrency})
+            </span>
+            <TrendingUp className="w-4 h-4 text-cyan-400" />
+          </div>
+          <div>
+            <div className="text-2xl font-black font-mono text-cyan-400">
+              +{Math.round(activeCurrencyKpi.commissions * 100) / 100} {selectedSimCurrency}
+            </div>
+            <span className="text-[10px] font-mono text-slate-500 mt-1 block">
+              Taux actuel: {CommissionEngine.formatCommissionRateDisplay(previewRateForModal)}
+            </span>
+          </div>
+        </div>
+
+        <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 flex flex-col justify-between space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-wider">
+              Notes de Frais & Avances ({selectedSimCurrency})
+            </span>
+            <Receipt className="w-4 h-4 text-amber-400" />
+          </div>
+          <div>
+            <div className="text-xl font-black font-mono text-amber-400">
+              Frais approuvés: {claimsSummary[selectedSimCurrency].approvedOrPosted.toLocaleString("fr-FR")} {selectedSimCurrency}
+            </div>
+            <div className="text-[10px] font-mono text-slate-400 mt-1 flex justify-between">
+              <span>En attente: {claimsSummary[selectedSimCurrency].pending.toLocaleString("fr-FR")}</span>
+              <span>Avances: {activeCurrencyKpi.advances.toLocaleString("fr-FR")}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="p-5 rounded-2xl bg-gradient-to-br from-cyan-950/40 to-slate-950 border border-cyan-500/30 flex flex-col justify-between space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-mono font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1">
+              <Sparkles className="w-3 h-3 text-cyan-400" /> Estimation Net ({selectedSimCurrency})
+            </span>
+            <Calculator className="w-4 h-4 text-cyan-300" />
+          </div>
+          <div>
+            <div className="text-2xl font-black font-mono text-cyan-300">
+              {(activeSimBreakdown?.netPayEstimate ?? 0).toLocaleString("fr-FR")} {selectedSimCurrency}
+            </div>
+            <span className="text-[10px] font-mono text-slate-400 mt-1 block">
+              {activeSimBreakdown?.state === "PAIE_CLOTUREE"
+                ? "Paie clôturée / finale"
+                : activeSimBreakdown?.state === "CALCULE_MOTEUR_PAIE"
+                  ? "Calculé par le moteur de paie"
+                  : "Estimation en cours (lecture seule)"}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* PHASE 5: PAYROLL SIMULATION BREAKDOWN */}
+      <div className="p-6 rounded-2xl bg-slate-950 border border-slate-800 space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800/80 pb-4">
+          <div>
+            <h4 className="text-xs font-black text-slate-100 uppercase tracking-wider flex items-center gap-2">
+              <Calculator className="w-4 h-4 text-cyan-400" />
+              Suivi & Simulation de Paie ({activeSimBreakdown?.periodLabel || simulation.periodLabel})
+            </h4>
+            <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
+              Période : {activeSimBreakdown?.periodStart} → {activeSimBreakdown?.periodEnd} | Régime :{" "}
+              {activeSimBreakdown?.payRegime} ({activeSimBreakdown?.frequency})
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={selectedCycleId}
+              onChange={(e) => setSelectedCycleId(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs font-mono text-slate-200 outline-none"
+            >
+              <option value="AUTO_CURRENT">Période active automatique</option>
+              {payrollCycles.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.periodKey || c.id} ({c.status})
+                </option>
+              ))}
+            </select>
+
+            <span
+              className={`text-[10px] font-mono px-2.5 py-1 rounded-lg uppercase font-black border ${
+                activeSimBreakdown?.state === "PAIE_CLOTUREE"
+                  ? "bg-slate-900 text-cyan-300 border-cyan-500/40"
+                  : activeSimBreakdown?.state === "CALCULE_MOTEUR_PAIE"
+                    ? "bg-indigo-500/10 text-indigo-300 border-indigo-500/30"
+                    : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+              }`}
+            >
+              {activeSimBreakdown?.state === "PAIE_CLOTUREE"
+                ? "Paie clôturée / finale"
+                : activeSimBreakdown?.state === "CALCULE_MOTEUR_PAIE"
+                  ? "Calculé par le moteur de paie"
+                  : "Estimation en cours"}
+            </span>
+          </div>
+        </div>
+
+        {activeSimBreakdown && (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs font-mono">
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[9px] text-slate-400 uppercase block">Base Période</span>
+                <span className="text-slate-100 font-bold">
+                  {activeSimBreakdown.baseSalary.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[9px] text-slate-400 uppercase block">Ventes Éligibles</span>
+                <span className="text-slate-100 font-bold">
+                  {activeSimBreakdown.commissionEligibleSalesTotal.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+                {activeSimBreakdown.excludedSalesCount > 0 && (
+                  <span className="text-[9px] text-amber-400 block">
+                    ({activeSimBreakdown.excludedSalesCount} exclue(s))
+                  </span>
+                )}
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[9px] text-slate-400 uppercase block">
+                  + Commissions ({activeSimBreakdown.effectiveCommissionRateDisplay})
+                </span>
+                <span className="text-emerald-400 font-bold">
+                  +{activeSimBreakdown.commissionsEarned.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[9px] text-slate-400 uppercase block">+ Primes / Heures Sup</span>
+                <span className="text-emerald-300 font-bold">
+                  +{(activeSimBreakdown.bonusesAndPrimes + activeSimBreakdown.overtimePay).toLocaleString("fr-FR")}{" "}
+                  {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-[9px] text-slate-400 uppercase block">= Salaire Brut</span>
+                <span className="text-cyan-300 font-bold">
+                  {activeSimBreakdown.grossPay.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-cyan-950/60 border border-cyan-500/30">
+                <span className="text-[9px] text-cyan-300 uppercase block font-bold">NET ESTIMÉ</span>
+                <span className="text-cyan-200 font-black text-sm">
+                  {activeSimBreakdown.netPayEstimate.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs font-mono">
+              <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 flex justify-between items-center">
+                <span className="text-slate-400">
+                  ONA Salarié ({activeSimBreakdown.statutoryDeductions.onaEnabled ? `${Math.round(activeSimBreakdown.statutoryDeductions.onaEmployeeRate * 10000) / 100}%` : "OFF"})
+                </span>
+                <span className="text-rose-400 font-bold">
+                  -{activeSimBreakdown.statutoryDeductions.onaEmployee.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 flex justify-between items-center">
+                <span className="text-slate-400">
+                  OFATMA Salarié ({activeSimBreakdown.statutoryDeductions.ofatmaEnabled ? `${Math.round(activeSimBreakdown.statutoryDeductions.ofatmaEmployeeRate * 10000) / 100}%` : "OFF"})
+                </span>
+                <span className="text-rose-400 font-bold">
+                  -{activeSimBreakdown.statutoryDeductions.ofatmaEmployee.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 flex justify-between items-center">
+                <span className="text-slate-400">Avances & Retenues</span>
+                <span className="text-rose-400 font-bold">
+                  -{(activeSimBreakdown.advancesDeducted + activeSimBreakdown.manualDeductions + activeSimBreakdown.penalties).toLocaleString("fr-FR")}{" "}
+                  {activeSimBreakdown.currency}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-emerald-950/20 border border-emerald-800/40 flex justify-between items-center">
+                <span className="text-emerald-300">Notes Frais Approuvées</span>
+                <span className="text-emerald-300 font-bold">
+                  +{activeSimBreakdown.approvedExpensesReimbursement.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-1">
+              <span>
+                Charges patronales (non déduites du net salarié) : ONA +{activeSimBreakdown.statutoryDeductions.onaEmployer.toLocaleString("fr-FR")} | OFATMA +{activeSimBreakdown.statutoryDeductions.ofatmaEmployer.toLocaleString("fr-FR")} {activeSimBreakdown.currency}
+              </span>
+              {activeSimBreakdown.survivalFloorApplied && (
+                <span className="text-amber-300 font-semibold">
+                  Plancher de survie appliqué ({activeSimBreakdown.survivalFloorAmount.toLocaleString("fr-FR")} {activeSimBreakdown.currency})
+                </span>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* PHASE 3: DEDICATED EXPENSE CLAIMS WORKFLOW PANEL */}
+      <div className="p-6 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <div>
+            <h4 className="text-xs font-black text-slate-100 uppercase tracking-wider flex items-center gap-2">
+              <Receipt className="w-4 h-4 text-cyan-400" />
+              Notes de Frais (Workflow Brouillon → Attente → Approuvée → Comptabilisée)
+            </h4>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Séparées du Grand Livre officiel tant qu&apos;elles ne sont pas approuvées et comptabilisées (séparation Maker-Checker).
+            </p>
+          </div>
+          <span className="text-[10px] font-mono text-slate-400">
+            {localClaims.length} note(s) de frais
+          </span>
+        </div>
+
+        {localClaims.length === 0 ? (
+          <p className="text-xs text-slate-500 py-4 text-center font-mono">
+            Aucune note de frais déclarée.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {localClaims.map((claim) => {
+              const isOwnerOfClaim =
+                claim.createdByUid === currentActorUid || claim.employeeUid === currentActorUid;
+              const isApproverOfClaim = claim.reviewedByUid === currentActorUid;
+              const canApproveThisClaim = canDecideClaims && !isOwnerOfClaim;
+              const canPostThisClaim = canDecideClaims && !isOwnerOfClaim && !isApproverOfClaim;
+              const isBusy = processingClaimId === claim.id;
+
+              return (
+                <div
+                  key={claim.id}
+                  className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-slate-100">{claim.description}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                          claim.status === "POSTED"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : claim.status === "APPROVED"
+                              ? "bg-cyan-500/20 text-cyan-300"
+                              : claim.status === "REJECTED"
+                                ? "bg-rose-500/20 text-rose-300"
+                                : claim.status === "PENDING"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        {claim.status}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      {claim.expenseDate} • {claim.employeeName} • {claim.category}
+                      {claim.receiptRef ? ` • Pièce: ${claim.receiptRef}` : ""}
+                      {claim.ledgerTransactionId ? ` • GL: ${claim.ledgerTransactionId}` : ""}
+                    </div>
+                    {claim.rejectionReason && (
+                      <div className="text-[11px] text-rose-300">
+                        Motif rejet : {claim.rejectionReason}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-black text-slate-100 mr-2">
+                      {Number(claim.amount || 0).toLocaleString("fr-FR")} {claim.currency}
+                    </span>
+
+                    {claim.status === "DRAFT" && isOwnerOfClaim && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleSubmitDraftClaim(claim)}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-[11px] flex items-center gap-1"
+                      >
+                        <Send className="w-3 h-3" /> Soumettre
+                      </button>
+                    )}
+
+                    {claim.status === "PENDING" && canApproveThisClaim && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleDecideClaim(claim, "APPROVED")}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] flex items-center gap-1"
+                        >
+                          <CheckCircle2 className="w-3 h-3" /> Approuver
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setRejectingClaimId(claim.id);
+                            setRejectionReasonInput("");
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 font-bold text-[11px] flex items-center gap-1"
+                        >
+                          <XCircle className="w-3 h-3" /> Rejeter
+                        </button>
+                      </>
+                    )}
+
+                    {claim.status === "APPROVED" && canPostThisClaim && (
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          aria-label="Mode de règlement comptable"
+                          disabled={isBusy}
+                          value={settlementModeByClaim[claim.id] || "PAYABLE"}
+                          onChange={(e) =>
+                            setSettlementModeByClaim((prev) => ({
+                              ...prev,
+                              [claim.id]: e.target.value as "PAYABLE" | "CASH" | "BANK",
+                            }))
+                          }
+                          className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] font-mono text-slate-200 outline-none"
+                        >
+                          <option value="PAYABLE">À payer (2100)</option>
+                          <option value="CASH">Caisse (1000)</option>
+                          <option value="BANK">Banque (1010)</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handlePostClaimToLedger(claim)}
+                          className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-slate-950 font-black text-[11px] flex items-center gap-1"
+                        >
+                          <BookOpenCheck className="w-3 h-3" /> Comptabiliser GL
+                        </button>
+                      </div>
+                    )}
+
+                    {claim.status === "PENDING" && canDecideClaims && isOwnerOfClaim && (
+                      <span className="text-[10px] font-mono text-amber-400 border border-amber-700/50 bg-amber-950/30 px-2 py-1 rounded">
+                        Maker-Checker : validation tierce requise
+                      </span>
+                    )}
+
+                    {claim.status === "APPROVED" &&
+                      canDecideClaims &&
+                      (isOwnerOfClaim || isApproverOfClaim) && (
+                        <span className="text-[10px] font-mono text-amber-400 border border-amber-700/50 bg-amber-950/30 px-2 py-1 rounded">
+                          Séparation Maker-Checker : comptabilisation par un tiers requise
+                        </span>
+                      )}
+                  </div>
+
+                  {rejectingClaimId === claim.id && (
+                    <div className="w-full flex gap-2 pt-2 border-t border-slate-800">
+                      <input
+                        type="text"
+                        value={rejectionReasonInput}
+                        onChange={(e) => setRejectionReasonInput(e.target.value)}
+                        placeholder="Motif obligatoire du rejet..."
+                        className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy || !rejectionReasonInput.trim()}
+                        onClick={() =>
+                          handleDecideClaim(claim, "REJECTED", rejectionReasonInput.trim())
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold disabled:opacity-50"
+                      >
+                        Confirmer Rejet
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRejectingClaimId(null)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* FILTER & SEARCH BAR (Phase 7: Type, Currency, Status, Date range, Search) */}
+      <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(["ALL", "INCOME", "EXPENSE", "ADVANCE"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setFilterType(t)}
+                className={`px-3 py-1.5 rounded-lg text-[10px] font-mono font-bold uppercase tracking-wider transition cursor-pointer border ${
+                  filterType === t
+                    ? "bg-cyan-500 text-slate-950 border-cyan-400 font-black"
+                    : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
+                }`}
+              >
+                {t === "ALL" && "Tout"}
+                {t === "INCOME" && "Ventes & Services"}
+                {t === "EXPENSE" && "Frais GL"}
+                {t === "ADVANCE" && "Avances"}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={filterCurrency}
+              onChange={(e) => setFilterCurrency(e.target.value as any)}
+              className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 outline-none"
+            >
+              <option value="ALL">Devises: Toutes</option>
+              <option value="HTG">HTG</option>
+              <option value="USD">USD</option>
+            </select>
+
+            <select
+              value={filterStatus}
+              onChange={(e) => setFilterStatus(e.target.value as any)}
+              className={`bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 outline-none`}
+            >
+              <option value="ALL">Statut: Tous</option>
+              <option value="POSTED">POSTED</option>
+              <option value="REVERSED">Annulées / Contrepassées</option>
+              <option value="PENDING">PENDING</option>
+            </select>
+
+            <input
+              type="date"
+              value={filterStartDate}
+              onChange={(e) => setFilterStartDate(e.target.value)}
+              className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 outline-none"
+              title="Date début"
+            />
+            <input
+              type="date"
+              value={filterEndDate}
+              onChange={(e) => setFilterEndDate(e.target.value)}
+              className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 outline-none"
+              title="Date fin"
+            />
+
+            <div className="relative w-48">
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Rechercher..."
+                className="w-full bg-slate-900 border border-slate-800 focus:border-cyan-500 px-3 py-1.5 pr-8 rounded-lg text-xs text-slate-200 outline-none"
+              />
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* TRANSACTIONS TABLE + PAGINATION */}
       <div className="rounded-2xl border border-slate-800 overflow-hidden bg-slate-950">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-slate-900/80 border-b border-slate-800 text-[10px] font-mono uppercase text-slate-400 tracking-wider">
                 <th className="py-3 px-4">Date & Réf</th>
-                <th className="py-3 px-4">Description / Client</th>
+                <th className="py-3 px-4">Description</th>
                 <th className="py-3 px-4">Catégorie</th>
                 <th className="py-3 px-4">Type</th>
-                <th className="py-3 px-4 text-right">Montant (HTG)</th>
-                <th className="py-3 px-4 text-right">Commission (HTG)</th>
-                <th className="py-3 px-4 text-center">Statut Paie</th>
+                <th className="py-3 px-4 text-right">Montant</th>
+                <th className="py-3 px-4 text-right">Commission</th>
+                <th className="py-3 px-4 text-center">Statut</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 text-xs font-sans">
-              {filteredTransactions.length === 0 ? (
+              {paginatedTransactions.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-slate-500 text-xs font-mono">
                     Aucune transaction trouvée pour les critères sélectionnés.
                   </td>
                 </tr>
               ) : (
-                filteredTransactions.map((tx) => {
+                paginatedTransactions.map((tx) => {
                   const isIncome = tx.type === "INCOME";
                   const isExpense = tx.type === "EXPENSE";
                   const isAdvance = tx.type === "ADVANCE";
-                  const comm = (tx as any).commission || (isIncome ? tx.amount * commRate : 0);
+                  const cur = getTxCurrency(tx);
+                  const amt = getTxAmount(tx);
+                  const st = String(tx.status || "POSTED").toUpperCase();
+                  const isExcluded = EXCLUDED_KPI_STATUSES.has(st);
+                  const txDate = getTxDate(tx) || "-";
+                  const txRate =
+                    CommissionEngine.resolveCommissionRate(
+                      employee,
+                      contract,
+                      txDate !== "-" ? txDate : undefined
+                    ) ?? 0;
+                  const comm = isExcluded
+                    ? 0
+                    : (tx as any).commission_amount ??
+                      (tx as any).commission ??
+                      (isIncome ? amt * txRate : 0);
                   const closedInfo = getClosedPayrollInfo(tx);
+                  const payMethod = (tx as any).paymentMethod || tx.payment_method;
 
                   return (
                     <tr key={tx.id} className="hover:bg-slate-900/40 transition-colors">
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-300">
-                        <div>{tx.date || "2026-08-24"}</div>
-                        <div className="text-[9px] text-slate-500 font-mono uppercase">{tx.id}</div>
+                        <div>{txDate}</div>
+                        <div className="text-[9px] text-slate-500 uppercase">{tx.id}</div>
                       </td>
 
                       <td className="py-3 px-4 font-bold text-slate-200">
                         {tx.description}
-                        {tx.payment_method && (
-                          <span className="ml-2 text-[9px] font-mono px-1.5 py-0.2 bg-slate-900 border border-slate-800 text-slate-400 rounded">
-                            {tx.payment_method}
+                        {payMethod && (
+                          <span className="ml-2 text-[9px] font-mono px-1.5 py-0.5 bg-slate-900 border border-slate-800 text-slate-400 rounded">
+                            {payMethod}
                           </span>
                         )}
                       </td>
@@ -732,28 +1568,50 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
                       </td>
 
                       <td className="py-3 px-4 font-mono text-[10px] uppercase font-bold">
-                        {isIncome && <span className="text-emerald-400">VENTE (REVENU)</span>}
-                        {isExpense && <span className="text-amber-400">NOTE DE FRAIS</span>}
-                        {isAdvance && <span className="text-rose-400">AVANCE SALAIRE</span>}
+                        {isIncome && (
+                          <span className="text-emerald-400">
+                            {(tx as any).transactionKind === "SERVICE" ? "SERVICE" : "VENTE"}
+                          </span>
+                        )}
+                        {isExpense && <span className="text-amber-400">FRAIS GL</span>}
+                        {isAdvance && <span className="text-rose-400">AVANCE</span>}
+                        {!isIncome && !isExpense && !isAdvance && (
+                          <span className="text-slate-400">{tx.type}</span>
+                        )}
                       </td>
 
-                      <td className={`py-3 px-4 text-right font-mono font-bold ${isIncome ? "text-emerald-400" : "text-slate-200"}`}>
-                        {isIncome ? "+" : "-"}{tx.amount.toLocaleString("fr-FR")} HTG
+                      <td
+                        className={`py-3 px-4 text-right font-mono font-bold ${
+                          isExcluded
+                            ? "text-slate-500 line-through"
+                            : isIncome
+                              ? "text-emerald-400"
+                              : "text-slate-200"
+                        }`}
+                      >
+                        {isIncome ? "+" : "-"}
+                        {amt.toLocaleString("fr-FR")} {cur}
                       </td>
 
                       <td className="py-3 px-4 text-right font-mono font-bold text-cyan-400">
-                        {isIncome ? `+${comm.toLocaleString("fr-FR")} HTG` : "-"}
+                        {isIncome && !isExcluded
+                          ? `+${(Math.round(Number(comm) * 100) / 100).toLocaleString("fr-FR")} ${cur}`
+                          : "-"}
                       </td>
 
                       <td className="py-3 px-4 text-center">
-                        {closedInfo.isClosed ? (
+                        {isExcluded ? (
+                          <span className="text-[9px] font-mono px-2 py-0.5 rounded-full uppercase font-bold border bg-rose-500/10 text-rose-300 border-rose-500/30">
+                            {st} (Exclu)
+                          </span>
+                        ) : closedInfo.isClosed ? (
                           <span className="text-[9px] font-mono px-2 py-0.5 rounded-full uppercase font-bold border bg-slate-900 text-slate-300 border-slate-700 inline-flex items-center gap-1">
                             <Lock className="w-2.5 h-2.5 text-cyan-400" />
-                            {closedInfo.periodLabel || "Clôturé en Paie"}
+                            {closedInfo.periodLabel || "Clôturé"}
                           </span>
                         ) : (
                           <span className="text-[9px] font-mono px-2 py-0.5 rounded-full uppercase font-bold border bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
-                            En Cours (À venir)
+                            En cours
                           </span>
                         )}
                       </td>
@@ -764,13 +1622,43 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
             </tbody>
           </table>
         </div>
+
+        {/* Pagination */}
+        {filteredTransactions.length > pageSize && (
+          <div className="flex items-center justify-between px-4 py-3 border-t border-slate-800 bg-slate-900/40 text-xs font-mono text-slate-400">
+            <span>
+              Page {safePage} / {totalPages} ({filteredTransactions.length} opérations)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 disabled:opacity-40 flex items-center gap-1"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> Préc.
+              </button>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 disabled:opacity-40 flex items-center gap-1"
+              >
+                Suiv. <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* LOG SALE MODAL */}
+      {/* SHARED MODAL: NOUVELLE TRANSACTION (SALE / SERVICE) */}
       <AnimatePresence>
-        {isLogSaleModalOpen && (
+        {isTxModalOpen && (
           <div className="fixed inset-0 z-[10001] flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setIsLogSaleModalOpen(false)} />
+            <div
+              className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
+              onClick={() => !isSubmittingTx && setIsTxModalOpen(false)}
+            />
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -780,40 +1668,83 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <h4 className="font-black text-slate-100 uppercase tracking-tight flex items-center gap-2 text-sm">
                   <PlusCircle className="w-4 h-4 text-emerald-400" />
-                  Saisir une Vente / Transaction
+                  Nouvelle transaction
                 </h4>
-                <button onClick={() => setIsLogSaleModalOpen(false)} className="text-slate-400 hover:text-slate-200">
+                <button
+                  type="button"
+                  disabled={isSubmittingTx}
+                  onClick={() => setIsTxModalOpen(false)}
+                  className="text-slate-400 hover:text-slate-200"
+                >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <form onSubmit={handleSaveSale} className="space-y-4">
+              {/* Mode Switcher (strictly respects RBAC + profile + toggles) */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={!salesDecision.allowed}
+                  onClick={() => {
+                    setTxMode("SALE");
+                    setTxCategory(SALE_CATEGORIES[0].value);
+                  }}
+                  className={`py-2 px-3 rounded-xl text-xs font-black uppercase border transition ${
+                    txMode === "SALE"
+                      ? "bg-emerald-500 text-slate-950 border-emerald-400"
+                      : "bg-slate-950 text-slate-400 border-slate-800"
+                  } disabled:opacity-40`}
+                >
+                  Vente Produits
+                </button>
+                <button
+                  type="button"
+                  disabled={!servicesDecision.allowed}
+                  onClick={() => {
+                    setTxMode("SERVICE");
+                    setTxCategory(SERVICE_CATEGORIES[0].value);
+                  }}
+                  className={`py-2 px-3 rounded-xl text-xs font-black uppercase border transition ${
+                    txMode === "SERVICE"
+                      ? "bg-cyan-500 text-slate-950 border-cyan-400"
+                      : "bg-slate-950 text-slate-400 border-slate-800"
+                  } disabled:opacity-40`}
+                >
+                  Prestation Service
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveCommercialTransaction} className="space-y-4">
                 <div>
                   <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                    Description / Nom du Client *
+                    Description / Client *
                   </label>
                   <input
                     type="text"
                     required
-                    value={saleDescription}
-                    onChange={(e) => setSaleDescription(e.target.value)}
-                    placeholder="ex: Vente Client Cabinet Audit #102"
+                    value={txDescription}
+                    onChange={(e) => setTxDescription(e.target.value)}
+                    placeholder={
+                      txMode === "SERVICE"
+                        ? "ex: Prestation complète client..."
+                        : "ex: Vente pack produits #102"
+                    }
                     className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none"
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
                     <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                      Montant Vente (HTG) *
+                      Montant *
                     </label>
                     <input
                       type="number"
                       required
-                      min="1"
+                      min="0.01"
                       step="any"
-                      value={saleAmount}
-                      onChange={(e) => setSaleAmount(e.target.value)}
+                      value={txAmount}
+                      onChange={(e) => setTxAmount(e.target.value)}
                       placeholder="5000"
                       className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
                     />
@@ -821,54 +1752,75 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
 
                   <div>
                     <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                      Mode de Paiement
+                      Devise
                     </label>
                     <select
-                      value={salePaymentMethod}
-                      onChange={(e) => setSalePaymentMethod(e.target.value as any)}
-                      className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                      value={txCurrency}
+                      onChange={(e) => setTxCurrency(e.target.value as "HTG" | "USD")}
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                    >
+                      <option value="HTG">HTG</option>
+                      <option value="USD">USD</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
+                      Mode de paiement
+                    </label>
+                    <select
+                      value={txPaymentMethod}
+                      onChange={(e) => setTxPaymentMethod(e.target.value as any)}
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
                     >
                       <option value="MONCASH">MonCash</option>
                       <option value="NATCASH">NatCash</option>
                       <option value="CASH">Comptant (Cash)</option>
                       <option value="BANK">Virement Bancaire</option>
-                      <option value="CARD">Carte de Crédit</option>
+                      <option value="CARD">Carte</option>
                     </select>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
+                      Date (Haïti)
+                    </label>
+                    <input
+                      type="date"
+                      value={txDate}
+                      onChange={(e) => setTxDate(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                    />
                   </div>
                 </div>
 
                 <div>
                   <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                    Catégorie de Produit / Service
+                    Catégorie ({txMode === "SERVICE" ? "Services" : "Produits"})
                   </label>
                   <select
-                    value={saleCategory}
-                    onChange={(e) => setSaleCategory(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                    value={txCategory}
+                    onChange={(e) => setTxCategory(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
                   >
-                    {salesDecision.allowed && (
-                      <option value="Vente Produits">Vente Produits & Marchandises</option>
-                    )}
-                    {servicesDecision.allowed && (
-                      <>
-                        <option value="Prestation Service">Prestation de Service / Conseil</option>
-                        <option value="Abonnement SaaS">Abonnement SaaS ERP</option>
-                        <option value="Frais Audit">Audit & Accompagnement Financial</option>
-                      </>
-                    )}
+                    {(txMode === "SERVICE" ? SERVICE_CATEGORIES : SALE_CATEGORIES).map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
                   </select>
-                  {!servicesDecision.allowed && (
-                    <p className="text-[10px] text-amber-400 mt-1 font-mono">
-                      Profil vendeur : prestations de services restreintes au profil polyvalent.
-                    </p>
-                  )}
                 </div>
 
-                {saleAmount && !isNaN(parseFloat(saleAmount)) && parseFloat(saleAmount) > 0 && (
+                {txAmount && !isNaN(parseFloat(txAmount)) && parseFloat(txAmount) > 0 && (
                   <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-300 flex justify-between items-center">
-                    <span>Commission estimée ({CommissionEngine.formatCommissionRateDisplay(commRate)}):</span>
+                    <span>
+                      Commission estimée ({CommissionEngine.formatCommissionRateDisplay(previewRateForModal)}):
+                    </span>
                     <span className="font-bold text-sm text-emerald-400">
-                      {commRate > 0 ? `+${Math.round(parseFloat(saleAmount) * commRate).toLocaleString("fr-FR")} HTG` : "0 HTG (Non éligible)"}
+                      +{(Math.round(parseFloat(txAmount) * previewRateForModal * 100) / 100).toLocaleString("fr-FR")}{" "}
+                      {txCurrency}
                     </span>
                   </div>
                 )}
@@ -876,17 +1828,18 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setIsLogSaleModalOpen(false)}
+                    disabled={isSubmittingTx}
+                    onClick={() => setIsTxModalOpen(false)}
                     className="px-4 py-2 bg-slate-800 text-slate-300 rounded-lg text-xs font-bold uppercase"
                   >
                     Annuler
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmittingSale}
+                    disabled={isSubmittingTx}
                     className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase rounded-lg disabled:opacity-50"
                   >
-                    {isSubmittingSale ? "Enregistrement..." : "Valider la Vente"}
+                    {isSubmittingTx ? "Enregistrement..." : "Valider"}
                   </button>
                 </div>
               </form>
@@ -895,11 +1848,14 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
         )}
       </AnimatePresence>
 
-      {/* LOG EXPENSE MODAL */}
+      {/* EXPENSE CLAIM MODAL (Phase 3) */}
       <AnimatePresence>
-        {isLogExpenseModalOpen && (
+        {isExpenseModalOpen && (
           <div className="fixed inset-0 z-[10001] flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setIsLogExpenseModalOpen(false)} />
+            <div
+              className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm"
+              onClick={() => !isSubmittingExpense && setIsExpenseModalOpen(false)}
+            />
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -911,78 +1867,132 @@ export const MySalesAndExpensesSection: React.FC<MySalesAndExpensesSectionProps>
                   <Receipt className="w-4 h-4 text-cyan-400" />
                   Déclarer une Note de Frais
                 </h4>
-                <button onClick={() => setIsLogExpenseModalOpen(false)} className="text-slate-400 hover:text-slate-200">
+                <button
+                  type="button"
+                  disabled={isSubmittingExpense}
+                  onClick={() => setIsExpenseModalOpen(false)}
+                  className="text-slate-400 hover:text-slate-200"
+                >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <form onSubmit={handleSaveExpense} className="space-y-4">
+              <div className="space-y-4">
                 <div>
                   <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                    Motif de la Dépense / Description *
+                    Motif de la Dépense *
                   </label>
                   <input
                     type="text"
                     required
-                    value={expenseDescription}
-                    onChange={(e) => setExpenseDescription(e.target.value)}
-                    placeholder="ex: Transport & Visite Client Jacmel"
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none"
+                    value={expDescription}
+                    onChange={(e) => setExpDescription(e.target.value)}
+                    placeholder="ex: Transport visite client"
+                    className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none"
                   />
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="col-span-2">
+                    <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
+                      Montant *
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min="0.01"
+                      step="any"
+                      value={expAmount}
+                      onChange={(e) => setExpAmount(e.target.value)}
+                      placeholder="1250"
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
+                      Devise
+                    </label>
+                    <select
+                      value={expCurrency}
+                      onChange={(e) => setExpCurrency(e.target.value as "HTG" | "USD")}
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                    >
+                      <option value="HTG">HTG</option>
+                      <option value="USD">USD</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                      Montant Avancé (HTG) *
+                      Date dépense
                     </label>
                     <input
-                      type="number"
-                      required
-                      min="1"
-                      step="any"
-                      value={expenseAmount}
-                      onChange={(e) => setExpenseAmount(e.target.value)}
-                      placeholder="1250"
-                      className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                      type="date"
+                      value={expDate}
+                      onChange={(e) => setExpDate(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
                     />
                   </div>
-
                   <div>
                     <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
-                      Catégorie de Frais
+                      Catégorie
                     </label>
                     <select
-                      value={expenseCategory}
-                      onChange={(e) => setExpenseCategory(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                      value={expCategory}
+                      onChange={(e) => setExpCategory(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
                     >
-                      <option value="Frais Déplacement">Déplacement & Carburant</option>
-                      <option value="Restauration Client">Restauration & Clientèle</option>
-                      <option value="Fournitures Bureau">Fournitures & Petit Matériel</option>
-                      <option value="Télécom & Internet">Télécom & Recharge MonCash</option>
-                      <option value="Autre Frais">Autre Dépense Professionnelle</option>
+                      <option value="Frais Déplacement">Déplacement</option>
+                      <option value="Restauration Client">Restauration Client</option>
+                      <option value="Fournitures Bureau">Fournitures</option>
+                      <option value="Télécom & Internet">Télécom</option>
+                      <option value="Autre Frais">Autre</option>
                     </select>
                   </div>
                 </div>
 
-                <div className="flex justify-end gap-2 pt-2">
+                <div>
+                  <label className="text-[10px] font-mono font-bold text-slate-400 uppercase block mb-1">
+                    Référence reçu / facture (optionnel)
+                  </label>
+                  <input
+                    type="text"
+                    value={expReceiptRef}
+                    onChange={(e) => setExpReceiptRef(e.target.value)}
+                    placeholder="ex: FAC-2026-089"
+                    className="w-full bg-slate-950 border border-slate-800 px-3 py-2 rounded-lg text-xs text-slate-200 outline-none font-mono"
+                  />
+                </div>
+
+                <div className="flex flex-wrap justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setIsLogExpenseModalOpen(false)}
-                    className="px-4 py-2 bg-slate-800 text-slate-300 rounded-lg text-xs font-bold uppercase"
+                    disabled={isSubmittingExpense}
+                    onClick={() => setIsExpenseModalOpen(false)}
+                    className="px-3.5 py-2 bg-slate-800 text-slate-300 rounded-lg text-xs font-bold uppercase"
                   >
                     Annuler
                   </button>
                   <button
-                    type="submit"
+                    type="button"
                     disabled={isSubmittingExpense}
-                    className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-black text-xs uppercase rounded-lg disabled:opacity-50"
+                    onClick={() => handleSaveExpenseClaim(false)}
+                    className="px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-slate-100 rounded-lg text-xs font-bold uppercase disabled:opacity-50"
                   >
-                    {isSubmittingExpense ? "Soumission..." : "Soumettre la Note"}
+                    Brouillon
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmittingExpense}
+                    onClick={() => handleSaveExpenseClaim(true)}
+                    className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs uppercase rounded-lg disabled:opacity-50"
+                  >
+                    {isSubmittingExpense ? "Envoi..." : "Soumettre"}
                   </button>
                 </div>
-              </form>
+              </div>
             </motion.div>
           </div>
         )}

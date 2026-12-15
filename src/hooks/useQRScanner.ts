@@ -368,8 +368,9 @@ export function useQRScanner({
                   : `[OFFLINE] ENTRY VALIDATED ✓ Welcome, ${emp.name}. Arrived at ${timeStr}.`,
             });
           } else {
-            // SSOT Online Check-In via AttendanceRepository
+            // SSOT Online Check-In via AttendanceRepository (server clock authoritative)
             try {
+              const scanIdempotencyKey = `qr_in_${emp.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
               const session = await AttendanceRepository.checkIn({
                 employeeId: emp.id,
                 businessId: authDecision.canonicalBusinessId || emp.business_id,
@@ -378,15 +379,17 @@ export function useQRScanner({
                 deviceId: devMeta.deviceId,
                 location: "Kiosk Terminal",
                 actor: repoActorPayload,
-                deviceDate: dateStr,
-                deviceTime: timeStr,
                 deviceTimezone: devMeta.deviceTimezone,
                 deviceInfo: devMeta.userAgent,
                 badgeId: scannedBadgeId || activeBadge?.id,
                 qrSignature: signature || undefined,
-                badgePayload: payloadToProcess
+                badgePayload: payloadToProcess,
+                idempotencyKey: scanIdempotencyKey
               });
 
+              const resolvedDate = session.date || dateStr;
+              const resolvedCheckIn = session.checkIn || timeStr;
+              const resolvedPlanned = typeof session.plannedHours === "number" ? session.plannedHours : 8;
               const newRecord: AttendanceRecord = {
                 id: session.sessionId,
                 employeeId: session.employeeId,
@@ -394,13 +397,15 @@ export function useQRScanner({
                 business_id: session.businessId,
                 branchId: session.branchId || emp.branchId || "BRANCH_DEFAULT",
                 departmentId: emp.departmentId || "DEPT_DEFAULT",
-                date: dateStr,
-                checkIn: timeStr,
+                date: resolvedDate,
+                checkIn: resolvedCheckIn,
                 checkOut: null,
-                plannedHours: 8,
+                plannedHours: resolvedPlanned,
                 realHours: 0,
-                variance: -8,
-                status: "NORMAL",
+                actualHours: 0,
+                lateMinutes: session.lateMinutes ?? 0,
+                variance: -resolvedPlanned,
+                status: (session.status as any) || "IN_PROGRESS",
               };
 
               if (onUpdateAttendance) {
@@ -476,17 +481,25 @@ export function useQRScanner({
           }
 
           if (isOffline) {
-            const [inH, inM, inS] = record.checkIn.split(":").map(Number);
-            const [outH, outM, outS] = timeStr.split(":").map(Number);
-            const hoursClocked =
-              Math.round((outH * 3600 + outM * 60 + outS - (inH * 3600 + inM * 60 + inS)) / 360) / 10;
+            const [inH = 0, inM = 0, inS = 0] = String(record.checkIn || "00:00:00").split(":").map(Number);
+            const [outH = 0, outM = 0, outS = 0] = String(timeStr || "00:00:00").split(":").map(Number);
+            const startSec = inH * 3600 + inM * 60 + inS;
+            let endSec = outH * 3600 + outM * 60 + outS;
+            // Handle overnight shifts crossing midnight without producing negative duration
+            if (endSec < startSec) {
+              endSec += 86400;
+            }
+            const rawHours = Math.max(0, (endSec - startSec) / 3600);
+            const isOverLimit = rawHours > 16;
+            const hoursClocked = isOverLimit ? 0 : Math.round(rawHours * 100) / 100;
 
             const updated = [...attendanceRecords];
             const updatedRecord = { ...updated[targetIdx] };
             updatedRecord.checkOut = timeStr;
             updatedRecord.realHours = hoursClocked;
+            updatedRecord.actualHours = hoursClocked;
             updatedRecord.variance = calculateAttendanceVariance(hoursClocked, updatedRecord.plannedHours);
-            updatedRecord.status = "NORMAL";
+            updatedRecord.status = isOverLimit ? "FLAGGED" : "NORMAL";
             updated[targetIdx] = updatedRecord;
 
             await queueAttendanceLog({
@@ -536,8 +549,9 @@ export function useQRScanner({
                   : `[OFFLINE] DEPARTURE REGISTERED ✓ Goodbye, ${emp.name}. Left at ${timeStr}. (${hoursClocked}h, Variance: ${formattedVarianceStr})`,
             });
           } else {
-            // SSOT Online Check-Out via AttendanceRepository
+            // SSOT Online Check-Out via AttendanceRepository (server clock authoritative)
             try {
+              const scanIdempotencyKey = `qr_out_${emp.id}_${record.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
               const session = await AttendanceRepository.checkOut({
                 sessionId: record.id,
                 employeeId: emp.id,
@@ -545,21 +559,31 @@ export function useQRScanner({
                 method: "QR",
                 actor: repoActorPayload,
                 deviceId: devMeta.deviceId,
-                deviceDate: dateStr,
-                deviceTime: timeStr,
                 deviceTimezone: devMeta.deviceTimezone,
                 deviceInfo: devMeta.userAgent,
                 badgeId: scannedBadgeId || activeBadge?.id,
                 qrSignature: signature || undefined,
-                badgePayload: payloadToProcess
+                badgePayload: payloadToProcess,
+                idempotencyKey: scanIdempotencyKey
               });
 
               const updated = [...attendanceRecords];
               const item = { ...updated[targetIdx] };
-              item.checkOut = timeStr;
-              item.realHours = session.totalMinutes ? Number((session.totalMinutes / 60).toFixed(2)) : 8;
-              item.variance = calculateAttendanceVariance(item.realHours, item.plannedHours);
-              item.status = "NORMAL";
+              const computedHours =
+                typeof session.realHours === "number"
+                  ? session.realHours
+                  : (typeof session.totalMinutes === "number"
+                      ? Number((session.totalMinutes / 60).toFixed(2))
+                      : 0);
+              item.checkOut = session.checkOut || timeStr;
+              item.realHours = computedHours;
+              item.actualHours = computedHours;
+              item.variance = typeof session.variance === "number"
+                ? session.variance
+                : calculateAttendanceVariance(item.realHours, item.plannedHours);
+              item.overtimeMinutes = session.overtimeMinutes ?? item.overtimeMinutes;
+              item.earlyDepartureMinutes = session.earlyDepartureMinutes ?? item.earlyDepartureMinutes;
+              item.status = (session.status as any) || "NORMAL";
               updated[targetIdx] = item;
 
               if (onUpdateAttendance) {

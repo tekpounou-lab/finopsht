@@ -61,64 +61,135 @@ export function useRoleProfiles(business_id: string | undefined) {
   return data;
 }
 
+const TENANT_HR_PAYROLL_READER_ROLES = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "OWNER_ADMIN",
+  "ADMIN",
+  "MANAGER",
+  "ACCOUNTANT",
+  "AUDITOR",
+  "HR_PAYROLL"
+]);
+
+function canReadAllEmployeesInTenant(role?: string): boolean {
+  const upper = String(role || "").toUpperCase();
+  return TENANT_HR_PAYROLL_READER_ROLES.has(upper) || upper === "SUPERVISOR";
+}
+
+function canReadAllHrPayrollInTenant(role?: string): boolean {
+  return TENANT_HR_PAYROLL_READER_ROLES.has(String(role || "").toUpperCase());
+}
+
 export function useEmployees(business_id: string | undefined) {
+  const { identity } = useIdentity();
+  const canReadAll = canReadAllEmployeesInTenant(identity?.role);
+  const selfUid = identity?.user_uid;
+  const filters = useMemo<QueryFilter[]>(() => {
+    if (!business_id) return [];
+    const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
+    if (!canReadAll && selfUid) {
+      arr.push({ field: "firebase_uid", operator: "==", value: selfUid });
+    }
+    return arr;
+  }, [business_id, canReadAll, selfUid]);
+
   const { data } = useRealtimeSubscription<Employee>(
     "employees",
-    business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
+    filters,
+    {
+      enabled: Boolean(business_id && (canReadAll || selfUid)),
+      businessId: business_id,
+      limitCount: canReadAll ? 500 : 10,
+      deps: [identity?.role, selfUid]
+    }
   );
-  return data;
+
+  return useMemo(() => {
+    if (data && data.length > 0) return data;
+    if (!canReadAll && identity?.employee && (!business_id || identity.employee.business_id === business_id)) {
+      return [identity.employee as Employee];
+    }
+    return data;
+  }, [data, canReadAll, identity?.employee, business_id]);
 }
 
 export { useLedgerTransactions } from "./useLedgerTransactions";
 
+const TENANT_ATTENDANCE_READER_ROLES = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "OWNER_ADMIN",
+  "ADMIN",
+  "CFO",
+  "DIRECTOR",
+  "MANAGER",
+  "SUPERVISOR",
+  "TEAM_LEADER",
+  "HR_MANAGER",
+  "PAYROLL_MANAGER",
+  "HR_PAYROLL",
+  "ACCOUNTANT",
+  "AUDITOR",
+  "KIOSK",
+  "KIOSK_OPERATOR"
+]);
+
+function canReadAllAttendanceInTenant(role?: string): boolean {
+  return TENANT_ATTENDANCE_READER_ROLES.has(String(role || "").toUpperCase());
+}
+
 export function useAttendanceRecords(business_id: string | undefined) {
   const { identity } = useIdentity();
-  const filters = useMemo(() => {
+  const canReadAll = canReadAllAttendanceInTenant(identity?.role);
+  const selfEmpId = identity?.employee?.id || identity?.user_uid;
+
+  const filters = useMemo<QueryFilter[]>(() => {
     if (!business_id) return [];
     const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
-    if (identity?.role === "EMPLOYEE") {
-      const empId = identity.employee?.id || identity.user_uid;
-      if (empId) {
-        arr.push({ field: "employeeId", operator: "==", value: empId });
-      }
+    if (!canReadAll && selfEmpId) {
+      arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
     }
     return arr;
-  }, [business_id, identity?.role, identity?.employee?.id, identity?.user_uid]);
+  }, [business_id, canReadAll, selfEmpId]);
+
+  const queryEnabled = Boolean(business_id && (canReadAll || selfEmpId));
 
   const { data: logsData } = useRealtimeSubscription<AttendanceRecord>(
     "attendance_logs",
     filters,
-    { 
-      enabled: Boolean(business_id), 
+    {
+      enabled: queryEnabled,
       businessId: business_id,
-      limitCount: 500,
-      deps: [identity?.user_uid]
+      orderByField: "date",
+      orderDirection: "desc",
+      limitCount: canReadAll ? 500 : 250,
+      deps: [identity?.role, selfEmpId]
     }
   );
 
   const { data: recordsData } = useRealtimeSubscription<AttendanceRecord>(
     "attendance_records",
     filters,
-    { 
-      enabled: Boolean(business_id), 
+    {
+      enabled: queryEnabled,
       businessId: business_id,
-      limitCount: 500,
-      deps: [identity?.user_uid]
+      orderByField: "date",
+      orderDirection: "desc",
+      limitCount: canReadAll ? 500 : 250,
+      deps: [identity?.role, selfEmpId]
     }
   );
 
   return useMemo(() => {
     const map = new Map<string, AttendanceRecord>();
-    
-    // Add recordsData first
+
     if (recordsData && recordsData.length > 0) {
       for (const item of recordsData) {
         if (item.id) map.set(item.id, item);
       }
     }
-    
-    // Add or merge logsData (overwrites or supplements recordsData)
+
     if (logsData && logsData.length > 0) {
       for (const item of logsData) {
         if (!item.id) continue;
@@ -126,38 +197,60 @@ export function useAttendanceRecords(business_id: string | undefined) {
         if (!existing) {
           map.set(item.id, item);
         } else {
-          // Merge preference: keep checkOut/realHours if present in either
+          const isFlaggedOrIncomplete =
+            item.status === "FLAGGED" ||
+            item.status === "INCOMPLETE" ||
+            existing.status === "FLAGGED" ||
+            existing.status === "INCOMPLETE" ||
+            Boolean(item.isIncomplete || existing.isIncomplete);
+
+          const mergedHours = isFlaggedOrIncomplete
+            ? 0
+            : (typeof item.realHours === "number" && item.realHours > 0
+                ? item.realHours
+                : (typeof existing.realHours === "number" ? existing.realHours : 0));
+
           map.set(item.id, {
             ...existing,
             ...item,
             checkIn: item.checkIn || existing.checkIn,
             checkOut: item.checkOut || existing.checkOut,
-            realHours: item.realHours || existing.realHours || 0,
-            status: item.checkOut ? (item.status || existing.status) : existing.status
+            realHours: mergedHours,
+            actualHours: isFlaggedOrIncomplete ? 0 : (item.actualHours ?? existing.actualHours ?? mergedHours),
+            paidHours: isFlaggedOrIncomplete ? 0 : (item.paidHours ?? existing.paidHours),
+            status: isFlaggedOrIncomplete
+              ? (item.status === "FLAGGED" || existing.status === "FLAGGED" ? "FLAGGED" : "INCOMPLETE")
+              : (item.checkOut ? (item.status || existing.status) : (existing.status || item.status))
           });
         }
       }
     }
-    
-    return Array.from(map.values());
+
+    return Array.from(map.values()).sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
   }, [logsData, recordsData]);
 }
 
 export function usePayrollRecords(business_id: string | undefined) {
   const { identity } = useIdentity();
+  const canReadAll = canReadAllHrPayrollInTenant(identity?.role);
+  const selfEmpId = identity?.employee?.id || identity?.user_uid;
   const filters: QueryFilter[] = useMemo(() => {
     if (!business_id) return [];
-    return [{ field: "business_id", operator: "==", value: business_id }];
-  }, [business_id]);
+    const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
+    if (!canReadAll && selfEmpId) {
+      arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
+    }
+    return arr;
+  }, [business_id, canReadAll, selfEmpId]);
 
   const { data } = useRealtimeSubscription<PayrollRecord>(
     "payroll_records",
     filters,
     { 
-      enabled: Boolean(business_id), 
+      enabled: Boolean(business_id && (canReadAll || selfEmpId)), 
       businessId: business_id,
       limitCount: 500,
-      deps: [identity?.user_uid]
+      deps: [identity?.role, selfEmpId]
     }
   );
 
@@ -258,10 +351,27 @@ export function useReadNotifications(userId: string | undefined) {
 }
 
 export function useEmployeeContracts(business_id: string | undefined) {
+  const { identity } = useIdentity();
+  const canReadAll = canReadAllHrPayrollInTenant(identity?.role);
+  const selfEmpId = identity?.employee?.id || identity?.user_uid;
+  const filters: QueryFilter[] = useMemo(() => {
+    if (!business_id) return [];
+    const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
+    if (!canReadAll && selfEmpId) {
+      arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
+    }
+    return arr;
+  }, [business_id, canReadAll, selfEmpId]);
+
   const { data } = useRealtimeSubscription<EmployeeContract>(
     "employee_contracts",
-    business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
+    filters,
+    {
+      enabled: Boolean(business_id && (canReadAll || selfEmpId)),
+      businessId: business_id,
+      limitCount: 500,
+      deps: [identity?.role, selfEmpId]
+    }
   );
   return data;
 }
@@ -405,19 +515,54 @@ export function usePayrollDeductions(business_id: string | undefined) {
 }
 
 export function usePayslips(business_id: string | undefined) {
+  const { identity } = useIdentity();
+  const canReadAll = canReadAllHrPayrollInTenant(identity?.role);
+  const selfEmpId = identity?.employee?.id || identity?.user_uid;
+  const filters: QueryFilter[] = useMemo(() => {
+    if (!business_id) return [];
+    const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
+    if (!canReadAll && selfEmpId) {
+      arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
+    }
+    return arr;
+  }, [business_id, canReadAll, selfEmpId]);
+
   const { data } = useRealtimeSubscription<Payslip>(
     "payslips",
-    business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
+    filters,
+    {
+      enabled: Boolean(business_id && (canReadAll || selfEmpId)),
+      businessId: business_id,
+      limitCount: 500,
+      deps: [identity?.role, selfEmpId]
+    }
   );
   return data;
 }
 
 export function useEmployeeBadges(business_id: string | undefined) {
+  const { identity } = useIdentity();
+  const canReadAll = canReadAllAttendanceInTenant(identity?.role);
+  const selfEmpId = identity?.employee?.id || identity?.user_uid;
+
+  const filters = useMemo<QueryFilter[]>(() => {
+    if (!business_id) return [];
+    const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
+    if (!canReadAll && selfEmpId) {
+      arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
+    }
+    return arr;
+  }, [business_id, canReadAll, selfEmpId]);
+
   const { data } = useRealtimeSubscription<EmployeeBadge>(
     "employee_badges",
-    business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id, limitCount: 500 }
+    filters,
+    {
+      enabled: Boolean(business_id && (canReadAll || selfEmpId)),
+      businessId: business_id,
+      limitCount: canReadAll ? 500 : 20,
+      deps: [identity?.role, selfEmpId]
+    }
   );
   return data;
 }

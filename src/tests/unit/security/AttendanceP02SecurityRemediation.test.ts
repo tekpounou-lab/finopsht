@@ -416,6 +416,8 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
   }
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-23T14:00:00.000Z"));
     mockAdminStore.clear();
     mockClientStore.clear();
     mockAuthTokens.clear();
@@ -451,6 +453,7 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -543,31 +546,34 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
   // GROUP 2: Attendance Mutation, Tenant Consistency & Rules Protection
   // =========================================================================
   describe("Group 2: Client Mutation Locking, Tenant Consistency & Fail-Closed Period Locks", () => {
-    it("2.1 firestore.rules denies ALL direct client writes on authoritative attendance collections while preserving tenant reads", () => {
+    it("2.1 firestore.rules denies ALL direct client writes on authoritative attendance collections while enforcing Gate 12 self/supervisor read scoping", () => {
       const rules = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
       const authoritativeCollections = [
         "attendance_adjustment_requests",
+        "attendance_justifications",
         "attendance_logs",
         "attendance_records",
         "attendance_sessions",
         "attendance_events",
         "attendance",
-        "attendance_status",
-        "attendance_idempotency"
+        "attendance_status"
       ];
 
       for (const col of authoritativeCollections) {
         const block = rules.match(new RegExp(`match \\/${col}\\/\\{[^}]+\\}\\s*\\{([\\s\\S]*?)\\n\\s*\\}`));
         expect(block, `Missing block for ${col}`).not.toBeNull();
         expect(block![1]).toContain("allow create, update, delete: if false;");
-        expect(block![1]).toContain("isTenantScoped(getBusinessId(");
+        expect(block![1]).toContain("canReadTenantAttendance(");
       }
 
-      // Justifications require PENDING on create, mandatory actor/recordedBy, and admin/manager on update
+      // attendance_idempotency is strictly server-only (no client read or write)
+      const idemBlock = rules.match(/match \/attendance_idempotency\/\{id\}\s*\{([\s\S]*?)\n\s*\}/)?.[1] || "";
+      expect(idemBlock).toContain("allow read, write: if false;");
+
+      // Justifications are server-only writes via Admin SDK (/api/attendance/justifications*)
       const justBlock = rules.match(/match \/attendance_justifications\/\{id\}\s*\{([\s\S]*?)\n\s*\}/)?.[1] || "";
-      expect(justBlock).toContain("request.resource.data.get('status', '') == 'PENDING'");
-      expect(justBlock).not.toContain("isAttendanceSupervisor(getBusinessId(resource.data))");
-      expect(justBlock).toContain("isTenantAdminOrManager(getBusinessId(resource.data))");
+      expect(justBlock).toContain("allow create, update, delete: if false;");
+      expect(justBlock).toContain("canReadTenantAttendance(");
 
       // canWriteAttendanceForEmployee enforces strict non-empty business_id, consistent tenant fields, and mandatory recordedBy/actorId
       const helperMatch = rules.match(/function canWriteAttendanceForEmployee\(empId, data\)\s*\{([\s\S]*?)\n    \}/);
@@ -908,12 +914,12 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
         "utf8"
       ).toString("base64");
 
+      vi.setSystemTime(new Date("2026-11-24T14:00:00.000Z"));
       const okB64 = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
         employeeId: "emp_alpha_b1",
         method: "QR",
         badgeId: "b_fmt",
-        badgePayload: base64Payload,
-        deviceDate: "2026-11-24"
+        badgePayload: base64Payload
       });
       expect(okB64.status).toBe(200);
 
@@ -930,18 +936,17 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
         employeeId: "emp_alpha_b2",
         method: "QR",
         badgeId: "b_fmt_2",
-        badgePayload: `FINOPS::emp_alpha_b2::${BIZ_ALPHA}::SIG_DELIM_OK`,
-        deviceDate: "2026-11-24"
+        badgePayload: `FINOPS::emp_alpha_b2::${BIZ_ALPHA}::SIG_DELIM_OK`
       });
       expect(okDelim.status).toBe(200);
 
       // Delimited payload with forged signature still fails with 403
+      vi.setSystemTime(new Date("2026-11-25T14:00:00.000Z"));
       const badDelim = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
         employeeId: "emp_alpha_b2",
         method: "QR",
         badgeId: "b_fmt_2",
-        badgePayload: `FINOPS::emp_alpha_b2::${BIZ_ALPHA}::SIG_FORGED`,
-        deviceDate: "2026-11-25"
+        badgePayload: `FINOPS::emp_alpha_b2::${BIZ_ALPHA}::SIG_FORGED`
       });
       expect(badDelim.status).toBe(403);
       expect(badDelim.json.code).toBe("INVALID_BADGE_SIGNATURE");
@@ -977,11 +982,11 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
         branch_id: "br_1"
       });
 
+      vi.setSystemTime(new Date("2026-11-24T14:00:00.000Z"));
       const okSelf = await postJson("/api/attendance/check-in", "tok_email_only", {
         employeeId: "emp_legacy_email",
         businessId: BIZ_ALPHA,
-        method: "MANUAL",
-        deviceDate: "2026-11-24"
+        method: "MANUAL"
       });
       expect(okSelf.status).toBe(200);
 
@@ -997,11 +1002,11 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
         business_id: BIZ_ALPHA,
         branchId: "br_1"
       });
+      vi.setSystemTime(new Date("2026-11-25T14:00:00.000Z"));
       const deniedOther = await postJson("/api/attendance/check-in", "tok_email_only", {
         employeeId: "emp_other_bound",
         businessId: BIZ_ALPHA,
-        method: "MANUAL",
-        deviceDate: "2026-11-25"
+        method: "MANUAL"
       });
       expect(deniedOther.status).toBe(403);
       expect(deniedOther.json.code).toBe("SELF_ATTENDANCE_ONLY");
@@ -1142,44 +1147,49 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
     });
 
     it("6.2 Flags stale prior-day ACTIVE session on new check-in & preserves newer activeSessionId on stale check-out (GAP-ATT-11)", async () => {
+      vi.setSystemTime(new Date("2026-11-22T13:00:00.000Z"));
       const day1 = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
         employeeId: "emp_alpha_b1",
-        method: "MANUAL",
-        deviceDate: "2026-11-22",
-        overrideTimestamp: "2026-11-22T08:00:00.000Z"
+        method: "MANUAL"
       });
       expect(day1.status).toBe(200);
       const day1SessionId = day1.json.session.sessionId;
 
-      // Next-day check-in without closing day1 session flags day1 -> FLAGGED
+      // Next-day check-in without closing day1 session flags day1 -> FLAGGED across all 3 SSOT collections
+      vi.setSystemTime(new Date("2026-11-23T13:00:00.000Z"));
       const day2 = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
         employeeId: "emp_alpha_b1",
-        method: "MANUAL",
-        deviceDate: "2026-11-23",
-        overrideTimestamp: "2026-11-23T08:00:00.000Z"
+        method: "MANUAL"
       });
       expect(day2.status).toBe(200);
       const day2SessionId = day2.json.session.sessionId;
 
       expect(mockAdminStore.get(`attendance_sessions/${day1SessionId}`)?.status).toBe("FLAGGED");
+      expect(mockAdminStore.get(`attendance_logs/${day1SessionId}`)?.status).toBe("FLAGGED");
+      expect(mockAdminStore.get(`attendance_records/${day1SessionId}`)?.status).toBe("FLAGGED");
+      expect(mockAdminStore.get(`attendance_records/${day1SessionId}`)?.realHours).toBe(0);
       expect(mockAdminStore.get("attendance_status/emp_alpha_b1")?.activeSessionId).toBe(day2SessionId);
 
-      // Closing the older flagged day1 session MUST NOT wipe activeSessionId pointing to day2SessionId
+      // Closing the older flagged day1 session via offline capture MUST NOT wipe activeSessionId pointing to day2SessionId
       const closeDay1 = await postJson("/api/attendance/check-out", "tok_owner_alpha", {
         sessionId: day1SessionId,
         employeeId: "emp_alpha_b1",
         method: "MANUAL",
-        overrideTimestamp: "2026-11-22T17:00:00.000Z"
+        offlineCaptured: true,
+        offlineEventId: "evt_close_day1",
+        localCapturedAt: "2026-11-22T22:00:00.000Z"
       });
       expect(closeDay1.status).toBe(200);
       expect(mockAdminStore.get("attendance_status/emp_alpha_b1")?.activeSessionId).toBe(day2SessionId);
 
-      // Backdated check-out earlier than check-in rejected (422 INVALID_CHECKOUT_TIME)
+      // Backdated offline check-out earlier than check-in rejected (422 INVALID_CHECKOUT_TIME)
       const backdatedOut = await postJson("/api/attendance/check-out", "tok_owner_alpha", {
         sessionId: day2SessionId,
         employeeId: "emp_alpha_b1",
         method: "MANUAL",
-        overrideTimestamp: "2026-11-23T07:30:00.000Z"
+        offlineCaptured: true,
+        offlineEventId: "evt_backdated_day2",
+        localCapturedAt: "2026-11-23T12:30:00.000Z"
       });
       expect(backdatedOut.status).toBe(422);
       expect(backdatedOut.json.code).toBe("INVALID_CHECKOUT_TIME");

@@ -79,7 +79,7 @@ export const WelcomeBanner: React.FC<WelcomeBannerProps> = ({
             className="px-5 py-2.5 bg-gradient-to-r from-cyan-500 to-indigo-500 hover:from-cyan-400 hover:to-indigo-400 text-slate-950 disabled:opacity-55 rounded-xl text-xs font-black font-mono uppercase tracking-wider flex items-center gap-2 cursor-pointer shadow-lg shadow-cyan-500/10 transition-all"
           >
             <Fingerprint className={`w-4 h-4 text-slate-950 ${isClockingIn ? "animate-ping" : ""}`} />
-            {isClockingIn ? "Synchronization..." : (buttonText || tw.clockIn)}
+            {isClockingIn ? "Synchronisation..." : (buttonText || tw.clockIn)}
           </motion.button>
         )}
       </div>

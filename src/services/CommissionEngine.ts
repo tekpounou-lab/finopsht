@@ -133,9 +133,16 @@ export class CommissionEngine {
       return 0;
     }
 
-    // 1. Check for temporal/historical rates in contract for specific transaction date
-    if (contract?.historical_commission_rates && Array.isArray(contract.historical_commission_rates) && saleDate) {
-      const historicalMatch = contract.historical_commission_rates.find((hr: any) => {
+    // 1. Check for temporal/historical rates in contract or employee record for specific transaction date
+    const historicalRates =
+      Array.isArray(contract?.historical_commission_rates) && contract.historical_commission_rates.length > 0
+        ? contract.historical_commission_rates
+        : Array.isArray((employee as any)?.historical_commission_rates) &&
+            (employee as any).historical_commission_rates.length > 0
+          ? (employee as any).historical_commission_rates
+          : null;
+    if (historicalRates && saleDate) {
+      const historicalMatch = historicalRates.find((hr: any) => {
         const from = hr.effective_from || '1970-01-01';
         const to = hr.effective_to || '2099-12-31';
         return saleDate >= from && saleDate <= to;

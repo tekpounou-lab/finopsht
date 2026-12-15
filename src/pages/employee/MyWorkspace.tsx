@@ -9,16 +9,25 @@ import {
   Department, 
   LeaveRecord, 
   PayrollRecord,
+  PayrollCycle,
   LedgerTransaction,
   OvertimeRequest,
   AbsenceEvent,
-  PayrollInputSnapshot
+  PayrollInputSnapshot,
+  SalaryAdvance,
+  PayrollBonus,
+  PayrollDeduction
 } from "../../types";
+import type { EffectiveWorkspaceControls, ExpenseClaim } from "../../types/workspace";
 import { AttendanceRepository } from "../../repositories/AttendanceRepository";
-import { BadgeRepository } from "../../repositories/BadgeRepository";
+import { BadgeRepository, type BadgeEffectiveStatus } from "../../repositories/BadgeRepository";
 import { auth } from "../../lib/firebase";
-import { getDeviceLocalDate, getDeviceLocalTime } from "../../lib/attendanceSSOT";
+import { useOptionalBusinessContext } from "../../contexts/BusinessContext";
+import { CommissionEngine } from "../../services/CommissionEngine";
+import { getDeviceLocalDate } from "../../lib/attendanceSSOT";
+import { formatDateOnlyFR } from "../../domains/attendance/attendanceCalculator";
 import { AnalyticsEngine, resolveEmployeeContractualHours } from "../../domains/analytics/services/AnalyticsEngine";
+import { safeFetchJson } from "../../utils/safeFetch";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -82,6 +91,11 @@ export interface MyWorkspaceProps {
   onAddLeaveRequestSim?: (leave: LeaveRecord) => void;
   language?: "fr" | "ht" | "en";
   businessSettings?: any;
+  attendanceRules?: any;
+  payrollCycles?: PayrollCycle[];
+  salaryAdvances?: SalaryAdvance[];
+  payrollBonuses?: PayrollBonus[];
+  payrollDeductions?: PayrollDeduction[];
 }
 
 const defaultEmployee: Employee = {
@@ -97,7 +111,7 @@ const defaultEmployee: Employee = {
   isActive: true,
   baseSalary: 0,
   paymentModel: "FIXED",
-  business_id: "BIZ_MAIN",
+  business_id: "",
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 };
@@ -125,6 +139,11 @@ export function MyWorkspace({
   onAddLeaveRequestSim,
   language = "fr",
   businessSettings,
+  attendanceRules,
+  payrollCycles = [],
+  salaryAdvances = [],
+  payrollBonuses = [],
+  payrollDeductions = [],
 }: MyWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<
     | "dashboard"
@@ -144,15 +163,36 @@ export function MyWorkspace({
 
   const [isClockingIn, setIsClockingIn] = useState(false);
   const [isLeaveRequestModalOpen, setIsLeaveRequestModalOpen] = useState(false);
-  const [localTransactions, setLocalTransactions] = useState<LedgerTransaction[]>(transactions);
+  const [sessionTransactions, setSessionTransactions] = useState<LedgerTransaction[]>([]);
+  const [liveEmployeeTransactions, setLiveEmployeeTransactions] = useState<LedgerTransaction[]>([]);
+  const [workspaceExpenseClaims, setWorkspaceExpenseClaims] = useState<ExpenseClaim[]>([]);
+  const [workspaceControls, setWorkspaceControls] = useState<EffectiveWorkspaceControls | undefined>(undefined);
+  const [workspaceTaxPolicy, setWorkspaceTaxPolicy] = useState<Record<string, any> | undefined>(undefined);
+  const [workspaceTaxHistory, setWorkspaceTaxHistory] = useState<Record<string, any>[]>([]);
+  const [optimisticAttendance, setOptimisticAttendance] = useState<AttendanceRecord[]>([]);
   const [localLeaves, setLocalLeaves] = useState<LeaveRecord[]>(leaves);
   const [fetchedBadge, setFetchedBadge] = useState<EmployeeBadge | undefined>(undefined);
+  const [latestBadgeRecord, setLatestBadgeRecord] = useState<EmployeeBadge | undefined>(undefined);
+  const [badgeEffectiveStatus, setBadgeEffectiveStatus] = useState<BadgeEffectiveStatus | undefined>(undefined);
   const [isLoadingBadge, setIsLoadingBadge] = useState(false);
 
-  // Sync prop changes
+  const optionalBusinessCtx = useOptionalBusinessContext();
+
+  // Prune optimistic attendance records once authoritative prop records reflect them
   React.useEffect(() => {
-    setLocalTransactions(transactions);
-  }, [transactions]);
+    const authoritative = attendanceRecords || [];
+    if (authoritative.length === 0) return;
+    setOptimisticAttendance((prev) =>
+      prev.filter((opt) => {
+        const match = authoritative.find(
+          (a) => a.id === opt.id || (a.date && opt.date && a.date === opt.date && a.employeeId === opt.employeeId)
+        );
+        if (!match) return true;
+        if (opt.checkOut && !match.checkOut) return true;
+        return false;
+      })
+    );
+  }, [attendanceRecords]);
 
   React.useEffect(() => {
     setLocalLeaves((prev) => {
@@ -185,14 +225,17 @@ export function MyWorkspace({
 
   const safeEmployeeList = useMemo(() => employees || [], [employees]);
 
-  // Single Source of Truth Identity Resolution
-  const resolvedEmployee: Employee = useMemo(() => {
+  // Single Source of Truth Identity Resolution (detects missing canonical employee record)
+  const { resolvedEmployee, isMissingEmployeeRecord } = useMemo<{
+    resolvedEmployee: Employee;
+    isMissingEmployeeRecord: boolean;
+  }>(() => {
     const curUid = identity?.user_uid;
     const curEmail = identity?.email?.toLowerCase().trim();
     const identityEmpId = identity?.employee?.id;
 
-    // A. Priority 1: Check if identity snapshot has a resolved employee record that matches safeEmployeeList
-    if (identity?.employee) {
+    // A. Priority 1: Check if identity snapshot has a resolved canonical employee record
+    if (identity?.employee && identity.employee.id && identity.employee.id !== "emp_owner_self" && identity.employee.id !== "emp_default") {
       const matchInList = safeEmployeeList.find(
         (e) =>
           e.id === identity.employee?.id ||
@@ -200,8 +243,17 @@ export function MyWorkspace({
           (e.firebase_uid && identity.employee?.firebase_uid && e.firebase_uid === identity.employee.firebase_uid) ||
           (e.email && identity.employee?.email && e.email.toLowerCase().trim() === identity.employee.email.toLowerCase().trim())
       );
-      if (matchInList) return matchInList;
-      return identity.employee;
+      if (matchInList) return { resolvedEmployee: matchInList, isMissingEmployeeRecord: false };
+      if (
+        employee &&
+        (employee.id === identity.employee.id ||
+          (employee as any).employee_id === identity.employee.id ||
+          (employee.firebase_uid && identity.employee?.firebase_uid && employee.firebase_uid === identity.employee.firebase_uid) ||
+          (employee.email && identity.employee?.email && employee.email.toLowerCase().trim() === identity.employee.email.toLowerCase().trim()))
+      ) {
+        return { resolvedEmployee: employee, isMissingEmployeeRecord: false };
+      }
+      return { resolvedEmployee: identity.employee, isMissingEmployeeRecord: false };
     }
 
     // B. Priority 2: Match logged-in user in safeEmployeeList by user_uid, firebase_uid, employee_id, or email
@@ -212,40 +264,127 @@ export function MyWorkspace({
           (identityEmpId && (e.id === identityEmpId || (e as any).employee_id === identityEmpId)) ||
           (curEmail && e.email && e.email.toLowerCase().trim() === curEmail)
       );
-      if (matched) return matched;
+      if (matched) return { resolvedEmployee: matched, isMissingEmployeeRecord: false };
     }
 
-    // C. Priority 3: Check if employee prop matches current user or is explicitly provided
+    // C. Priority 3: Explicitly passed employee prop matching current user (or non-placeholder in unit tests)
     if (
       employee &&
+      employee.id &&
+      employee.id !== "emp_default" &&
+      employee.id !== "emp_owner_self" &&
       ((curUid && (employee.firebase_uid === curUid || employee.id === curUid)) ||
-       (curEmail && employee.email && employee.email.toLowerCase().trim() === curEmail) ||
-       !safeEmployeeList.length)
+        (curEmail && employee.email && employee.email.toLowerCase().trim() === curEmail) ||
+        (!curUid && !curEmail) ||
+        !safeEmployeeList.length)
     ) {
-      return employee;
+      return { resolvedEmployee: employee, isMissingEmployeeRecord: false };
     }
 
-    // D. Priority 4: Synthesize profile for logged-in user (OWNER/ADMIN/MANAGER)
-    const fallbackBizId = identity?.business?.id || employee?.business_id || "BIZ_MAIN";
+    // D. Unlinked account fallback (read-only notice; never fabricate fake "emp_owner_self" ID for writes)
+    const fallbackBizId =
+      identity?.business?.id ||
+      optionalBusinessCtx?.currentBusiness?.id ||
+      employee?.business_id ||
+      "";
     return {
-      id: identityEmpId || curUid || employee?.id || "emp_owner_self",
-      name: identity?.displayName || identity?.userProfile?.name || curEmail?.split("@")[0] || employee?.name || "Propriétaire",
-      email: curEmail || employee?.email || "collaborateur@finops.erp",
-      role: (identity?.role || employee?.role || "EMPLOYEE") as Role,
-      position: (identity?.role || employee?.role) === "OWNER" ? "Propriétaire / Direction Générale" : "Membre de la Direction",
-      departmentId: employee?.departmentId || "dept_exec",
-      branchId: employee?.branchId || fallbackBizId,
-      hireDate: employee?.hireDate || new Date().toISOString().split("T")[0],
-      status: "ACTIVE",
-      isActive: true,
-      baseSalary: employee?.baseSalary || 0,
-      paymentModel: employee?.paymentModel || "FIXED",
-      business_id: fallbackBizId,
-      firebase_uid: curUid || employee?.firebase_uid,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      isMissingEmployeeRecord: true,
+      resolvedEmployee: {
+        id: identityEmpId || curUid || "",
+        name: identity?.displayName || identity?.userProfile?.name || curEmail?.split("@")[0] || employee?.name || "Utilisateur non rattaché",
+        email: curEmail || employee?.email || "",
+        role: (identity?.role || employee?.role || "EMPLOYEE") as Role,
+        position: "Compte non rattaché à une fiche RH",
+        departmentId: employee?.departmentId || "",
+        branchId: employee?.branchId || "",
+        hireDate: employee?.hireDate || "",
+        status: "ACTIVE",
+        isActive: true,
+        baseSalary: employee?.baseSalary || 0,
+        paymentModel: employee?.paymentModel || "FIXED",
+        payRegime: employee?.payRegime,
+        contractType: employee?.contractType,
+        commissionRate: employee?.commissionRate,
+        business_id: fallbackBizId,
+        firebase_uid: curUid || employee?.firebase_uid,
+        createdAt: employee?.createdAt || "",
+        updatedAt: employee?.updatedAt || "",
+      },
     };
-  }, [identity, safeEmployeeList, employee]);
+  }, [identity, optionalBusinessCtx?.currentBusiness?.id, safeEmployeeList, employee]);
+
+  // Authenticated backend fetch for employee-scoped ledger transactions, expense claims, workspace controls, and tax policy
+  const refreshWorkspaceContext = React.useCallback(async () => {
+    if (!auth?.currentUser || !resolvedEmployee) return;
+    const bizId =
+      resolvedEmployee.business_id ||
+      (resolvedEmployee as any).businessId ||
+      identity?.business?.id ||
+      optionalBusinessCtx?.currentBusiness?.id ||
+      "";
+    if (!bizId || bizId === "undefined" || bizId === "null") return;
+
+    try {
+      const ctxRes = await safeFetchJson<{
+        controls?: EffectiveWorkspaceControls;
+        transactions?: LedgerTransaction[];
+        expenseClaims?: ExpenseClaim[];
+        payrollTaxPolicy?: Record<string, any>;
+        payrollTaxHistory?: Record<string, any>[];
+      }>(`/api/workspace/context?businessId=${encodeURIComponent(bizId)}`);
+      if (Array.isArray(ctxRes?.transactions)) {
+        setLiveEmployeeTransactions(ctxRes.transactions);
+      }
+      if (Array.isArray(ctxRes?.expenseClaims)) {
+        setWorkspaceExpenseClaims(ctxRes.expenseClaims);
+      }
+      if (ctxRes?.controls) {
+        setWorkspaceControls(ctxRes.controls);
+      }
+      if (ctxRes?.payrollTaxPolicy) {
+        setWorkspaceTaxPolicy(ctxRes.payrollTaxPolicy);
+      }
+      if (Array.isArray(ctxRes?.payrollTaxHistory)) {
+        setWorkspaceTaxHistory(ctxRes.payrollTaxHistory);
+      }
+    } catch (err) {
+      console.warn("[MyWorkspace] Backend workspace context fetch notice:", err);
+    }
+  }, [resolvedEmployee, identity?.business?.id, optionalBusinessCtx?.currentBusiness?.id]);
+
+  React.useEffect(() => {
+    refreshWorkspaceContext();
+  }, [refreshWorkspaceContext]);
+
+  const combinedTransactions = useMemo(() => {
+    const map = new Map<string, LedgerTransaction>();
+    liveEmployeeTransactions.forEach((t) => {
+      if (t?.id) map.set(t.id, t);
+    });
+    (transactions || []).forEach((t) => {
+      if (t?.id) map.set(t.id, t);
+    });
+    sessionTransactions.forEach((t) => {
+      if (t?.id) map.set(t.id, t);
+    });
+    return Array.from(map.values());
+  }, [liveEmployeeTransactions, transactions, sessionTransactions]);
+
+  const combinedAttendance = useMemo(() => {
+    const map = new Map<string, AttendanceRecord>();
+    (attendanceRecords || []).forEach((a) => {
+      if (!a?.id) return;
+      map.set(a.id, a);
+    });
+    optimisticAttendance.forEach((opt) => {
+      if (!opt?.id) return;
+      const existing = map.get(opt.id);
+      if (!existing || (opt.checkOut && !existing.checkOut)) {
+        map.set(opt.id, opt);
+      }
+    });
+    return Array.from(map.values());
+  }, [attendanceRecords, optimisticAttendance]);
 
   // Audit Log
   React.useEffect(() => {
@@ -254,7 +393,7 @@ export function MyWorkspace({
     );
   }, [resolvedEmployee.id, resolvedEmployee.email, resolvedEmployee.business_id, resolvedEmployee.role]);
 
-  // Single Source of Truth Badge Resolution — strictly ACTIVE and non-expired
+  // Single Source of Truth Badge Resolution — strictly ACTIVE and non-expired, with explicit status distinction
   const isStrictActiveBadge = (b: any): boolean => {
     if (!b) return false;
     if (String(b.status || "").trim().toUpperCase() !== "ACTIVE") return false;
@@ -265,36 +404,58 @@ export function MyWorkspace({
     return Boolean(b.signature && b.qrPayload);
   };
 
-  const propActiveBadge =
-    (isStrictActiveBadge(badge) ? badge : undefined) ||
-    employeeBadges.find(
-      (b) =>
-        isStrictActiveBadge(b) &&
-        (b.id === resolvedEmployee.badgeId ||
-          b.employeeId === resolvedEmployee.id ||
-          (b as any).employee_id === resolvedEmployee.id ||
-          (resolvedEmployee.firebase_uid && b.employeeId === resolvedEmployee.firebase_uid) ||
-          (resolvedEmployee.email &&
-            (b as any).email &&
-            (b as any).email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim()))
-    );
+  const propMatchingBadges = useMemo(() => {
+    const list: EmployeeBadge[] = [];
+    if (badge) list.push(badge);
+    (employeeBadges || []).forEach((b) => {
+      if (
+        b.id === resolvedEmployee.badgeId ||
+        b.employeeId === resolvedEmployee.id ||
+        (b as any).employee_id === resolvedEmployee.id ||
+        (resolvedEmployee.firebase_uid && b.employeeId === resolvedEmployee.firebase_uid) ||
+        (resolvedEmployee.email &&
+          (b as any).email &&
+          (b as any).email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim())
+      ) {
+        if (!list.some((existing) => existing.id === b.id)) list.push(b);
+      }
+    });
+    return list;
+  }, [badge, employeeBadges, resolvedEmployee.badgeId, resolvedEmployee.id, resolvedEmployee.firebase_uid, resolvedEmployee.email]);
+
+  const propActiveBadge = propMatchingBadges.find((b) => isStrictActiveBadge(b));
+  const propLatestBadge = propMatchingBadges[0];
 
   React.useEffect(() => {
     if (propActiveBadge) {
       setIsLoadingBadge(false);
+      setBadgeEffectiveStatus("ACTIVE");
+      setLatestBadgeRecord(propActiveBadge);
       return;
     }
-    if (!resolvedEmployee?.id || !resolvedEmployee?.business_id || resolvedEmployee.id === "emp_default") {
+    if (
+      isMissingEmployeeRecord ||
+      !resolvedEmployee?.id ||
+      !resolvedEmployee?.business_id ||
+      resolvedEmployee.id === "emp_default"
+    ) {
+      setBadgeEffectiveStatus("NONE");
+      setIsLoadingBadge(false);
       return;
     }
 
     let cancelled = false;
     setIsLoadingBadge(true);
-    BadgeRepository.getBadgeByEmployee(resolvedEmployee.id, resolvedEmployee.business_id)
-      .then((found) => {
-        if (!cancelled && found && isStrictActiveBadge(found)) {
-          setFetchedBadge(found);
+    BadgeRepository.getBadgeStatusByEmployee(resolvedEmployee.id, resolvedEmployee.business_id)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.badge && isStrictActiveBadge(res.badge)) {
+          setFetchedBadge(res.badge);
+        } else {
+          setFetchedBadge(undefined);
         }
+        setLatestBadgeRecord(res.latestBadge || res.badge || undefined);
+        setBadgeEffectiveStatus(res.effectiveStatus);
       })
       .catch((err) => {
         console.warn("[MyWorkspace] Fallback badge lookup failed:", err);
@@ -308,19 +469,77 @@ export function MyWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [propActiveBadge, resolvedEmployee?.id, resolvedEmployee?.business_id]);
+  }, [propActiveBadge, isMissingEmployeeRecord, resolvedEmployee?.id, resolvedEmployee?.business_id]);
 
   const activeBadge = propActiveBadge || (isStrictActiveBadge(fetchedBadge) ? fetchedBadge : undefined);
+  const resolvedLatestBadge = activeBadge || latestBadgeRecord || propLatestBadge;
+  const resolvedBadgeStatus: BadgeEffectiveStatus = activeBadge
+    ? "ACTIVE"
+    : badgeEffectiveStatus ||
+      (resolvedLatestBadge
+        ? (String(resolvedLatestBadge.status || "").toUpperCase() === "REVOKED"
+            ? "REVOKED"
+            : resolvedLatestBadge.expiresAt && new Date(resolvedLatestBadge.expiresAt).getTime() < Date.now()
+              ? "EXPIRED"
+              : String(resolvedLatestBadge.status || "").toUpperCase() === "PENDING"
+                ? "PENDING"
+                : "NONE")
+        : "NONE");
 
-  // Single Source of Truth Contract Resolution
-  const activeContract =
-    contract ||
-    employeeContracts.find(
-      (c) =>
-        c.employeeId === resolvedEmployee.id ||
-        (c as any).employee_id === resolvedEmployee.id ||
-        (resolvedEmployee.email && (c as any).email && (c as any).email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim())
+  const resolvedEmployeeIdSet = useMemo(() => {
+    return new Set(
+      [
+        resolvedEmployee.id,
+        (resolvedEmployee as any).employee_id,
+        resolvedEmployee.firebase_uid,
+        (resolvedEmployee as any).uid,
+        (resolvedEmployee as any).user_uid,
+        (resolvedEmployee as any).userId,
+      ]
+        .filter(Boolean)
+        .map(String)
     );
+  }, [resolvedEmployee]);
+
+  const resolvedEmployeeEmail = useMemo(
+    () => (resolvedEmployee.email || "").toLowerCase().trim(),
+    [resolvedEmployee.email]
+  );
+
+  // Single Source of Truth Contract Resolution (prefer active, most recently updated/generated)
+  const activeContract = useMemo(() => {
+    const matching = (employeeContracts || []).filter((c) => {
+      if (!c) return false;
+      const cIds = [c.employeeId, (c as any).employee_id, (c as any).firebase_uid, (c as any).uid]
+        .filter(Boolean)
+        .map(String);
+      if (cIds.some((id) => resolvedEmployeeIdSet.has(id))) return true;
+      const cEmail = ((c as any).employee_email || (c as any).email || "").toLowerCase().trim();
+      return Boolean(cEmail && resolvedEmployeeEmail && cEmail === resolvedEmployeeEmail);
+    });
+
+    const pool = [...matching];
+    if (contract && !pool.some((c) => c.id === contract.id)) {
+      pool.unshift(contract);
+    }
+    if (pool.length === 0) return contract;
+
+    const getContractTs = (c: any) =>
+      Date.parse(c?.updatedAt || c?.updated_at || c?.generatedAt || c?.createdAt || "") || 0;
+
+    return pool
+      .slice()
+      .sort((a: any, b: any) => {
+        const aActive = String(a?.status || "active").toLowerCase() !== "terminated" ? 1 : 0;
+        const bActive = String(b?.status || "active").toLowerCase() !== "terminated" ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        const diff = getContractTs(b) - getContractTs(a);
+        if (diff !== 0) return diff;
+        if (contract && a.id === contract.id) return -1;
+        if (contract && b.id === contract.id) return 1;
+        return 0;
+      })[0];
+  }, [contract, employeeContracts, resolvedEmployeeIdSet, resolvedEmployeeEmail]);
 
   // Department & Branch Resolvers
   const deptObj = departments.find((d) => d.id === resolvedEmployee.departmentId);
@@ -339,95 +558,162 @@ export function MyWorkspace({
     resolvedEmployee.role === "SUPER_ADMIN";
 
   // Filtered Personal Data Sets Strictly Scoped to Resolved Employee
-  const myAttendance = (attendanceRecords || []).filter(
-    (a) =>
-      a.employeeId === resolvedEmployee.id ||
-      (a as any).employee_id === resolvedEmployee.id ||
-      (resolvedEmployee.email && (a as any).employee_email && (a as any).employee_email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim())
+  const myAttendance = useMemo(
+    () =>
+      combinedAttendance.filter((a) => {
+        const attIds = [
+          a.employeeId,
+          (a as any).employee_id,
+          (a as any).employeeUid,
+          (a as any).employee_uid,
+          (a as any).userId,
+        ]
+          .filter(Boolean)
+          .map(String);
+        if (attIds.some((id) => resolvedEmployeeIdSet.has(id))) return true;
+        const aEmail = ((a as any).employee_email || (a as any).email || "").toLowerCase().trim();
+        return Boolean(aEmail && resolvedEmployeeEmail && aEmail === resolvedEmployeeEmail);
+      }),
+    [combinedAttendance, resolvedEmployeeIdSet, resolvedEmployeeEmail]
   );
 
-  const myPayroll = (payrollRecords || []).filter(
-    (p) =>
-      (
-        p.employeeId === resolvedEmployee.id ||
-        (p as any).employee_id === resolvedEmployee.id ||
-        (p as any).employeeId === resolvedEmployee.id ||
-        (resolvedEmployee.id && (p as any).user_uid === resolvedEmployee.id) ||
-        (resolvedEmployee.email && (p as any).employee_email && (p as any).employee_email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim())
-      ) &&
-      (
-        !p.business_id || 
-        !resolvedEmployee.business_id || 
-        p.business_id === resolvedEmployee.business_id || 
-        p.business_id === (resolvedEmployee as any).businessId ||
-        p.business_id === (resolvedEmployee as any).business_id
-      ) &&
-      ["SEALED", "CALCULATED", "POSTED", "COMPLETED", "VALIDATED", "APPROVED", "PAID", "LOCKED", "DRAFT", "PENDING", "CORRECTED"].includes(p.status || "")
+  const myPayroll = useMemo(
+    () =>
+      (payrollRecords || []).filter((p) => {
+        const pIds = [p.employeeId, (p as any).employee_id, (p as any).user_uid, (p as any).firebase_uid]
+          .filter(Boolean)
+          .map(String);
+        const matchesEmp =
+          pIds.some((id) => resolvedEmployeeIdSet.has(id)) ||
+          Boolean(
+            resolvedEmployeeEmail &&
+              (p as any).employee_email &&
+              String((p as any).employee_email).toLowerCase().trim() === resolvedEmployeeEmail
+          );
+        const matchesBiz =
+          !p.business_id ||
+          !resolvedEmployee.business_id ||
+          p.business_id === resolvedEmployee.business_id ||
+          p.business_id === (resolvedEmployee as any).businessId;
+        const validStatus = [
+          "SEALED",
+          "CALCULATED",
+          "POSTED",
+          "COMPLETED",
+          "VALIDATED",
+          "APPROVED",
+          "PAID",
+          "LOCKED",
+          "DRAFT",
+          "PENDING",
+          "CORRECTED",
+        ].includes(p.status || "");
+        return matchesEmp && matchesBiz && validStatus;
+      }),
+    [payrollRecords, resolvedEmployeeIdSet, resolvedEmployeeEmail, resolvedEmployee.business_id, (resolvedEmployee as any).businessId]
   );
 
   const myShifts = (shifts || []).filter(
     (s) =>
-      s.employeeId === resolvedEmployee.id ||
-      (s as any).employee_id === resolvedEmployee.id ||
-      (s.employeeIds && s.employeeIds.includes(resolvedEmployee.id)) ||
+      resolvedEmployeeIdSet.has(String(s.employeeId || "")) ||
+      resolvedEmployeeIdSet.has(String((s as any).employee_id || "")) ||
+      (s.employeeIds && s.employeeIds.some((id: string) => resolvedEmployeeIdSet.has(String(id)))) ||
       (s.departmentId && s.departmentId === resolvedEmployee.departmentId)
   );
 
-  const myLeaves = (localLeaves || []).filter(
-    (l) =>
-      l.employeeId === resolvedEmployee.id ||
-      (l as any).employee_id === resolvedEmployee.id ||
-      (resolvedEmployee.email && (l as any).employee_email && (l as any).employee_email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim())
-  );
+  const myLeaves = (localLeaves || []).filter((l) => {
+    const lIds = [l.employeeId, (l as any).employee_id].filter(Boolean).map(String);
+    if (lIds.some((id) => resolvedEmployeeIdSet.has(id))) return true;
+    const lEmail = ((l as any).employee_email || "").toLowerCase().trim();
+    return Boolean(lEmail && resolvedEmployeeEmail && lEmail === resolvedEmployeeEmail);
+  });
 
-  const myTransactions = (localTransactions || []).filter(
-    (t) =>
-      t.employeeId === resolvedEmployee.id ||
-      (t as any).employee_id === resolvedEmployee.id ||
-      (t as any).createdBy === resolvedEmployee.id ||
-      (t as any).created_by === resolvedEmployee.id ||
-      (resolvedEmployee.email && (t as any).createdBy && (t as any).createdBy.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim()) ||
-      (resolvedEmployee.email && (t as any).created_by && (t as any).created_by.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim()) ||
-      (resolvedEmployee.email && (t as any).employee_email && (t as any).employee_email.toLowerCase().trim() === resolvedEmployee.email.toLowerCase().trim()) ||
-      (t as any).userId === resolvedEmployee.id
+  const myTransactions = useMemo(
+    () =>
+      combinedTransactions.filter((t) => {
+        const txIds = [
+          t.employeeId,
+          (t as any).employee_id,
+          (t as any).createdBy,
+          (t as any).created_by,
+          (t as any).userId,
+        ]
+          .filter(Boolean)
+          .map(String);
+        if (txIds.some((id) => resolvedEmployeeIdSet.has(id))) return true;
+        if (!resolvedEmployeeEmail) return false;
+        const txEmails = [(t as any).createdBy, (t as any).created_by, (t as any).employee_email, (t as any).employeeEmail]
+          .filter(Boolean)
+          .map((v: any) => String(v).toLowerCase().trim());
+        return txEmails.includes(resolvedEmployeeEmail);
+      }),
+    [combinedTransactions, resolvedEmployeeIdSet, resolvedEmployeeEmail]
   );
 
   // Dynamic Scorecard & KPI Projections via AnalyticsEngine SSOT
-  const currentDate = new Date();
-  const currentYear = currentDate.getFullYear();
-  const currentMonthIdx = currentDate.getMonth();
-  const currentYearStr = String(currentYear);
-  const currentMonthNum = String(currentMonthIdx + 1).padStart(2, "0");
-  const currentMonthPrefix = `${currentYearStr}-${currentMonthNum}`;
-  const currentMonthLabel = currentDate.toLocaleDateString("fr-FR", { month: "long", year: "numeric" }).toUpperCase();
-  const currentDayLabel = currentDate.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" });
+  const nowForPeriod = new Date();
+  const todayStr = getDeviceLocalDate(nowForPeriod);
+  const [curYNum, curMNum, curDNum] = todayStr.split("-").map((n) => parseInt(n, 10));
+  const currentYear = Number.isFinite(curYNum) ? curYNum : nowForPeriod.getFullYear();
+  const currentMonthIdx = Number.isFinite(curMNum) ? curMNum - 1 : nowForPeriod.getMonth();
+  const currentDayNum = Number.isFinite(curDNum) ? curDNum : nowForPeriod.getDate();
 
   const pad2 = (n: number) => String(n).padStart(2, "0");
+  const currentYearStr = String(currentYear);
+  const currentMonthNum = pad2(currentMonthIdx + 1);
+  const currentMonthPrefix = `${currentYearStr}-${currentMonthNum}`;
+  const currentDayLabel = new Date(currentYear, currentMonthIdx, currentDayNum).toLocaleDateString("fr-FR", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+
   const monthStartDate = `${currentYearStr}-${currentMonthNum}-01`;
   const lastDayOfMonth = new Date(currentYear, currentMonthIdx + 1, 0).getDate();
   const monthEndDate = `${currentYearStr}-${currentMonthNum}-${pad2(lastDayOfMonth)}`;
 
-  const currentMonthAttendance = myAttendance.filter((a) => a.date && a.date.startsWith(currentMonthPrefix));
-  let evalStartDate = monthStartDate;
-  let evalEndDate = monthEndDate;
-  if (currentMonthAttendance.length === 0 && myAttendance.length > 0) {
-    const validDates = myAttendance
-      .map((a) => (a.date ? String(a.date).split("T")[0] : ""))
-      .filter(Boolean)
-      .sort();
-    if (validDates.length > 0) {
-      const [yStr, mStr] = validDates[validDates.length - 1].split("-");
-      const yNum = parseInt(yStr, 10);
-      const mNum = parseInt(mStr, 10);
-      if (!isNaN(yNum) && !isNaN(mNum)) {
-        const ld = new Date(yNum, mNum, 0).getDate();
-        evalStartDate = `${yStr}-${mStr}-01`;
-        evalEndDate = `${yStr}-${mStr}-${pad2(ld)}`;
+  // MTD evaluation strictly bounded to today for the current month (never penalizes future working days or silently displays a prior month)
+  const evalStartDate = monthStartDate;
+  const evalEndDate = monthEndDate > todayStr ? todayStr : monthEndDate;
+  const evaluatedMonthLabel = new Date(currentYear, currentMonthIdx, 1)
+    .toLocaleDateString("fr-FR", { month: "long", year: "numeric" })
+    .toUpperCase();
+
+  const effectiveAttendanceRules = attendanceRules || optionalBusinessCtx?.attendanceRules;
+  const effectiveSettings = useMemo(() => {
+    const merged: Record<string, any> = {
+      ...((identity?.business as any)?.settings || {}),
+      ...((optionalBusinessCtx?.business as any)?.settings || {}),
+      ...(optionalBusinessCtx?.settings || {}),
+      ...(optionalBusinessCtx?.businessSettings || {}),
+      ...(businessSettings || {}),
+    };
+    if (effectiveAttendanceRules) {
+      merged.attendanceRules = merged.attendanceRules || effectiveAttendanceRules;
+      if (merged.standardHoursPerDay === undefined && effectiveAttendanceRules.standardHoursPerDay !== undefined) {
+        merged.standardHoursPerDay = effectiveAttendanceRules.standardHoursPerDay;
+      }
+      if (merged.workingDays === undefined && effectiveAttendanceRules.workingDays !== undefined) {
+        merged.workingDays = effectiveAttendanceRules.workingDays;
+      }
+      if (merged.holidays === undefined && effectiveAttendanceRules.holidays !== undefined) {
+        merged.holidays = effectiveAttendanceRules.holidays;
       }
     }
-  }
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  }, [
+    identity?.business,
+    optionalBusinessCtx?.business,
+    optionalBusinessCtx?.settings,
+    optionalBusinessCtx?.businessSettings,
+    businessSettings,
+    effectiveAttendanceRules,
+  ]);
 
-  const effectiveSettings = businessSettings || (identity?.business as any)?.settings;
+  const effectivePayrollCycles = useMemo(
+    () => (payrollCycles && payrollCycles.length > 0 ? payrollCycles : optionalBusinessCtx?.payrollCycles || []),
+    [payrollCycles, optionalBusinessCtx?.payrollCycles]
+  );
 
   const empSnapshot = useMemo(() => {
     const contractsForSnapshot = activeContract
@@ -440,12 +726,18 @@ export function MyWorkspace({
       transactions: myTransactions,
       attendanceLogs: myAttendance,
       payrollRecords: myPayroll,
+      payrollCycles: effectivePayrollCycles,
       branches,
       departments,
       contracts: contractsForSnapshot,
-      businessId: resolvedEmployee.business_id || identity?.business?.id || "BIZ_MAIN",
+      businessId:
+        resolvedEmployee.business_id ||
+        identity?.business?.id ||
+        optionalBusinessCtx?.currentBusiness?.id ||
+        "",
       language: language as "fr" | "ht" | "en",
       businessSettings: effectiveSettings,
+      includeNonOperationalForPersonalScorecard: true,
     });
   }, [
     evalStartDate,
@@ -454,6 +746,7 @@ export function MyWorkspace({
     myTransactions,
     myAttendance,
     myPayroll,
+    effectivePayrollCycles,
     branches,
     departments,
     activeContract,
@@ -465,28 +758,144 @@ export function MyWorkspace({
 
   const ssotScorecard = empSnapshot.employeeScorecards[0];
 
+  // Combine payroll-recorded commissions with live unclosed commissions in evaluated period (zero double-counting)
+  const totalCommissionsEarned = useMemo(() => {
+    const payrollCommissions = ssotScorecard ? ssotScorecard.commissions : 0;
+    const finalizedPayrolls = myPayroll.filter((p) => {
+      const st = String(p.status || "").toUpperCase();
+      return (
+        ["SEALED", "POSTED", "COMPLETED", "VALIDATED", "APPROVED", "PAID", "LOCKED", "CALCULATED"].includes(st) ||
+        Number((p as any).commissions || (p as any).commissionsHtg || (p as any).commissions_cents || 0) > 0
+      );
+    });
+
+    const isTxCoveredByPayroll = (tx: LedgerTransaction): boolean => {
+      const txStatus = String(tx.status || "").toUpperCase();
+      if (
+        txStatus === "LOCKED" ||
+        txStatus === "PAID" ||
+        txStatus === "CLOSED" ||
+        (tx as any).isLocked === true ||
+        (tx as any).payroll_synced === true ||
+        (tx as any).is_closed === true
+      ) {
+        return true;
+      }
+      const rawDate = tx.date || (tx as any).transactionDate || (tx as any).createdAt;
+      if (!rawDate) return false;
+      const tDateStr = String(rawDate).substring(0, 10);
+
+      for (const p of finalizedPayrolls) {
+        const cycle = effectivePayrollCycles.find((c) => c.id === (p.cycleId || (p as any).payroll_cycle_id));
+        const pStart = (p as any).period_start || (p as any).periodStart || cycle?.startDate;
+        const pEnd = (p as any).period_end || (p as any).periodEnd || cycle?.endDate;
+        if (pStart && pEnd) {
+          const s = String(pStart).substring(0, 10);
+          const e = String(pEnd).substring(0, 10);
+          if (tDateStr >= s && tDateStr <= e) return true;
+        }
+      }
+      return false;
+    };
+
+    const unclosedLiveCommissions = myTransactions
+      .filter((t) => {
+        if (!t) return false;
+        const txType = String(t.type || "").toUpperCase();
+        const txStatus = String(t.status || "").toUpperCase();
+        if (txType !== "INCOME") return false;
+        if (
+          txStatus === "REVERSED" ||
+          txStatus === "CANCELLED" ||
+          txStatus === "CANCELED" ||
+          txStatus === "VOID" ||
+          txStatus === "PENDING" ||
+          txStatus === "REJECTED" ||
+          txStatus === "DRAFT"
+        ) {
+          return false;
+        }
+        const rawDate = t.date || (t as any).transactionDate || (t as any).createdAt;
+        const txDate = rawDate ? String(rawDate).substring(0, 10) : "";
+        if (txDate && (txDate < monthStartDate || txDate > monthEndDate)) return false;
+        return !isTxCoveredByPayroll(t);
+      })
+      .reduce((sum, t) => {
+        const rawDate = t.date || (t as any).transactionDate || (t as any).createdAt;
+        const txDate = rawDate ? String(rawDate).substring(0, 10) : undefined;
+        const rate = CommissionEngine.resolveCommissionRate(resolvedEmployee, activeContract, txDate) ?? 0;
+        const txAmount =
+          typeof t.amount === "number" && !isNaN(t.amount)
+            ? Math.abs(t.amount)
+            : (t as any).amount_cents
+              ? Math.abs(Number((t as any).amount_cents)) / 100
+              : 0;
+        const comm =
+          (t as any).commission !== undefined && (t as any).commission !== null
+            ? Number((t as any).commission) || 0
+            : rate > 0 && txAmount > 0
+              ? txAmount * rate
+              : 0;
+        return sum + comm;
+      }, 0);
+
+    return Number((payrollCommissions + unclosedLiveCommissions).toFixed(2));
+  }, [ssotScorecard, myPayroll, myTransactions, effectivePayrollCycles, monthStartDate, monthEndDate, resolvedEmployee, activeContract]);
+
+  const resolvedCurrency =
+    (activeContract as any)?.currency ||
+    (resolvedEmployee as any)?.currency ||
+    (identity?.business as any)?.currency ||
+    (optionalBusinessCtx?.business as any)?.currency ||
+    "HTG";
+
   const computedScorecard = {
     attendanceConsistencyScore: ssotScorecard ? ssotScorecard.attendanceConsistencyScore : null,
     latenessScore: ssotScorecard ? ssotScorecard.latenessScore : 0,
     totalHours: ssotScorecard ? ssotScorecard.totalHours : 0,
-    commissions: ssotScorecard ? ssotScorecard.commissions : 0,
+    commissions: totalCommissionsEarned,
     underperformanceSignal: ssotScorecard ? ssotScorecard.underperformanceSignal : false,
-    currentMonthLabel,
+    currentMonthLabel: evaluatedMonthLabel,
     currentDayLabel,
+    currency: resolvedCurrency,
   };
 
   // Today's Clock State
-  const nowForState = new Date();
-  const todayStr = getDeviceLocalDate(nowForState);
-  const todayRecord = myAttendance.find((a) => a.date === todayStr);
+  const todayRecord = myAttendance.find((a) => a.date && String(a.date).split("T")[0] === todayStr);
   const isCheckedIn = !!todayRecord && !!todayRecord.checkIn && !todayRecord.checkOut;
+
+  // Compute real upcoming shift from assigned shifts (never fabricate fake "DEMAIN / 08:00 — 17:00")
+  const upcomingShift = useMemo(() => {
+    const candidates = (myShifts || [])
+      .filter((s: any) => s && (s.startTime || s.start_time || s.date || s.shiftDate))
+      .map((s: any) => {
+        const dateStr = String(s.date || s.shiftDate || "").substring(0, 10);
+        return {
+          name: s.name || s.title || s.shiftName || "Horaire planifié",
+          date: dateStr,
+          startTime: s.startTime || s.start_time || "",
+          endTime: s.endTime || s.end_time || "",
+        };
+      });
+
+    const datedUpcoming = candidates
+      .filter((s) => s.date && s.date >= todayStr)
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    if (datedUpcoming.length > 0) return datedUpcoming[0];
+    if (candidates.length > 0 && candidates[0].startTime) return candidates[0];
+    return null;
+  }, [myShifts, todayStr]);
 
   // Handle Clock In / Clock Out via Server-Authoritative Check-In/Check-Out APIs
   const handleClockIn = async () => {
+    if (isMissingEmployeeRecord || !resolvedEmployee.id) {
+      toast.error("Votre compte n'est pas rattaché à une fiche employé RH. Contactez votre responsable.");
+      return;
+    }
+
     setIsClockingIn(true);
     try {
-      const now = new Date();
-      const timeStr = getDeviceLocalTime(now);
       const actorUid = auth?.currentUser?.uid || resolvedEmployee.firebase_uid || resolvedEmployee.id;
       const actorPayload = {
         id: actorUid,
@@ -504,40 +913,50 @@ export function MyWorkspace({
           activeContract,
           effectiveSettings
         );
-        const resolvedPlannedHours = empHoursRes.dailyHours ?? 0;
+        const fallbackPlannedHours = empHoursRes.dailyHours ?? 0;
+        const idempotencyKey = `ws_in_${resolvedEmployee.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
         const session = await AttendanceRepository.checkIn({
           employeeId: resolvedEmployee.id,
           businessId: resolvedEmployee.business_id,
-          branchId: resolvedEmployee.branchId || "BRANCH-001",
+          branchId: resolvedEmployee.branchId || "",
           method: "MANUAL",
           deviceId: "workspace_web",
           location: "Espace Employé",
           actor: actorPayload,
-          deviceDate: todayStr,
-          deviceTime: timeStr
+          idempotencyKey
         });
 
+        const serverDate = session?.date || todayStr;
+        const serverCheckIn = session?.checkIn || "--:--";
+        const resolvedPlanned = typeof session?.plannedHours === "number" ? session.plannedHours : fallbackPlannedHours;
         const newRecord: AttendanceRecord = {
-          id: session?.sessionId || `ATT-${resolvedEmployee.id}-${todayStr}`,
+          id: session?.sessionId || `ATT-${resolvedEmployee.id}-${serverDate}`,
           employeeId: resolvedEmployee.id,
           employeeName: resolvedEmployee.name,
           business_id: resolvedEmployee.business_id,
-          branchId: resolvedEmployee.branchId || "BRANCH-001",
+          branchId: session?.branchId || resolvedEmployee.branchId || "",
           departmentId: resolvedEmployee.departmentId,
-          date: todayStr,
-          checkIn: timeStr,
+          date: serverDate,
+          checkIn: serverCheckIn,
           checkOut: null,
-          plannedHours: resolvedPlannedHours,
+          plannedHours: resolvedPlanned,
           realHours: 0,
-          variance: 0,
-          status: "NORMAL"
+          actualHours: 0,
+          lateMinutes: session?.lateMinutes ?? 0,
+          variance: -resolvedPlanned,
+          status: (session?.status as any) || "IN_PROGRESS"
         };
 
+        setOptimisticAttendance((prev) => {
+          const filtered = prev.filter((r) => r.id !== newRecord.id && r.date !== newRecord.date);
+          return [newRecord, ...filtered];
+        });
         onAddAttendanceSim?.(newRecord);
-        toast.success(`Pointage d'entrée enregistré à ${timeStr}`);
+        toast.success(`Pointage d'entrée enregistré à ${serverCheckIn}`);
       } else if (!todayRecord.checkOut) {
         const activeSessionId = (await AttendanceRepository.getActiveSession(resolvedEmployee.id)) || todayRecord.id;
+        const idempotencyKey = `ws_out_${resolvedEmployee.id}_${activeSessionId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const session = await AttendanceRepository.checkOut({
           sessionId: activeSessionId,
           employeeId: resolvedEmployee.id,
@@ -545,22 +964,36 @@ export function MyWorkspace({
           method: "MANUAL",
           actor: actorPayload,
           deviceId: "workspace_web",
-          deviceDate: todayStr,
-          deviceTime: timeStr
+          idempotencyKey
         });
 
-        const computedRealHours = session?.totalMinutes
-          ? Number((session.totalMinutes / 60).toFixed(2))
-          : (todayRecord.plannedHours || 0);
+        const serverCheckOut = session?.checkOut || "--:--";
+        const computedRealHours =
+          typeof session?.realHours === "number"
+            ? session.realHours
+            : (typeof session?.totalMinutes === "number"
+                ? Number((session.totalMinutes / 60).toFixed(2))
+                : 0);
+        const planned = typeof todayRecord.plannedHours === "number" ? todayRecord.plannedHours : 0;
         const updatedRecord: AttendanceRecord = {
           ...todayRecord,
-          checkOut: timeStr,
+          checkOut: serverCheckOut,
           realHours: computedRealHours,
-          variance: Number((computedRealHours - (todayRecord.plannedHours || 0)).toFixed(2))
+          actualHours: computedRealHours,
+          variance: typeof session?.variance === "number"
+            ? session.variance
+            : Number((computedRealHours - planned).toFixed(2)),
+          overtimeMinutes: session?.overtimeMinutes ?? todayRecord.overtimeMinutes,
+          earlyDepartureMinutes: session?.earlyDepartureMinutes ?? todayRecord.earlyDepartureMinutes,
+          status: (session?.status as any) || todayRecord.status
         };
 
+        setOptimisticAttendance((prev) => {
+          const filtered = prev.filter((r) => r.id !== updatedRecord.id && r.date !== updatedRecord.date);
+          return [updatedRecord, ...filtered];
+        });
         onAddAttendanceSim?.(updatedRecord);
-        toast.success(`Pointage de sortie enregistré à ${timeStr}`);
+        toast.success(`Pointage de sortie enregistré à ${serverCheckOut}`);
       }
     } catch (err: any) {
       console.error("Clock in/out error:", err);
@@ -596,16 +1029,27 @@ export function MyWorkspace({
         deptName={deptName}
         tw={{
           welcome: "Bonjour",
-          bannerSubtitle: "FINOPS ERP - ESPACE EMPLOYE SSOT",
-          refRh: "RÉFÉRANCE EMPLOYE",
-          affectation: "DEPARTEMENT",
-          clockIn: isCheckedIn ? "POINTER SORTIE" : "POINTER ENTREE",
+          bannerSubtitle: "FINOPS ERP - ESPACE EMPLOYÉ SSOT",
+          refRh: "RÉFÉRENCE EMPLOYÉ",
+          affectation: "DÉPARTEMENT",
+          clockIn: isCheckedIn ? "POINTER SORTIE" : "POINTER ENTRÉE",
         }}
         onClockIn={handleClockIn}
         isClockingIn={isClockingIn}
-        buttonText={isCheckedIn ? "POINTER SORTIE" : "POINTER ENTREE"}
-        showClockIn={isSupervisorOrManager}
+        buttonText={isCheckedIn ? "POINTER SORTIE" : "POINTER ENTRÉE"}
+        showClockIn={isSupervisorOrManager && !isMissingEmployeeRecord}
       />
+
+      {isMissingEmployeeRecord && (
+        <div
+          id="workspace-unlinked-employee-banner"
+          className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+        >
+          <span>
+            Compte non rattaché à une fiche employé RH canonique. Le pointage et les soumissions personnelles sont désactivés jusqu'au rattachement par l'administration RH.
+          </span>
+        </div>
+      )}
 
       {/* SECONDARY NAVIGATION TABS - EMPLOYEE WORKSPACE */}
       <div className="flex items-center gap-2 overflow-x-auto pb-6 scrollbar-none relative z-30" id="employee-workspace-nav">
@@ -733,8 +1177,8 @@ export function MyWorkspace({
                   </section>
 
                   {/* UPCOMING SHIFT ALERT */}
-                  <div 
-                    className="p-8 rounded-[2.5rem] bg-gradient-to-br from-indigo-500/5 to-cyan-500/5 border border-indigo-500/10 flex items-center justify-between gap-6 group hover:border-indigo-500/30 hover:bg-indigo-500/10 transition-all duration-500 cursor-pointer shadow-2xl shadow-indigo-500/5" 
+                  <div
+                    className="p-8 rounded-[2.5rem] bg-gradient-to-br from-indigo-500/5 to-cyan-500/5 border border-indigo-500/10 flex items-center justify-between gap-6 group hover:border-indigo-500/30 hover:bg-indigo-500/10 transition-all duration-500 cursor-pointer shadow-2xl shadow-indigo-500/5"
                     onClick={() => setActiveTab("schedule")}
                   >
                     <div className="flex items-center gap-8">
@@ -743,12 +1187,31 @@ export function MyWorkspace({
                       </div>
                       <div>
                         <h4 className="text-lg font-black text-slate-100 uppercase tracking-tight">Prochain Shift</h4>
-                        <p className="text-xs text-slate-500 font-mono font-bold uppercase tracking-widest mt-1">Horaire Planifié</p>
+                        <p className="text-xs text-slate-500 font-mono font-bold uppercase tracking-widest mt-1">
+                          {upcomingShift ? upcomingShift.name : "Aucun shift planifié"}
+                        </p>
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className="text-3xl font-black text-indigo-400 tracking-tighter">DEMAIN</div>
-                      <div className="text-[11px] text-slate-500 font-mono font-bold tracking-widest uppercase">08:00 — 17:00</div>
+                      {upcomingShift ? (
+                        <>
+                          <div className="text-xl sm:text-2xl font-black text-indigo-400 tracking-tight">
+                            {upcomingShift.date ? formatDateOnlyFR(upcomingShift.date) : "Planifié"}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono font-bold tracking-widest uppercase">
+                            {upcomingShift.startTime && upcomingShift.endTime
+                              ? `${upcomingShift.startTime} — ${upcomingShift.endTime}`
+                              : "Horaire à confirmer"}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-base font-black text-slate-400 tracking-tight uppercase">Non disponible</div>
+                          <div className="text-[11px] text-slate-500 font-mono font-bold tracking-widest uppercase">
+                            Voir Mon Planning
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -759,6 +1222,10 @@ export function MyWorkspace({
                     <InteractiveQrBadge
                       employee={resolvedEmployee}
                       badge={activeBadge}
+                      latestBadge={resolvedLatestBadge}
+                      effectiveStatus={resolvedBadgeStatus}
+                      branchName={branchName}
+                      deptName={deptName}
                       tw={{ activateBadge: "ACTIVER BADGE QR", roleText: "RÔLE" }}
                     />
                   </div>
@@ -826,15 +1293,33 @@ export function MyWorkspace({
                 <MySalesAndExpensesSection
                   employee={resolvedEmployee}
                   contract={activeContract}
-                  transactions={localTransactions}
+                  transactions={combinedTransactions}
                   attendanceRecords={myAttendance}
                   payrollRecords={myPayroll}
+                  payrollCycles={effectivePayrollCycles}
                   payrollInputsSnapshots={payrollInputsSnapshots}
+                  salaryAdvances={
+                    salaryAdvances.length > 0 ? salaryAdvances : optionalBusinessCtx?.salaryAdvances || []
+                  }
+                  payrollBonuses={
+                    payrollBonuses.length > 0 ? payrollBonuses : optionalBusinessCtx?.payrollBonuses || []
+                  }
+                  payrollDeductions={
+                    payrollDeductions.length > 0
+                      ? payrollDeductions
+                      : optionalBusinessCtx?.payrollDeductions || []
+                  }
+                  businessSettings={effectiveSettings}
+                  workspaceControls={workspaceControls}
+                  payrollTaxPolicy={workspaceTaxPolicy}
+                  payrollTaxHistory={workspaceTaxHistory}
+                  expenseClaims={workspaceExpenseClaims}
                   deptName={deptName}
                   branchName={branchName}
                   onAddTransactionSim={(newTx) => {
-                    setLocalTransactions((prev) => [newTx, ...prev]);
+                    setSessionTransactions((prev) => [newTx, ...prev.filter((t) => t.id !== newTx.id)]);
                   }}
+                  onRefreshWorkspaceData={refreshWorkspaceContext}
                   tw={{}}
                 />
               )}
@@ -856,6 +1341,12 @@ export function MyWorkspace({
                   deptName={deptName}
                   branchName={branchName}
                   tw={{}}
+                  payrollCycles={effectivePayrollCycles}
+                  attendanceRules={effectiveAttendanceRules}
+                  userRole={String(identity?.role || resolvedEmployee.role || "EMPLOYEE")}
+                  canWebClockIn={isSupervisorOrManager && !isMissingEmployeeRecord}
+                  isMissingEmployeeRecord={isMissingEmployeeRecord}
+                  onRefreshRequested={refreshWorkspaceContext}
                 />
               )}
 
@@ -863,8 +1354,14 @@ export function MyWorkspace({
                 <MyBadgeSection
                   employee={resolvedEmployee}
                   badge={activeBadge}
+                  latestBadge={resolvedLatestBadge}
+                  effectiveStatus={resolvedBadgeStatus}
                   isLoadingBadge={isLoadingBadge}
-                  onBadgeIssued={(issued) => setFetchedBadge(issued)}
+                  onBadgeIssued={(issued) => {
+                    setFetchedBadge(issued);
+                    setLatestBadgeRecord(issued);
+                    setBadgeEffectiveStatus("ACTIVE");
+                  }}
                   deptName={deptName}
                   branchName={branchName}
                   tw={{ activateBadge: "ACTIVER BADGE QR", roleText: "RÔLE" }}

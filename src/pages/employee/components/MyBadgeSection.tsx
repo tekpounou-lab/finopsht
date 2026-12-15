@@ -5,13 +5,16 @@ import { InteractiveQrBadge } from "./InteractiveQrBadge";
 import { QRCodeSVG } from "qrcode.react";
 import { toast } from "sonner";
 import { exportEmployeeBadgePdf } from "../../../lib/generateBadgePdf";
-import { BadgeRepository } from "../../../repositories/BadgeRepository";
+import { BadgeRepository, type BadgeEffectiveStatus } from "../../../repositories/BadgeRepository";
+import { formatDateOnlyFR } from "../../../domains/attendance/attendanceCalculator";
 
 const BADGE_SELF_ISSUE_ROLES = new Set(["OWNER", "ADMIN", "MANAGER", "SUPER_ADMIN"]);
 
 interface MyBadgeSectionProps {
   employee: Employee;
   badge?: EmployeeBadge;
+  latestBadge?: EmployeeBadge;
+  effectiveStatus?: BadgeEffectiveStatus;
   isLoadingBadge?: boolean;
   onBadgeIssued?: (badge: EmployeeBadge) => void;
   deptName: string;
@@ -23,6 +26,8 @@ interface MyBadgeSectionProps {
 export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
   employee,
   badge,
+  latestBadge,
+  effectiveStatus,
   isLoadingBadge = false,
   onBadgeIssued,
   deptName,
@@ -34,6 +39,12 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
   const downloadRef = useRef<HTMLDivElement>(null);
 
   const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
+  const resolvedStatus: BadgeEffectiveStatus =
+    effectiveStatus || (hasIssuedBadge ? "ACTIVE" : "NONE");
+  const refBadge = badge || latestBadge;
+  const formattedExpiry = refBadge?.expiresAt
+    ? formatDateOnlyFR(String(refBadge.expiresAt).substring(0, 10))
+    : "Non disponible";
   const badgeSignature = badge?.signature || "";
   const payloadValue = badge?.qrPayload || "";
   const canSelfIssueBadge = BADGE_SELF_ISSUE_ROLES.has(String(employee.role || "").toUpperCase());
@@ -183,8 +194,8 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
           </div>
         </div>
 
-        <div className="w-full pt-8 text-[8px] font-mono uppercase tracking-[0.3em] text-center" style={{ borderTopWidth: "2px", borderTopStyle: "solid", borderTopColor: "#f1f5f9", color: "#cbd5e1" }}>
-          Certification Sécurité Niveau 4 • SSOT Verified
+        <div className="w-full pt-8 text-[8px] font-mono uppercase tracking-[0.3em] text-center" style={{ borderTopWidth: "2px", borderTopStyle: "solid", borderTopColor: "#f1f5f9", color: "#94a3b8" }}>
+          Signature HMAC-SHA256 • Expire : {formattedExpiry}
         </div>
       </div>
 
@@ -273,6 +284,32 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-900 space-y-1">
+                  <span className="text-[10px] font-mono text-slate-400 uppercase font-bold">Statut du Badge</span>
+                  <p className="text-slate-100 font-bold font-mono">{resolvedStatus}</p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-900 space-y-1">
+                  <span className="text-[10px] font-mono text-slate-400 uppercase font-bold">Date d'Expiration</span>
+                  <p className="text-slate-200 font-bold font-mono">{formattedExpiry}</p>
+                </div>
+              </div>
+
+              {resolvedStatus !== "ACTIVE" && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-mono ${
+                    resolvedStatus === "REVOKED"
+                      ? "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                      : "bg-amber-500/10 border-amber-500/30 text-amber-200"
+                  }`}
+                >
+                  {resolvedStatus === "REVOKED" && "Badge révoqué : demandez une réémission à votre responsable RH."}
+                  {resolvedStatus === "EXPIRED" && "Badge expiré : demandez un renouvellement à votre responsable RH."}
+                  {resolvedStatus === "PENDING" && "Badge en attente d'activation par votre responsable RH."}
+                  {resolvedStatus === "NONE" && "Aucun badge QR n'est actuellement émis pour votre fiche."}
+                </div>
+              )}
+
               <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-900 text-[11px] text-slate-400 space-y-1 font-mono">
                 <p>✓ Badge valide pour pointage sur bornes biométriques et QR kiosk.</p>
                 <p>✓ Interdiction de céder ou dupliquer ce badge sous peine de sanctions RH.</p>
@@ -286,6 +323,8 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
           <InteractiveQrBadge
             employee={employee}
             badge={badge}
+            latestBadge={latestBadge}
+            effectiveStatus={resolvedStatus}
             branchName={branchName}
             deptName={deptName}
             tw={tw}

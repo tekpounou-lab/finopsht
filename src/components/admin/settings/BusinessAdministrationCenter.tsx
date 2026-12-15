@@ -55,6 +55,7 @@ import DataManagementSection from "./sections/DataManagementSection";
 import OrganizationStructureSection from "./sections/OrganizationStructureSection";
 import UserProfileSection from "./sections/UserProfileSection";
 import PayrollTaxConfigurationSection from "./sections/PayrollTaxConfigurationSection";
+import WorkspaceControlsSection from "./sections/WorkspaceControlsSection";
 import SettingsHomeDashboard from "./sections/SettingsHomeDashboard";
 
 export type SettingsSection = 
@@ -69,6 +70,7 @@ export type SettingsSection =
   | "PAYROLL_TAXES"
   | "ATTENDANCE_POLICIES"
   | "FEATURES"
+  | "WORKSPACE_CONTROLS"
   | "SUBSCRIPTION"
   | "BRANDING"
   | "NOTIFICATIONS"
@@ -130,6 +132,7 @@ export const SETTINGS_CATEGORIES: CategoryGroup[] = [
     label: "Finance & Opérations",
     icon: Settings,
     items: [
+      { id: "WORKSPACE_CONTROLS", label: "Espace Collaborateur (/workspace)", description: "Contrôles Ventes, Services & Notes de frais", icon: SlidersHorizontal },
       { id: "FEATURES", label: "Modules & Habilitations", description: "Modules souscrits & matrice RBAC (Super Admin & Forfait)", icon: Settings },
       { id: "DATA", label: "Gestion des données", description: "Import, export & sauvegarde", icon: Database },
       { id: "AUDIT", label: "Audit & transparence", description: "Journal immuable des activités", icon: Activity },
@@ -188,6 +191,7 @@ export const SECTION_ALLOWED_ROLES: Record<SettingsSection, Role[]> = {
   PAYROLL_POLICIES: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   PAYROLL_TAXES: ["SUPER_ADMIN", "OWNER", "ADMIN"],
   ATTENDANCE_POLICIES: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"],
+  WORKSPACE_CONTROLS: ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"],
   FEATURES: ["SUPER_ADMIN", "OWNER"],
   SUBSCRIPTION: ["SUPER_ADMIN", "OWNER"],
   NOTIFICATIONS: ["SUPER_ADMIN", "OWNER", "ADMIN"],
@@ -315,6 +319,7 @@ export default function BusinessAdministrationCenter({ currentRole, businessId }
       case "PAYROLL_POLICIES": return <PayrollPoliciesSection />;
       case "PAYROLL_TAXES": return <PayrollTaxConfigurationSection />;
       case "ATTENDANCE_POLICIES": return <AttendancePoliciesSection />;
+      case "WORKSPACE_CONTROLS": return <WorkspaceControlsSection />;
       case "FEATURES": return <ModulesAndFeaturesSection />;
       case "SUBSCRIPTION": return <FeatureSubscriptionSection />;
       case "BRANDING": return <BrandingSection />;

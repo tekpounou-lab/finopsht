@@ -36,17 +36,19 @@ export const PayrollPolicySchema = z.object({
   socialContributions: z.object({
     enabled: z.boolean().default(true),
     cnssOna: z.object({
+      enabled: z.boolean().optional().default(true),
       employeeRate: z.number().min(0).max(0.5).default(0.06),
       employerRate: z.number().min(0).max(0.5).default(0.06),
-    }).default({ employeeRate: 0.06, employerRate: 0.06 }),
+    }).default({ enabled: true, employeeRate: 0.06, employerRate: 0.06 }),
     ofatmaCns: z.object({
+      enabled: z.boolean().optional().default(true),
       employeeRate: z.number().min(0).max(0.5).default(0.02),
       employerRate: z.number().min(0).max(0.5).default(0.03),
-    }).default({ employeeRate: 0.02, employerRate: 0.03 }),
+    }).default({ enabled: true, employeeRate: 0.02, employerRate: 0.03 }),
   }).default({
     enabled: true,
-    cnssOna: { employeeRate: 0.06, employerRate: 0.06 },
-    ofatmaCns: { employeeRate: 0.02, employerRate: 0.03 },
+    cnssOna: { enabled: true, employeeRate: 0.06, employerRate: 0.06 },
+    ofatmaCns: { enabled: true, employeeRate: 0.02, employerRate: 0.03 },
   }),
 
   // Commissions
@@ -70,6 +72,7 @@ export const PayrollPolicySchema = z.object({
     mode: z.enum(["STRICT", "CUSTOM"]).default("STRICT"),
   }).default({ mode: "STRICT" }),
 
+  reason: z.string().optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string().optional(),
   createdBy: z.string().optional(),

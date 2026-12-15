@@ -77,23 +77,82 @@ export const queueAttendanceLog = async (
   }
 };
 
-export const syncAttendanceQueue = async () => {
-  if (!auth?.currentUser?.uid) {
+export interface OfflineSyncResult {
+  processed: number;
+  synced: number;
+  failed: number;
+  remaining: number;
+}
+
+export interface OfflineSyncDeps {
+  db?: Pick<IDBPDatabase<FinopsSyncDB>, "transaction" | "delete" | "put">;
+  actorUid?: string;
+  actorDisplayName?: string;
+  actorEmail?: string;
+  attendanceRepository?: {
+    checkIn: (params: any) => Promise<any>;
+    checkOut: (params: any) => Promise<any>;
+    getActiveSession: (employeeId: string) => Promise<string | null>;
+  };
+}
+
+export function sortOfflineAttendanceQueue(records: OfflineAttendanceQueueRecord[]): OfflineAttendanceQueueRecord[] {
+  return [...records].sort((a, b) => {
+    const aTime = Number.isFinite(a.localCreatedAt) && a.localCreatedAt > 0
+      ? a.localCreatedAt
+      : (Date.parse(a.timestamp) || 0);
+    const bTime = Number.isFinite(b.localCreatedAt) && b.localCreatedAt > 0
+      ? b.localCreatedAt
+      : (Date.parse(b.timestamp) || 0);
+    if (aTime !== bTime) return aTime - bTime;
+    // Always process CHECK_IN before CHECK_OUT when captured in the same millisecond
+    if (a.type !== b.type) {
+      return a.type === "CHECK_IN" ? -1 : 1;
+    }
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  });
+}
+
+let isSyncRunning = false;
+
+export const syncAttendanceQueue = async (deps?: OfflineSyncDeps): Promise<OfflineSyncResult> => {
+  const sessionActorUid = deps?.actorUid ?? auth?.currentUser?.uid;
+  if (!sessionActorUid) {
     // Do not attempt sync without a live authenticated Firebase session; never impersonate another user
-    return;
+    return { processed: 0, synced: 0, failed: 0, remaining: 0 };
   }
 
-  if (!dbPromise) await initOfflineDB();
-  const idb = await dbPromise;
-  if (!idb) return;
+  if (isSyncRunning && !deps?.db) {
+    return { processed: 0, synced: 0, failed: 0, remaining: 0 };
+  }
 
-  const tx = idb.transaction('attendance_queue', 'readwrite');
-  const store = tx.objectStore('attendance_queue');
-  const allPending = await store.getAll();
-  const sessionActorUid = auth.currentUser.uid;
+  const idb = deps?.db ?? (dbPromise ? await dbPromise : await initOfflineDB());
+  if (!idb) return { processed: 0, synced: 0, failed: 0, remaining: 0 };
 
-  for (const record of allPending) {
-    if (record.syncStatus === 'PENDING' || record.syncStatus === 'FAILED') {
+  if (!deps?.db) isSyncRunning = true;
+
+  try {
+    // STEP 1: Read all queued records inside a short-lived readonly transaction and close it BEFORE any network I/O
+    const readTx = idb.transaction('attendance_queue', 'readonly');
+    const allQueued = await readTx.objectStore('attendance_queue').getAll();
+    await readTx.done;
+
+    const pendingRecords = sortOfflineAttendanceQueue(
+      allQueued.filter((r) => r.syncStatus === 'PENDING' || r.syncStatus === 'FAILED')
+    );
+
+    if (pendingRecords.length === 0) {
+      return { processed: 0, synced: 0, failed: 0, remaining: 0 };
+    }
+
+    const repo = deps?.attendanceRepository ?? (await import('../repositories/AttendanceRepository')).AttendanceRepository;
+    const syncedSessionsByEmployee = new Map<string, string>();
+    let syncedCount = 0;
+    let failedCount = 0;
+
+    // STEP 2: Process each queued record sequentially outside of any IDB transaction
+    for (const originalRecord of pendingRecords) {
+      const record: OfflineAttendanceQueueRecord = { ...originalRecord };
       try {
         if (!record.actorId || record.actorId !== sessionActorUid) {
           throw Object.assign(
@@ -102,19 +161,20 @@ export const syncAttendanceQueue = async () => {
           );
         }
 
-        const { AttendanceRepository } = await import('../repositories/AttendanceRepository');
         const actor = {
           id: sessionActorUid,
-          name: record.actorName || auth.currentUser.displayName || auth.currentUser.email || sessionActorUid,
+          name: record.actorName || deps?.actorDisplayName || auth?.currentUser?.displayName || deps?.actorEmail || auth?.currentUser?.email || sessionActorUid,
           role: record.actorRole || "",
           businessId: record.business_id
         };
-        const overrideTimestamp = new Date(record.timestamp || record.localCreatedAt);
+
+        const localCapturedAt = record.timestamp || new Date(record.localCreatedAt || Date.now()).toISOString();
         const geo = record.lat && record.lng ? { latitude: record.lat, longitude: record.lng } : null;
         const idempotencyKey = record.idempotencyKey || `offline_${record.id}`;
+        const offlineEventId = record.id;
 
         if (record.type === "CHECK_IN") {
-          await AttendanceRepository.checkIn({
+          const checkInRes = await repo.checkIn({
             employeeId: record.employeeId,
             businessId: record.business_id,
             branchId: record.branchId || "",
@@ -123,55 +183,117 @@ export const syncAttendanceQueue = async () => {
             location: record.location || "Offline Scan",
             locationGeo: geo,
             actor,
-            overrideTimestamp,
             badgeId: record.badgeId,
             qrSignature: record.qrSignature,
             badgePayload: record.badgePayload,
-            idempotencyKey
+            idempotencyKey,
+            offlineCaptured: true,
+            offlineEventId,
+            localCapturedAt
           });
-        } else {
-          const activeSessionId = await AttendanceRepository.getActiveSession(record.employeeId);
-          if (!activeSessionId) {
-            throw new Error("No active session found for check-out sync.");
+          if (checkInRes?.sessionId) {
+            syncedSessionsByEmployee.set(record.employeeId, checkInRes.sessionId);
           }
-          await AttendanceRepository.checkOut({
+        } else {
+          // Resolve session created earlier in this batch or via server lookup
+          const activeSessionId =
+            syncedSessionsByEmployee.get(record.employeeId) ||
+            (await repo.getActiveSession(record.employeeId));
+
+          if (!activeSessionId) {
+            throw Object.assign(
+              new Error("CONFLICT: Aucune session active trouvée pour cette sortie hors-ligne. Vérifiez que l'entrée a bien été synchronisée."),
+              { code: 'already-exists' }
+            );
+          }
+
+          await repo.checkOut({
             sessionId: activeSessionId,
             employeeId: record.employeeId,
             businessId: record.business_id,
             method: record.method || "QR",
             locationGeo: geo,
             actor,
-            overrideTimestamp,
             deviceId: record.deviceId || "offline",
             badgeId: record.badgeId,
             qrSignature: record.qrSignature,
             badgePayload: record.badgePayload,
-            idempotencyKey
+            idempotencyKey,
+            offlineCaptured: true,
+            offlineEventId,
+            localCapturedAt
           });
+          syncedSessionsByEmployee.delete(record.employeeId);
         }
 
-        // Success
-        await store.delete(record.id);
+        // STEP 3a: Delete synced record in a fresh short-lived readwrite transaction
+        const delTx = idb.transaction('attendance_queue', 'readwrite');
+        await delTx.objectStore('attendance_queue').delete(record.id);
+        await delTx.done;
+        syncedCount += 1;
       } catch (e: any) {
         console.error("Failed to sync attendance record", record.id, e);
         record.syncStatus = 'FAILED';
-        record.retryCount += 1;
+        record.retryCount = (record.retryCount || 0) + 1;
 
         let errType: SyncErrorType = "UNKNOWN_ERROR";
         const msg = String(e?.message || "");
-        if (e?.code === 'permission-denied' || msg.includes('PERMISSION')) errType = "PERMISSION_ERROR";
-        else if (e?.code === 'unavailable' || msg.includes('network')) errType = "NETWORK_ERROR";
-        else if (msg.includes('validation') || msg.includes('BADGE')) errType = "VALIDATION_ERROR";
-        else if (e?.code === 'already-exists') errType = "CONFLICT_ERROR";
+        if (e?.code === 'permission-denied' || msg.includes('PERMISSION') || msg.includes('FORBIDDEN')) {
+          errType = "PERMISSION_ERROR";
+        } else if (
+          e?.code === 'unavailable' ||
+          msg.toLowerCase().includes('network') ||
+          msg.toLowerCase().includes('failed to fetch') ||
+          msg.toLowerCase().includes('timeout')
+        ) {
+          errType = "NETWORK_ERROR";
+        } else if (
+          msg.includes('validation') ||
+          msg.includes('BADGE') ||
+          msg.includes('OFFLINE_WINDOW_EXCEEDED') ||
+          msg.includes('FUTURE_TIMESTAMP') ||
+          msg.includes('PAYROLL_PERIOD_LOCKED')
+        ) {
+          errType = "VALIDATION_ERROR";
+        } else if (e?.code === 'already-exists' || msg.includes('CONFLICT') || msg.includes('No active session')) {
+          errType = "CONFLICT_ERROR";
+        }
 
         record.errorType = errType;
         record.errorMessage = msg || "Unknown error";
 
-        await store.put(record);
+        // STEP 3b: Persist retry metadata in a fresh short-lived readwrite transaction (never drop silently)
+        const failTx = idb.transaction('attendance_queue', 'readwrite');
+        await failTx.objectStore('attendance_queue').put(record);
+        await failTx.done;
+        failedCount += 1;
       }
     }
+
+    return {
+      processed: pendingRecords.length,
+      synced: syncedCount,
+      failed: failedCount,
+      remaining: failedCount
+    };
+  } finally {
+    if (!deps?.db) isSyncRunning = false;
   }
-  await tx.done;
+};
+
+export const getPendingOfflineAttendanceCount = async (): Promise<number> => {
+  if (typeof window === 'undefined') return 0;
+  try {
+    if (!dbPromise) await initOfflineDB();
+    const idb = await dbPromise;
+    if (!idb) return 0;
+    const tx = idb.transaction('attendance_queue', 'readonly');
+    const all = await tx.objectStore('attendance_queue').getAll();
+    await tx.done;
+    return all.filter((r) => r.syncStatus === 'PENDING' || r.syncStatus === 'FAILED').length;
+  } catch {
+    return 0;
+  }
 };
 
 // Start a background sync loop
@@ -179,7 +301,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     syncAttendanceQueue();
   });
-  
+
   setInterval(() => {
     if (navigator.onLine) {
       syncAttendanceQueue();

@@ -272,11 +272,11 @@ export function computeManualOverrideMetrics(
 ): ManualOverrideCalculationResult {
   const rawDate = typeof input.date === "string" ? input.date.trim() : "";
   const defaultPlanned =
-    typeof input.plannedHours === "number" && Number.isFinite(input.plannedHours) && input.plannedHours > 0
+    typeof input.plannedHours === "number" && Number.isFinite(input.plannedHours) && input.plannedHours >= 0
       ? roundHours(input.plannedHours)
       : typeof input.rules?.standardHoursPerDay === "number" &&
           Number.isFinite(input.rules.standardHoursPerDay) &&
-          input.rules.standardHoursPerDay > 0
+          input.rules.standardHoursPerDay >= 0
         ? roundHours(input.rules.standardHoursPerDay)
         : 8;
 

@@ -4,20 +4,57 @@ import { QrCode, Download, X, ShieldCheck, Clock } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { motion, AnimatePresence } from "motion/react";
 import { Employee, EmployeeBadge } from "../../../types";
+import type { BadgeEffectiveStatus } from "../../../repositories/BadgeRepository";
+import { formatDateOnlyFR } from "../../../domains/attendance/attendanceCalculator";
 import { toast } from "sonner";
 import { exportEmployeeBadgePdf } from "../../../lib/generateBadgePdf";
 
 interface InteractiveQrBadgeProps {
   employee: Employee;
   badge?: EmployeeBadge;
+  latestBadge?: EmployeeBadge;
+  effectiveStatus?: BadgeEffectiveStatus;
   branchName?: string;
   deptName?: string;
   tw: any;
 }
 
+const STATUS_BADGE_CONFIG: Record<
+  BadgeEffectiveStatus,
+  { label: string; pillClass: string; modalNotice: string }
+> = {
+  ACTIVE: {
+    label: "ACTIF",
+    pillClass: "bg-emerald-500/10 border-emerald-500/30 text-emerald-400",
+    modalNotice: "Badge actif et signé HMAC-SHA256.",
+  },
+  PENDING: {
+    label: "EN ATTENTE",
+    pillClass: "bg-cyan-500/10 border-cyan-500/30 text-cyan-300",
+    modalNotice: "Badge en attente d'activation par l'administration RH.",
+  },
+  REVOKED: {
+    label: "RÉVOQUÉ",
+    pillClass: "bg-rose-500/10 border-rose-500/30 text-rose-400",
+    modalNotice: "Ce badge a été révoqué. Contactez votre responsable RH pour en réémettre un nouveau.",
+  },
+  EXPIRED: {
+    label: "EXPIRÉ",
+    pillClass: "bg-amber-500/10 border-amber-500/30 text-amber-400",
+    modalNotice: "Ce badge est expiré. Contactez votre responsable RH pour le renouveler.",
+  },
+  NONE: {
+    label: "NON ÉMIS",
+    pillClass: "bg-amber-500/10 border-amber-500/30 text-amber-400",
+    modalNotice: "Aucun badge actif n'a encore été émis pour votre compte.",
+  },
+};
+
 export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
   employee,
   badge,
+  latestBadge,
+  effectiveStatus,
   branchName,
   deptName,
   tw,
@@ -27,12 +64,19 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
   const badgeRef = useRef<HTMLDivElement>(null);
 
   const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
+  const resolvedStatus: BadgeEffectiveStatus =
+    effectiveStatus || (hasIssuedBadge ? "ACTIVE" : "NONE");
+  const statusMeta = STATUS_BADGE_CONFIG[resolvedStatus] || STATUS_BADGE_CONFIG.NONE;
   const badgeSignature = badge?.signature || "";
   const payloadValue = badge?.qrPayload || "";
+  const refBadge = badge || latestBadge;
+  const formattedExpiry = refBadge?.expiresAt
+    ? formatDateOnlyFR(String(refBadge.expiresAt).substring(0, 10))
+    : "Non disponible";
 
   const handleDownload = async () => {
     if (!hasIssuedBadge || !badge) {
-      toast.info("Aucun badge actif n'a encore été émis pour votre compte.");
+      toast.info(statusMeta.modalNotice);
       return;
     }
     setIsDownloading(true);
@@ -69,16 +113,20 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
           <div>
             <div className="flex items-center gap-2 mb-1">
               <h4 className="text-slate-200 font-bold text-sm uppercase tracking-tight">Badge d'Identité Numérique</h4>
-              {hasIssuedBadge ? (
-                <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[8px] font-bold animate-pulse">ACTIVE</span>
-              ) : (
-                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[8px] font-bold">NON ÉMIS</span>
-              )}
+              <span
+                className={`px-1.5 py-0.5 rounded-full border text-[8px] font-bold ${statusMeta.pillClass} ${
+                  resolvedStatus === "ACTIVE" ? "animate-pulse" : ""
+                }`}
+              >
+                {statusMeta.label}
+              </span>
             </div>
-            <p className="text-[10px] font-mono text-slate-500 uppercase tracking-widest">Digital Access Control • SSOT Verified</p>
+            <p className="text-[10px] font-mono text-slate-500 uppercase tracking-widest">
+              Contrôle d'accès • Expiration : {formattedExpiry}
+            </p>
           </div>
         </div>
-        
+
         <div className="flex flex-col items-end gap-1">
           <div className="px-3 py-1 bg-slate-950 border border-slate-800 rounded-lg text-[9px] font-mono text-cyan-500/70 group-hover:text-cyan-400 transition-colors">
             {employee.role}
@@ -99,7 +147,7 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                 onClick={() => setShowPrintModal(false)}
                 className="absolute inset-0 bg-slate-950/90 backdrop-blur-xl"
               />
-              
+
               <motion.div
                 initial={{ scale: 0.9, opacity: 0, y: 40 }}
                 animate={{ scale: 1, opacity: 1, y: 0 }}
@@ -107,7 +155,6 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                 transition={{ type: "spring", damping: 25, stiffness: 300 }}
                 className="relative w-full max-w-sm z-[10000]"
               >
-                {/* Close Button - More prominent */}
                 <button
                   onClick={() => setShowPrintModal(false)}
                   className="absolute -top-14 right-0 p-3 bg-slate-900/80 backdrop-blur-md border border-slate-700/50 rounded-2xl text-slate-400 hover:text-white transition-all cursor-pointer shadow-xl active:scale-90"
@@ -116,10 +163,10 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                 </button>
 
                 {/* Physical Badge Layout */}
-                <div 
+                <div
                   ref={badgeRef}
-                  style={{ 
-                    backgroundColor: "#ffffff", 
+                  style={{
+                    backgroundColor: "#ffffff",
                     color: "#0f172a",
                     borderRadius: "2.5rem",
                     padding: "2.5rem",
@@ -134,9 +181,8 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                     boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.7)"
                   }}
                 >
-                  {/* Security Hologram Effect Overlay */}
                   <div className="absolute inset-0 bg-gradient-to-tr from-cyan-500/5 to-transparent pointer-events-none" />
-                  
+
                   <div className="w-full flex justify-between items-center mb-8 pb-4" style={{ borderBottomWidth: "1px", borderBottomStyle: "solid", borderBottomColor: "#f1f5f9" }}>
                     <div className="flex flex-col">
                       <span className="text-[10px] font-black tracking-tighter uppercase italic" style={{ color: "#0f172a" }}>FINOPS ERP</span>
@@ -154,12 +200,12 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                   >
                     {hasIssuedBadge ? (
                       <>
-                        <QRCodeSVG 
-                          value={payloadValue} 
-                          size={155} 
-                          level="M" 
-                          fgColor="#000000" 
-                          bgColor="#ffffff" 
+                        <QRCodeSVG
+                          value={payloadValue}
+                          size={155}
+                          level="M"
+                          fgColor="#000000"
+                          bgColor="#ffffff"
                           includeMargin={true}
                           marginSize={2}
                         />
@@ -168,8 +214,9 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                         </div>
                       </>
                     ) : (
-                      <div className="w-full h-full flex items-center justify-center text-center text-xs font-mono font-bold text-amber-700 bg-amber-50 border border-dashed border-amber-300 rounded-2xl p-4">
-                        BADGE NON ÉMIS
+                      <div className="w-full h-full flex flex-col items-center justify-center text-center text-xs font-mono font-bold text-amber-700 bg-amber-50 border border-dashed border-amber-300 rounded-2xl p-4 gap-1">
+                        <span>BADGE {statusMeta.label}</span>
+                        <span className="text-[10px] font-normal text-amber-800">{statusMeta.modalNotice}</span>
                       </div>
                     )}
                   </div>
@@ -181,7 +228,9 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                     <p className="text-xs font-mono font-bold tracking-widest uppercase" style={{ color: "#0891b2" }}>
                       {employee.role}
                     </p>
-                    <p className="text-[9px] font-mono mt-2" style={{ color: "#94a3b8" }}>ID: {employee.id.substring(0, 12).toUpperCase()}</p>
+                    <p className="text-[9px] font-mono mt-2" style={{ color: "#94a3b8" }}>
+                      ID: {employee.id ? employee.id.substring(0, 12).toUpperCase() : "NON RATTACHÉ"}
+                    </p>
                   </div>
 
                   <div className="w-full pt-6 border-t border-slate-100 flex gap-3">
@@ -207,8 +256,8 @@ export const InteractiveQrBadge: React.FC<InteractiveQrBadgeProps> = ({
                     </button>
                   </div>
 
-                  <div className="mt-6 text-[7px] text-slate-300 font-mono uppercase tracking-[0.2em] text-center">
-                    Certification Sécurité Niveau 4 • Expire: 2027
+                  <div className="mt-6 text-[7px] text-slate-400 font-mono uppercase tracking-[0.2em] text-center">
+                    Signature HMAC-SHA256 • Expire : {formattedExpiry}
                   </div>
                 </div>
               </motion.div>

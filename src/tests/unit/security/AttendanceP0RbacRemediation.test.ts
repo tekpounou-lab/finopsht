@@ -383,6 +383,8 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
   }
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-23T14:00:00.000Z"));
     mockAdminStore.clear();
     mockClientStore.clear();
     mockAuthTokens.clear();
@@ -498,6 +500,7 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -959,18 +962,21 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
     expect(adminMgrMatch![1]).not.toContain("head_teller");
     expect(adminMgrMatch![1]).not.toContain("master_head_teller");
 
-    // Distinct SUPERVISOR helper and attendance RBAC helpers
+    // Distinct SUPERVISOR helper and attendance RBAC helpers (Gate 12: ACCOUNTANT allowed self-only, AUDITOR/GUEST/UNASSIGNED denied)
     expect(rules).toContain("function hasConsistentTenantFields(data)");
     expect(rules).toContain("function isAttendanceSupervisor(bizId)");
     expect(rules).toContain("getActorRoleLower() == 'supervisor'");
     expect(rules).toContain("function hasExplicitAttendanceDelegation(bizId)");
     expect(rules).toContain("function canWriteAttendanceForEmployee(empId, data)");
-    expect(rules).toContain("!(getActorRoleLower() in ['auditor', 'guest', 'unassigned', 'accountant', ''])");
+    expect(rules).toContain("!(getActorRoleLower() in ['auditor', 'guest', 'unassigned', ''])");
+    expect(rules).toContain("function canReadTenantAttendance(bizId, docData)");
+    expect(rules).toContain("function canReadEmployeeBadge(bizId, docData)");
 
     // attendance_status preserves null-safe get while denying all direct client writes
     const statusBlock = rules.match(/match \/attendance_status\/\{id\}\s*\{([\s\S]*?)\n\s*\}/);
     expect(statusBlock).not.toBeNull();
-    expect(statusBlock![1]).toContain("resource == null && exists(/databases/$(database)/documents/employees/$(id))");
+    expect(statusBlock![1]).toContain("resource != null");
+    expect(statusBlock![1]).toContain("exists(/databases/$(database)/documents/employees/$(id))");
     expect(statusBlock![1]).toContain("allow create, update, delete: if false;");
 
     // Authoritative attendance collections enforce server-only writes via Admin SDK
@@ -981,22 +987,26 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
       "attendance_events",
       "attendance",
       "attendance_adjustment_requests",
-      "attendance_idempotency"
+      "attendance_justifications",
+      "employee_badges"
     ]) {
       const colMatch = rules.match(new RegExp(`match \\/${col}\\/\\{[^}]+\\}\\s*\\{([\\s\\S]*?)\\n\\s*\\}`));
       expect(colMatch, `Missing rules block for ${col}`).not.toBeNull();
       expect(colMatch![1]).toContain("allow create, update, delete: if false;");
     }
 
-    // attendance_justifications requires canWriteAttendanceForEmployee and PENDING status on create
+    // attendance_idempotency is strictly server-only for both read and write
+    const idemMatch = rules.match(/match \/attendance_idempotency\/\{id\}\s*\{([\s\S]*?)\n\s*\}/);
+    expect(idemMatch).not.toBeNull();
+    expect(idemMatch![1]).toContain("allow read, write: if false;");
+
+    // attendance_justifications and employee_badges enforce strict self-or-supervisor read scoping
     const justMatch = rules.match(/match \/attendance_justifications\/\{id\}\s*\{([\s\S]*?)\n\s*\}/);
     expect(justMatch).not.toBeNull();
-    expect(justMatch![1]).toContain("canWriteAttendanceForEmployee(");
-    expect(justMatch![1]).toContain("request.resource.data.get('status', '') == 'PENDING'");
+    expect(justMatch![1]).toContain("canReadTenantAttendance(");
 
-    // employee_badges write restricted to admin/manager (never generic tenant member)
     const badgesMatch = rules.match(/match \/employee_badges\/\{badgeId\}\s*\{([\s\S]*?)\n\s*\}/);
     expect(badgesMatch).not.toBeNull();
-    expect(badgesMatch![1]).toContain("isTenantAdminOrManager(getBusinessId(request.resource.data))");
+    expect(badgesMatch![1]).toContain("canReadEmployeeBadge(");
   });
 });

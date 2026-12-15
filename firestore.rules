@@ -276,6 +276,110 @@ service cloud.firestore {
         (!hasUserData() || getMyProfile().get('role', '').upper() != 'AUDITOR');
     }
 
+    function isTenantAuditor(bizId) {
+      let b = bizId;
+      return isAuthenticated() &&
+        !(b in ['none', '', null]) &&
+        isTenantScoped(b) && (
+          request.auth.token.get('role', '').lower() == 'auditor' ||
+          hasProfileRoleIn(['auditor'])
+        );
+    }
+
+    function isTenantPayrollOrHrReader(bizId) {
+      let b = bizId;
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          !(b in ['none', '', null]) && (
+            isDocBusinessOwner(b) ||
+            (
+              hasTokenOrProfileTenant(b) &&
+              (
+                request.auth.token.get('role', '').lower() in ['owner', 'admin', 'manager', 'owner_admin', 'accountant', 'hr_payroll', 'auditor'] ||
+                hasProfileRoleIn(['owner', 'admin', 'manager', 'owner_admin', 'accountant', 'hr_payroll', 'auditor'])
+              )
+            )
+          )
+        )
+      );
+    }
+
+    function getActorEmployeeId() {
+      let tokEmp = request.auth.token.get('employeeId', request.auth.token.get('employee_id', ''));
+      return tokEmp != ''
+        ? tokEmp
+        : (hasUserData() ? getMyProfile().get('employeeId', getMyProfile().get('employee_id', '')) : '');
+    }
+
+    function isSelfEmployeeRecord(data) {
+      let d = data;
+      let empId = getActorEmployeeId();
+      let email = getAuthEmail();
+      let emailLower = email != '' ? email.lower() : '';
+      let isEmailVerified = request.auth.token.get('email_verified', true) == true;
+      return d.get('firebase_uid', '') == request.auth.uid ||
+        d.get('employeeUid', '') == request.auth.uid ||
+        d.get('employee_uid', '') == request.auth.uid ||
+        d.get('uid', '') == request.auth.uid ||
+        d.get('userId', '') == request.auth.uid ||
+        d.get('user_uid', '') == request.auth.uid ||
+        d.get('employeeId', '') == request.auth.uid ||
+        d.get('employee_id', '') == request.auth.uid ||
+        (empId != '' && (
+          d.get('employeeId', '') == empId ||
+          d.get('employee_id', '') == empId
+        )) ||
+        (emailLower != '' && isEmailVerified && (
+          (d.get('employee_email', '') is string && d.get('employee_email', '').lower() == emailLower) ||
+          (d.get('email', '') is string && d.get('email', '').lower() == emailLower)
+        ));
+    }
+
+    function canReadTenantAttendance(bizId, docData) {
+      let b = bizId;
+      let d = docData;
+      let role = getActorRoleLower();
+      let docBranch = getDocBranchId(d);
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          !(b in ['none', '', null]) &&
+          isTenantScoped(b) &&
+          (
+            isDocBusinessOwner(b) ||
+            role in ['owner', 'admin', 'owner_admin', 'accountant', 'hr_payroll', 'hr_manager', 'payroll_manager', 'director', 'auditor'] ||
+            (role == 'manager' && (canAccessTargetBranch(d) || docBranch in ['', 'BRANCH_DEFAULT'] || isSelfEmployeeRecord(d))) ||
+            (role in ['supervisor', 'team_leader'] && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
+            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
+            isSelfEmployeeRecord(d)
+          )
+        )
+      );
+    }
+
+    function canReadEmployeeBadge(bizId, docData) {
+      let b = bizId;
+      let d = docData;
+      let role = getActorRoleLower();
+      let docBranch = getDocBranchId(d);
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          !(b in ['none', '', null]) &&
+          isTenantScoped(b) &&
+          (
+            isDocBusinessOwner(b) ||
+            role in ['owner', 'admin', 'owner_admin', 'accountant', 'hr_payroll', 'hr_manager', 'payroll_manager', 'director', 'auditor'] ||
+            (role == 'manager' && (canAccessTargetBranch(d) || docBranch in ['', 'BRANCH_DEFAULT'] || isSelfEmployeeRecord(d))) ||
+            (role in ['supervisor', 'team_leader'] && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
+            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
+            isSelfEmployeeRecord(d)
+          )
+        )
+      );
+    }
+
     function isBranchScopedCashRoleLower() {
       return (
         request.auth.token.get('role', '').lower() in ['head_teller', 'senior_teller', 'junior_teller', 'teller'] ||
@@ -500,11 +604,11 @@ service cloud.firestore {
       let e = empId;
       let role = getActorRoleLower();
       return isTenantScoped(b) &&
-        !(getActorRoleLower() in ['auditor', 'guest', 'unassigned', 'accountant', '']) &&
+        !(getActorRoleLower() in ['auditor', 'guest', 'unassigned', '']) &&
         role in [
           'super_admin', 'owner', 'admin', 'owner_admin', 'manager', 'supervisor',
           'head_teller', 'master_head_teller', 'senior_teller', 'junior_teller',
-          'teller', 'employee', 'director', 'hr_manager', 'payroll_manager', 'team_leader'
+          'teller', 'employee', 'accountant', 'director', 'hr_manager', 'payroll_manager', 'team_leader'
         ] &&
         (
           (
@@ -675,15 +779,15 @@ service cloud.firestore {
     }
 
     match /attendance_justifications/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow create: if canWriteAttendanceForEmployee(request.resource.data.get('employeeId', request.resource.data.get('employee_id', '')), request.resource.data) &&
-        request.resource.data.get('status', '') == 'PENDING';
-      allow update: if isAuthenticated() && (
+      allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        canAdminUpdateSameTenantDoc(resource.data, request.resource.data)
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
       );
-      allow delete: if isSuperAdmin() || (isAuthenticated() && isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
+      allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only (/api/attendance/justifications*)
     }
 
     // === USER PROFILES ===
@@ -897,37 +1001,53 @@ service cloud.firestore {
       allow write: if isSuperAdmin();
     }
 
-    // General tenant settings (e.g. appearance, preferences, working hours, payroll policies)
-    // Tenant admin/manager can write other settings, but NOT features, entitlements, or subscription docs.
+    // Governed settings keys (workspace_controls, tax_config, payroll_policies) are Server Admin SDK only.
+    match /businesses/{businessId}/settings/workspace_controls {
+      allow read: if isTenantScoped(businessId);
+      allow create, update, delete: if false; // Server Admin SDK only (/api/workspace/settings)
+    }
+
+    match /businesses/{businessId}/settings/tax_config {
+      allow read: if isTenantScoped(businessId);
+      allow create, update, delete: if false; // Server Admin SDK only (/api/payroll/tax-policy)
+    }
+
+    match /businesses/{businessId}/settings/payroll_policies {
+      allow read: if isTenantScoped(businessId);
+      allow create, update, delete: if false; // Server Admin SDK only (/api/payroll/tax-policy)
+    }
+
+    match /businesses/{businessId}/payrollPolicies/{policyId} {
+      allow read: if isTenantScoped(businessId);
+      allow create, update, delete: if false; // Server Admin SDK only (/api/payroll/tax-policy)
+    }
+
+    // General tenant settings (e.g. appearance, preferences, working hours)
+    // Tenant admin/manager can write non-governed settings, but NOT features, entitlements, subscription, or governed payroll/workspace keys.
     match /businesses/{businessId}/settings/{settingId} {
       allow read: if isTenantScoped(businessId);
-      allow write: if isSuperAdmin() || (
-        isTenantAdminOrManager(businessId) && 
-        settingId != 'features' && 
-        settingId != 'feature' && 
-        settingId != 'entitlements' && 
-        settingId != 'modules' && 
-        settingId != 'activeModules' && 
-        settingId != 'enabledModules' && 
-        settingId != 'subscription' && 
-        settingId != 'subscriptionPlan' && 
-        settingId != 'plan' && 
-        settingId != 'tier' && 
-        !request.resource.data.keys().hasAny([
-          'features', 'feature', 'entitlements', 'modules', 
-          'activeModules', 'enabledModules', 'subscription', 
-          'subscriptionPlan', 'plan', 'tier'
-        ])
-      );
+      allow write: if !(settingId in [
+        'features', 'feature', 'entitlements', 'modules',
+        'activeModules', 'enabledModules', 'subscription',
+        'subscriptionPlan', 'plan', 'tier',
+        'workspace_controls', 'tax_config', 'payroll_policies',
+        'payrollPolicies', 'workspaceSettings'
+      ]) && !request.resource.data.keys().hasAny([
+        'features', 'feature', 'entitlements', 'modules',
+        'activeModules', 'enabledModules', 'subscription',
+        'subscriptionPlan', 'plan', 'tier',
+        'workspace_controls', 'tax_config', 'payroll_policies',
+        'payrollPolicies', 'workspaceSettings'
+      ]) && (isSuperAdmin() || isTenantAdminOrManager(businessId));
     }
 
     match /businesses/{businessId}/employees/{empId} {
-      allow read: if isTenantScoped(businessId);
+      allow read: if isTenantPayrollOrHrReader(businessId) || empId == request.auth.uid || empId == getActorEmployeeId();
       allow create, update, delete: if isSuperAdmin() || isBusinessOwner(businessId);
     }
 
     match /businesses/{businessId}/payroll_cycles/{cycleId} {
-      allow read: if isTenantScoped(businessId);
+      allow read: if isTenantPayrollOrHrReader(businessId);
       allow create: if isSuperAdmin() || isBusinessOwner(businessId);
       allow update: if isSuperAdmin() || (
         isTenantAdminOrManager(businessId) &&
@@ -947,19 +1067,28 @@ service cloud.firestore {
                       subcollection != 'entitlements' && 
                       subcollection != 'employees' &&
                       subcollection != 'payroll_cycles' &&
+                      subcollection != 'payrollPolicies' &&
                       isTenantAdminOrManager(businessId);
     }
 
     // === BUSINESS SETTINGS ===
     match /business_settings/{businessId} {
       allow read: if isTenantScoped(businessId);
-      allow create: if isSuperAdmin() || (
-        isTenantAdminOrManager(businessId) && 
-        !request.resource.data.keys().hasAny(['features', 'subscription', 'plan', 'tier', 'entitlements'])
+      allow create: if !request.resource.data.keys().hasAny([
+        'workspace_controls', 'tax_config', 'payroll_policies'
+      ]) && (
+        isSuperAdmin() || (
+          isTenantAdminOrManager(businessId) &&
+          !request.resource.data.keys().hasAny(['features', 'subscription', 'plan', 'tier', 'entitlements'])
+        )
       );
-      allow update: if isSuperAdmin() || (
-        isTenantAdminOrManager(businessId) && 
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['features', 'subscription', 'plan', 'tier', 'entitlements'])
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'workspace_controls', 'tax_config', 'payroll_policies'
+      ]) && (
+        isSuperAdmin() || (
+          isTenantAdminOrManager(businessId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['features', 'subscription', 'plan', 'tier', 'entitlements'])
+        )
       );
       allow delete: if isSuperAdmin();
     }
@@ -1067,25 +1196,16 @@ service cloud.firestore {
         isSuperAdmin() ||
         (resource == null && (empId == request.auth.uid || empId == ('emp_' + request.auth.uid))) ||
         (resource != null && (
-          isTenantScoped(getBusinessId(resource.data)) ||
-          resource.data.get('firebase_uid', '') == request.auth.uid ||
-          resource.data.get('uid', '') == request.auth.uid ||
-          empId == request.auth.uid ||
-          (getAuthEmail() != '' && (
-            (resource.data.get('email', '') is string && resource.data.get('email', '').lower() == getAuthEmail().lower()) ||
-            (resource.data.get('normalizedEmail', '') is string && resource.data.get('normalizedEmail', '').lower() == getAuthEmail().lower())
-          ))
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isAttendanceSupervisor(getBusinessId(resource.data)) ||
+          isSelfEmployeeDoc(empId, resource.data)
         ))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
-        isTenantScoped(getBusinessId(resource.data)) ||
-        resource.data.get('firebase_uid', '') == request.auth.uid ||
-        resource.data.get('uid', '') == request.auth.uid ||
-        (getAuthEmail() != '' && (
-          (resource.data.get('email', '') is string && resource.data.get('email', '').lower() == getAuthEmail().lower()) ||
-          (resource.data.get('normalizedEmail', '') is string && resource.data.get('normalizedEmail', '').lower() == getAuthEmail().lower())
-        ))
+        isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+        isAttendanceSupervisor(getBusinessId(resource.data)) ||
+        isSelfEmployeeDoc(empId, resource.data)
       );
       allow create: if isAuthenticated() && (
         isSuperAdmin() || 
@@ -1412,8 +1532,24 @@ service cloud.firestore {
     }
 
     match /ledger_transactions/{txId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantFinanceOrManager(getBusinessId(resource.data)) ||
+          isTenantAuditor(getBusinessId(resource.data)) ||
+          isTenantCashOperator(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantFinanceOrManager(getBusinessId(resource.data)) ||
+          isTenantAuditor(getBusinessId(resource.data)) ||
+          isTenantCashOperator(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
       allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/ledger/*, /api/cash/*, /api/transfers/*)
     }
 
@@ -1544,22 +1680,35 @@ service cloud.firestore {
     // === EMPLOYEE CONTRACTS ===
     match /employee_contracts/{contractId} {
       allow get: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (resource != null && (
-          isTenantScoped(getBusinessId(resource.data)) ||
-          resource.data.get('firebase_uid', '') == request.auth.uid ||
-          resource.data.get('employee_uid', '') == request.auth.uid ||
-          (getAuthEmail() != '' && resource.data.get('employee_email', '').lower() == getAuthEmail().lower())
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
         ))
       );
       allow list: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isTenantScoped(getBusinessId(resource.data)) ||
-        resource.data.get('firebase_uid', '') == request.auth.uid ||
-        resource.data.get('employee_uid', '') == request.auth.uid ||
-        (getAuthEmail() != '' && resource.data.get('employee_email', '').lower() == getAuthEmail().lower())
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
       );
-      allow write: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(request.resource.data)) || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantAdminOrManager(getBusinessId(request.resource.data)) && hasConsistentTenantFields(request.resource.data))
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          isTenantAdminOrManager(getBusinessId(resource.data)) &&
+          hasConsistentTenantFields(request.resource.data) &&
+          getBusinessId(request.resource.data) == getBusinessId(resource.data)
+        )
+      );
+      allow delete: if isAuthenticated() && (
+        isSuperAdmin() ||
+        isTenantAdminOrManager(getBusinessId(resource.data))
+      );
     }
 
     // === SHIFTS & SCHEDULES ===
@@ -1607,60 +1756,89 @@ service cloud.firestore {
       allow delete: if isSuperAdmin();
     }
 
-    // === EMPLOYEE BADGES ===
+    // === EMPLOYEE BADGES (Server-Authoritative Writes via /api/staff/badges/*) ===
     match /employee_badges/{badgeId} {
       allow get: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (resource != null && (
-          isTenantScoped(getBusinessId(resource.data)) ||
-          resource.data.get('firebase_uid', '') == request.auth.uid ||
-          resource.data.get('employee_uid', '') == request.auth.uid
-        ))
+        isSuperAdmin() ||
+        (resource != null && canReadEmployeeBadge(getBusinessId(resource.data), resource.data))
       );
       allow list: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isTenantScoped(getBusinessId(resource.data)) ||
-        resource.data.get('firebase_uid', '') == request.auth.uid ||
-        resource.data.get('employee_uid', '') == request.auth.uid
+        isSuperAdmin() ||
+        canReadEmployeeBadge(getBusinessId(resource.data), resource.data)
       );
-      allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
-      allow delete: if isSuperAdmin();
+      allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only (/api/staff/badges/*)
     }
 
     // === ATTENDANCE RECORDS & LOGS (Server-Authoritative Writes via Admin SDK /api/attendance/*) ===
     match /attendance_adjustment_requests/{requestId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Enforced server-side with RBAC, Maker-Checker & payroll locks
     }
 
     match /attendance_logs/{recordId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only
     }
 
     match /attendance_records/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only
     }
 
     match /attendance_sessions/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only
     }
 
     match /attendance_events/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Server-authoritative Admin SDK immutable events
     }
 
     match /attendance/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only
     }
     
@@ -1668,17 +1846,28 @@ service cloud.firestore {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
         (resource != null
-          ? (id == request.auth.uid || isTenantScoped(getBusinessId(resource.data)))
-          : (resource == null && exists(/databases/$(database)/documents/employees/$(id)) && isTenantScoped(getBusinessId(get(/databases/$(database)/documents/employees/$(id)).data)))
+          ? (id == request.auth.uid || canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+          : (
+              id == request.auth.uid ||
+              (
+                exists(/databases/$(database)/documents/employees/$(id)) &&
+                canReadTenantAttendance(
+                  getBusinessId(get(/databases/$(database)/documents/employees/$(id)).data),
+                  get(/databases/$(database)/documents/employees/$(id)).data
+                )
+              )
+            )
         )
       );
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        canReadTenantAttendance(getBusinessId(resource.data), resource.data)
+      );
       allow create, update, delete: if false; // Server-authoritative Admin SDK mutations only
     }
 
     match /attendance_idempotency/{id} {
-      allow get, list: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow create, update, delete: if false; // Server-authoritative idempotency ledger
+      allow read, write: if false; // Server-authoritative Admin SDK idempotency ledger only
     }
 
     // === WORKFORCE INTELLIGENCE & PAYROLL POLICIES ===
@@ -1702,47 +1891,90 @@ service cloud.firestore {
 
     // === PAYROLL RECORDS & CYCLES ===
     match /payroll_records/{recordId} {
-      allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
       allow create: if isAuthenticated() && (
-        isSuperAdmin() || 
+        isSuperAdmin() ||
         isTenantAdminOrManager(getBusinessId(request.resource.data)) ||
         canValidateOrSealPayroll(getBusinessId(request.resource.data))
       );
       allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isTenantAdminOrManager(getBusinessId(resource.data)) ||
-        canValidateOrSealPayroll(getBusinessId(resource.data))
+        isSuperAdmin() ||
+        (
+          (
+            isTenantAdminOrManager(getBusinessId(resource.data)) ||
+            canValidateOrSealPayroll(getBusinessId(resource.data))
+          ) &&
+          !(resource.data.get('status', '') in ['SEALED', 'PAID', 'LOCKED'])
+        )
       ) && (
         (!('businessId' in request.resource.data) || request.resource.data.businessId == getBusinessId(resource.data)) &&
         (!('business_id' in request.resource.data) || request.resource.data.business_id == getBusinessId(resource.data))
       );
-      allow delete: if isSuperAdmin() || (isAuthenticated() && isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow delete: if isSuperAdmin() || (
+        isAuthenticated() &&
+        isTenantAdminOrManager(getBusinessId(resource.data)) &&
+        !(resource.data.get('status', '') in ['SEALED', 'PAID', 'LOCKED'])
+      );
     }
 
     match /payrolls/{payrollId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
       allow create: if isAuthenticated() && (
-        isSuperAdmin() || 
+        isSuperAdmin() ||
         isTenantAdminOrManager(getBusinessId(request.resource.data)) ||
         canValidateOrSealPayroll(getBusinessId(request.resource.data))
       );
       allow update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isTenantAdminOrManager(getBusinessId(resource.data)) ||
-        canValidateOrSealPayroll(getBusinessId(resource.data))
+        isSuperAdmin() ||
+        (
+          (
+            isTenantAdminOrManager(getBusinessId(resource.data)) ||
+            canValidateOrSealPayroll(getBusinessId(resource.data))
+          ) &&
+          !(resource.data.get('status', '') in ['SEALED', 'PAID', 'LOCKED'])
+        )
       ) && (
         (!('businessId' in request.resource.data) || request.resource.data.businessId == getBusinessId(resource.data)) &&
         (!('business_id' in request.resource.data) || request.resource.data.business_id == getBusinessId(resource.data))
       );
-      allow delete: if isSuperAdmin() || (isAuthenticated() && isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow delete: if isSuperAdmin() || (
+        isAuthenticated() &&
+        isTenantAdminOrManager(getBusinessId(resource.data)) &&
+        !(resource.data.get('status', '') in ['SEALED', 'PAID', 'LOCKED'])
+      );
     }
 
     function canCreatePayrollCycle(data) {
       let bizId = getBusinessId(data);
       let st = data.get('status', 'DRAFT');
       let role = request.auth.token.get('role', '').lower();
-      return isTenantScoped(bizId) && (
+      return isTenantAdminOrManager(bizId) && (
         !(st in ['SEALED', 'LOCKED', 'PESSIMISTIC_LOCKED', 'VALIDATED', 'PAID']) ||
         role in ['owner', 'admin', 'owner_admin'] ||
         hasProfileRoleIn(['owner', 'admin', 'owner_admin']) ||
@@ -1757,7 +1989,7 @@ service cloud.firestore {
       let oldSt = oldData.get('status', '');
       let newSt = newData.get('status', '');
       let role = request.auth.token.get('role', '').lower();
-      return isTenantScoped(bizId) &&
+      return isTenantAdminOrManager(bizId) &&
         !(oldSt in ['SEALED', 'LOCKED', 'PESSIMISTIC_LOCKED', 'VALIDATED', 'PAID']) &&
         (
           !(newSt in ['SEALED', 'LOCKED', 'PESSIMISTIC_LOCKED', 'VALIDATED', 'PAID']) ||
@@ -1772,13 +2004,19 @@ service cloud.firestore {
 
     function canDeletePayrollCycle(oldData) {
       let bizId = getBusinessId(oldData);
-      return isTenantScoped(bizId) &&
+      return isTenantAdminOrManager(bizId) &&
         !(oldData.get('status', '') in ['SEALED', 'LOCKED', 'PESSIMISTIC_LOCKED', 'VALIDATED', 'PAID']);
     }
 
     match /payroll_cycles/{cycleId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantPayrollOrHrReader(getBusinessId(resource.data)))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        isTenantPayrollOrHrReader(getBusinessId(resource.data))
+      );
       allow create: if isAuthenticated() && (
         isSuperAdmin() ||
         canCreatePayrollCycle(request.resource.data)
@@ -1826,26 +2064,20 @@ service cloud.firestore {
 
     match /payslips/{id} {
       allow get: if isAuthenticated() && (
-        isSuperAdmin() || 
-        (resource != null && (
-          isTenantScoped(getBusinessId(resource.data)) ||
-          resource.data.get('employeeId', '') == request.auth.uid ||
-          resource.data.get('employee_id', '') == request.auth.uid
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
         ))
       );
       allow list: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isTenantScoped(getBusinessId(resource.data)) ||
-        resource.data.get('employeeId', '') == request.auth.uid ||
-        resource.data.get('employee_id', '') == request.auth.uid
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
       );
-      allow create, update: if isAuthenticated() && (
-        isSuperAdmin() || 
-        isTenantScoped(getBusinessId(request.resource.data)) ||
-        (resource != null && isTenantScoped(getBusinessId(resource.data))) ||
-        isTenantAdminOrManager(getBusinessId(request.resource.data))
-      );
-      allow delete: if isSuperAdmin() || (isAuthenticated() && (isTenantScoped(getBusinessId(resource.data)) || isTenantAdminOrManager(getBusinessId(resource.data))));
+      allow create, update, delete: if false; // Server Admin SDK only (payroll sealing)
     }
 
     match /employee_sales_summary/{id} {
@@ -1959,21 +2191,63 @@ service cloud.firestore {
     }
 
     match /payroll_deductions/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow update: if isAuthenticated() && (isSuperAdmin() || (isTenantAdminOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data)));
+      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
     }
 
     match /payroll_bonuses/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow update: if isAuthenticated() && (isSuperAdmin() || (isTenantAdminOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data)));
+      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
     }
 
     match /salary_advances/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
-      allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          isTenantPayrollOrHrReader(getBusinessId(resource.data)) ||
+          isSelfEmployeeRecord(resource.data)
+        ))
+      );
+      allow create: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
+      allow update: if isAuthenticated() && (isSuperAdmin() || (isTenantAdminOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data)));
+      allow delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
     }
 
     match /attendance_rules/{businessId} {
@@ -2383,6 +2657,37 @@ service cloud.firestore {
         isSuperAdmin() || 
         (resource.data.scope == "TENANT" && isTenantAdminOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data))
       );
+    }
+
+    // === WORKSPACE EXPENSE CLAIMS & SETTINGS HISTORY (SERVER ADMIN SDK ONLY WRITES) ===
+    match /expense_claims/{claimId} {
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && (
+          isTenantFinanceOrManager(getBusinessId(resource.data)) ||
+          (isTenantScoped(getBusinessId(resource.data)) && (
+            getActorRoleLower() == 'auditor' ||
+            resource.data.createdByUid == request.auth.uid ||
+            resource.data.employeeUid == request.auth.uid
+          ))
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        isTenantFinanceOrManager(getBusinessId(resource.data)) ||
+        (isTenantScoped(getBusinessId(resource.data)) && (
+          getActorRoleLower() == 'auditor' ||
+          resource.data.createdByUid == request.auth.uid ||
+          resource.data.employeeUid == request.auth.uid
+        ))
+      );
+      allow create, update, delete: if false; // Server Admin SDK only (/api/workspace/expense-claims/*)
+    }
+
+    match /workspace_settings_history/{logId} {
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAdminOrManager(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
+      allow create, update, delete: if false; // Server Admin SDK only (/api/workspace/settings)
     }
 
     // === CATCH-ALL FALLBACK FOR ALL COLLECTIONS & SUBCOLLECTIONS ===

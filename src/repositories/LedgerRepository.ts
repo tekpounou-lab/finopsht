@@ -54,6 +54,16 @@ function toServerLedgerIntentPayload(
     ...(tx.employeeId ? { employeeId: tx.employeeId } : {}),
     ...(tx.costCenterId ? { costCenterId: tx.costCenterId } : {}),
     ...(tx.employeeName ? { employeeName: tx.employeeName } : {}),
+    ...((tx as any).employee_email || (tx as any).employeeEmail
+      ? { employee_email: (tx as any).employee_email || (tx as any).employeeEmail }
+      : {}),
+    ...((tx as any).payment_method || (tx as any).paymentMethod
+      ? {
+          payment_method: (tx as any).payment_method || (tx as any).paymentMethod,
+          paymentMethod: (tx as any).paymentMethod || (tx as any).payment_method
+        }
+      : {}),
+    ...((tx as any).transactionKind ? { transactionKind: (tx as any).transactionKind } : {}),
     ...((tx as any).till_id || (tx as any).tillId ? { tillId: (tx as any).till_id || (tx as any).tillId } : {}),
     ...((tx as any).till_session_id || (tx as any).tillSessionId
       ? { tillSessionId: (tx as any).till_session_id || (tx as any).tillSessionId }

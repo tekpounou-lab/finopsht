@@ -5,11 +5,17 @@ import {
 import {
   canApproveInternalTransferRole,
   canOperateCashTill,
+  canRecordCommercialSales,
   canSuperviseTillLifecycleRole,
   isBranchScopedTellerRole,
   isKnownSystemRole,
   normalizeRole
 } from "../../rbac/operationalProfilePolicy";
+import {
+  canDecideExpenseClaimRole,
+  canManageWorkspaceSettingsRole,
+  canSubmitExpenseClaimRole
+} from "../../workspace/workspaceSettingsPolicy";
 import { FinopsException } from "../../../modules/runtime/FinopsException";
 
 export type FinancialOperationType =
@@ -21,7 +27,12 @@ export type FinancialOperationType =
   | "TRANSFER_REJECT"
   | "CASH_OPERATE"
   | "TILL_CLOSURE"
-  | "TILL_REOPEN";
+  | "TILL_REOPEN"
+  | "WORKSPACE_COMMERCIAL_SALE"
+  | "WORKSPACE_EXPENSE_CLAIM"
+  | "WORKSPACE_EXPENSE_DECISION"
+  | "WORKSPACE_SETTINGS_WRITE"
+  | "PAYROLL_TAX_POLICY_WRITE";
 
 export interface FinancialAuthorizationRequest {
   actor: AuthenticatedUser | null | undefined;
@@ -286,6 +297,51 @@ export class BackendAuthorizationService {
           );
         }
         return;
+      case "WORKSPACE_COMMERCIAL_SALE": {
+        const decision = canRecordCommercialSales(role, operationalProfile, {
+          allowLegacyBarberAlias: true,
+          allowExecutiveRoleBypass: true
+        });
+        if (!decision.allowed) {
+          throw new FinopsException(
+            decision.code || "FORBIDDEN_ROLE",
+            decision.reason || `Le rôle [${role}] n'est pas autorisé à saisir une opération commerciale.`
+          );
+        }
+        return;
+      }
+      case "WORKSPACE_EXPENSE_CLAIM":
+        if (!canSubmitExpenseClaimRole(role)) {
+          throw new FinopsException(
+            "FORBIDDEN_ROLE",
+            `Le rôle [${role}] n'est pas autorisé à déclarer une note de frais.`
+          );
+        }
+        return;
+      case "WORKSPACE_EXPENSE_DECISION":
+        if (!canDecideExpenseClaimRole(role)) {
+          throw new FinopsException(
+            "FORBIDDEN_ROLE",
+            `Le rôle [${role}] n'est pas autorisé à approuver, rejeter ou comptabiliser une note de frais.`
+          );
+        }
+        return;
+      case "WORKSPACE_SETTINGS_WRITE":
+        if (!canManageWorkspaceSettingsRole(role)) {
+          throw new FinopsException(
+            "FORBIDDEN_ROLE",
+            `Le rôle [${role}] n'est pas autorisé à modifier les paramètres de l'espace collaborateur.`
+          );
+        }
+        return;
+      case "PAYROLL_TAX_POLICY_WRITE":
+        if (!["OWNER", "OWNER_ADMIN", "ADMIN"].includes(role)) {
+          throw new FinopsException(
+            "FORBIDDEN_ROLE",
+            `Le rôle [${role}] n'est pas autorisé à modifier la politique fiscale de paie.`
+          );
+        }
+        return;
     }
   }
 
@@ -295,10 +351,24 @@ export class BackendAuthorizationService {
     operation: FinancialOperationType,
     targetBranchId?: string
   ): void {
+    const businessLevelOps = new Set<FinancialOperationType>([
+      "LEDGER_READ",
+      "PAYROLL_TAX_POLICY_WRITE"
+    ]);
     const requiresBranch =
-      operation !== "LEDGER_READ" &&
+      !businessLevelOps.has(operation) &&
       (BRANCH_SCOPED_ROLES.has(role) || isBranchScopedTellerRole(role));
     if (!requiresBranch) {
+      return;
+    }
+    // Company-wide MANAGER without assigned branch_id on workspace settings/expenses can manage tenant-wide scope
+    if (
+      (operation === "WORKSPACE_EXPENSE_DECISION" ||
+        operation === "WORKSPACE_EXPENSE_CLAIM" ||
+        operation === "WORKSPACE_SETTINGS_WRITE") &&
+      role === "MANAGER" &&
+      !(actor.branch_id || actor.branchId || "").trim()
+    ) {
       return;
     }
     if (!targetBranchId || !targetBranchId.trim()) {

@@ -15,6 +15,8 @@ const COLLECTION_PERMISSIONS: Record<string, { capability: string; allowedRoles:
   payroll_records: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   payroll_tax_brackets: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   ledger_transactions: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
+  workspace_ledger_tx: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
+  emp_ledger_transactions: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   chart_of_accounts: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   fiscal_years: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   security_audit_logs: { capability: "security.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO"] },
@@ -23,9 +25,12 @@ const COLLECTION_PERMISSIONS: Record<string, { capability: string; allowedRoles:
   employees: { capability: "staff.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "EMPLOYEE"] },
   departments: { capability: "staff.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "EMPLOYEE"] },
   branches: { capability: "staff.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "EMPLOYEE"] },
-  attendance_records: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "EMPLOYEE"] },
-  attendance_shifts: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "EMPLOYEE"] },
-  work_shifts: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "EMPLOYEE"] },
+  attendance_records: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "ACCOUNTANT", "AUDITOR", "EMPLOYEE", "TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER"] },
+  attendance_logs: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "ACCOUNTANT", "AUDITOR", "EMPLOYEE", "TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER"] },
+  attendance_justifications: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "ACCOUNTANT", "AUDITOR", "EMPLOYEE", "TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER"] },
+  employee_badges: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "ACCOUNTANT", "AUDITOR", "EMPLOYEE", "TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER"] },
+  attendance_shifts: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "ACCOUNTANT", "AUDITOR", "EMPLOYEE", "TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER"] },
+  work_shifts: { capability: "attendance.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "SUPERVISOR", "ACCOUNTANT", "AUDITOR", "EMPLOYEE", "TELLER", "JUNIOR_TELLER", "SENIOR_TELLER", "HEAD_TELLER"] },
 };
 
 export class SubscriptionAccessControl {
@@ -87,7 +92,7 @@ export class SubscriptionAccessControl {
     }
 
     // 2. Collection-level RBAC capability validation
-    const primaryCollection = collectionPath.split("/")[0];
+    const primaryCollection = collectionPath.split("/")[0].split(":")[0];
     const rule = COLLECTION_PERMISSIONS[primaryCollection];
 
     if (rule && !isSuperAdmin) {

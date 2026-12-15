@@ -70,7 +70,8 @@ export const SELF_ONLY_ATTENDANCE_ROLES = new Set<CanonicalAttendanceRole>([
   "JUNIOR_TELLER",
   "SENIOR_TELLER",
   "TELLER",
-  "EMPLOYEE"
+  "EMPLOYEE",
+  "ACCOUNTANT"
 ]);
 
 export const TELLER_DELEGABLE_ATTENDANCE_ROLES = new Set<CanonicalAttendanceRole>([
@@ -544,8 +545,7 @@ export function authorizeAttendanceAction(
   if (
     canonicalRole === "AUDITOR" ||
     canonicalRole === "GUEST" ||
-    canonicalRole === "UNASSIGNED" ||
-    canonicalRole === "ACCOUNTANT"
+    canonicalRole === "UNASSIGNED"
   ) {
     return {
       allowed: false,

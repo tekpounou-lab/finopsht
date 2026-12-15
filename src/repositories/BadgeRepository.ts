@@ -3,10 +3,17 @@ import { collection, query, where, getDocs } from "firebase/firestore";
 import { EmployeeBadge } from "../types";
 import { EventBus } from "../modules/runtime/EventBus";
 
+export type BadgeEffectiveStatus = "ACTIVE" | "PENDING" | "REVOKED" | "EXPIRED" | "NONE";
+
 export interface ExtendedEmployeeBadge extends EmployeeBadge {
   type: "QR" | "NFC";
   tokenHash: string;
   qrPayloadHash?: string;
+  nonce?: string;
+  signatureAlgorithm?: "HMAC-SHA256" | "LEGACY";
+  firebase_uid?: string;
+  employee_uid?: string;
+  employee_email?: string;
   status: "PENDING" | "ACTIVE" | "SUSPENDED" | "REVOKED";
   createdAt: string;
   expiresAt: string;
@@ -83,6 +90,57 @@ export const BadgeRepository = {
     }
 
     return null;
+  },
+
+  /**
+   * Fetches active badge plus latest badge lifecycle status (ACTIVE / PENDING / REVOKED / EXPIRED / NONE)
+   * via the backend API for accurate employee UI rendering.
+   */
+  async getBadgeStatusByEmployee(
+    employeeId: string,
+    businessId?: string
+  ): Promise<{
+    badge: ExtendedEmployeeBadge | null;
+    latestBadge: ExtendedEmployeeBadge | null;
+    effectiveStatus: "ACTIVE" | "PENDING" | "REVOKED" | "EXPIRED" | "NONE";
+  }> {
+    if (!employeeId) {
+      return { badge: null, latestBadge: null, effectiveStatus: "NONE" };
+    }
+    const currentUser = auth?.currentUser;
+    if (currentUser && typeof fetch === "function") {
+      try {
+        const token = await currentUser.getIdToken();
+        const qs = businessId ? `?businessId=${encodeURIComponent(businessId)}` : "";
+        const res = await fetch(
+          `/api/staff/badges/employee/${encodeURIComponent(employeeId)}${qs}`,
+          {
+            method: "GET",
+            credentials: "include",
+            headers: {
+              Accept: "application/json",
+              Authorization: `Bearer ${token}`
+            }
+          }
+        );
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          return {
+            badge: (data.badge as ExtendedEmployeeBadge) || null,
+            latestBadge: (data.latestBadge as ExtendedEmployeeBadge) || (data.badge as ExtendedEmployeeBadge) || null,
+            effectiveStatus: data.effectiveStatus || (data.badge ? "ACTIVE" : "NONE")
+          };
+        }
+      } catch (e) {
+        console.error("[BadgeRepository] Backend status lookup error:", e);
+      }
+    }
+    const fallback = await this.getBadgeByEmployee(employeeId, businessId);
+    return {
+      badge: fallback,
+      latestBadge: fallback,
+      effectiveStatus: fallback ? "ACTIVE" : "NONE"
+    };
   },
 
   /**

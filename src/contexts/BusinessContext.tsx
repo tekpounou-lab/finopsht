@@ -250,14 +250,25 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
   // Enterprise Hooks (will automatically listen to data based on business?.id)
   const canFetch = (state === 'READY' || state === 'REFRESHING') && Boolean(auth.currentUser);
   const activeBusinessId = canFetch ? business?.id : undefined;
-  const isEmployeeOnlyRole = String(identity?.role || "").toUpperCase() === "EMPLOYEE";
+  const roleUpper = String(identity?.role || "").toUpperCase();
+  const isEmployeeOnlyRole = roleUpper === "EMPLOYEE";
+  const canReadTenantWideHrPayroll = [
+    "SUPER_ADMIN",
+    "OWNER",
+    "OWNER_ADMIN",
+    "ADMIN",
+    "MANAGER",
+    "ACCOUNTANT",
+    "AUDITOR",
+    "HR_PAYROLL"
+  ].includes(roleUpper);
   // Gate admin/finance/HR-wide collections off for basic EMPLOYEE sessions (saves 17 live listeners)
   const adminBusinessId = isEmployeeOnlyRole ? undefined : activeBusinessId;
 
   const employees = useEmployees(activeBusinessId);
   const ledgerTransactions = useLedgerTransactions(adminBusinessId);
   const events = useEvents(adminBusinessId);
-  const { payrollCycles = [] } = usePayrollCycle(activeBusinessId);
+  const { payrollCycles = [] } = usePayrollCycle(canReadTenantWideHrPayroll ? activeBusinessId : undefined);
   const payrollRecords = usePayrollRecords(activeBusinessId);
   const attendanceRecords = useAttendanceRecords(activeBusinessId);
   const forensicLogs = useForensicLogs(adminBusinessId);

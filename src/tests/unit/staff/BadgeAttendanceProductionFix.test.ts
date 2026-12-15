@@ -323,9 +323,7 @@ describe("FINOPS Production Fix — QR Badge Lifecycle & POST /api/attendance/ch
       badgeId: activated.badge.id,
       qrSignature: activated.badge.signature,
       badgePayload: activated.badge.qrPayload,
-      qrPayloadHash: activated.badge.qrPayloadHash,
-      deviceDate: "2026-12-10",
-      deviceTime: "08:30:00"
+      qrPayloadHash: activated.badge.qrPayloadHash
     });
     expect(status).toBe(200);
     expect(json.success).toBe(true);
@@ -717,9 +715,7 @@ describe("FINOPS Production Fix — QR Badge Lifecycle & POST /api/attendance/ch
       method: "QR",
       badgeId: badge.id,
       qrSignature: badge.signature,
-      badgePayload: badge.qrPayload,
-      deviceDate: "2026-12-10",
-      deviceTime: "08:00:00"
+      badgePayload: badge.qrPayload
     };
 
     const first = await postCheckIn(payload);
@@ -806,9 +802,7 @@ describe("FINOPS Production Fix — QR Badge Lifecycle & POST /api/attendance/ch
       method: "QR",
       badgeId: firstIssued.badge.id,
       qrSignature: rotated.badge.signature,
-      badgePayload: rotated.badge.qrPayload,
-      deviceDate: "2026-12-10",
-      deviceTime: "09:00:00"
+      badgePayload: rotated.badge.qrPayload
     });
     expect(newScanWithStaleClientId.status).toBe(200);
     expect(newScanWithStaleClientId.json.success).toBe(true);

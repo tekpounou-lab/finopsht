@@ -70,7 +70,8 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "TARGET_EMPLOYEE_NOT_FOUND" ||
     code === "SESSION_NOT_FOUND" ||
     code === "BADGE_NOT_FOUND" ||
-    code === "ADJUSTMENT_NOT_FOUND"
+    code === "ADJUSTMENT_NOT_FOUND" ||
+    code === "ATTENDANCE_NOT_FOUND"
   ) {
     return 404;
   }
@@ -81,6 +82,7 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "ADJUSTMENT_ALREADY_PROCESSED" ||
     code === "IDEMPOTENCY_KEY_CONFLICT" ||
     code === "DUPLICATE_ATTENDANCE_CONFLICT" ||
+    code === "DUPLICATE_PENDING_JUSTIFICATION" ||
     code === "CONCURRENT_MODIFICATION_CONFLICT"
   ) {
     return 409;
@@ -93,6 +95,8 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "TARGET_EMPLOYEE_INACTIVE" ||
     code === "INACTIVE_TARGET_EMPLOYEE" ||
     code === "INVALID_ATTENDANCE_DATE" ||
+    code === "INVALID_ATTENDANCE_ID" ||
+    code === "INVALID_JUSTIFICATION_NOTE" ||
     code === "INVALID_TIME_FORMAT" ||
     code === "INVALID_TIME_RANGE" ||
     code === "INVALID_STATUS" ||
@@ -101,7 +105,13 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "INVALID_ADJUSTMENT_HOURS" ||
     code === "INVALID_BULK_IMPORT" ||
     code === "INVALID_RECORD_IDS" ||
-    code === "REASON_REQUIRED"
+    code === "REASON_REQUIRED" ||
+    code === "TIMESTAMP_SPOOFING_REJECTED" ||
+    code === "DATE_SPOOFING_REJECTED" ||
+    code === "TIME_SPOOFING_REJECTED" ||
+    code === "FUTURE_TIMESTAMP_REJECTED" ||
+    code === "OFFLINE_WINDOW_EXCEEDED" ||
+    code === "INVALID_OFFLINE_PAYLOAD"
   ) {
     return 422;
   }
@@ -481,6 +491,140 @@ attendanceRouter.post(
         adminDb,
         req.user,
         body
+      );
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.post(
+  "/justifications",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+
+      const body = req.body || {};
+      const headerIdem =
+        typeof req.headers["x-idempotency-key"] === "string"
+          ? req.headers["x-idempotency-key"].trim()
+          : undefined;
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.submitJustificationWithAdmin(
+        adminDb,
+        req.user,
+        {
+          attendanceId: body.attendanceId,
+          note: body.note,
+          idempotencyKey: body.idempotencyKey || headerIdem,
+          businessId: body.businessId,
+          business_id: body.business_id
+        }
+      );
+      return res.status(result.idempotentReplay ? 200 : 201).json({
+        success: true,
+        ...result
+      });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.get(
+  "/my-justifications",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.getMyJustificationsWithAdmin(
+        adminDb,
+        req.user
+      );
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.post(
+  "/justifications/:id/review",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+      const body = req.body || {};
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.reviewJustificationWithAdmin(
+        adminDb,
+        req.user,
+        {
+          justificationId: req.params.id,
+          decision: body.decision,
+          reviewNote: body.reviewNote || body.reason
+        }
+      );
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.get(
+  "/my-history",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.getMyAttendanceHistoryWithAdmin(
+        adminDb,
+        req.user,
+        {
+          startDate: typeof req.query.startDate === "string" ? req.query.startDate : undefined,
+          endDate: typeof req.query.endDate === "string" ? req.query.endDate : undefined,
+          status: typeof req.query.status === "string" ? req.query.status : undefined,
+          limit: typeof req.query.limit === "string" ? Number(req.query.limit) : undefined,
+          cursor: typeof req.query.cursor === "string" ? Number(req.query.cursor) : undefined
+        }
       );
       return res.status(200).json({
         success: true,

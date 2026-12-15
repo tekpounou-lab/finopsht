@@ -65,6 +65,8 @@ export function resolveTaxRatesForDate(
     cnsRateEmployee: OFATMA_EMPLOYEE_RATE,
     cnsRateEmployer: OFATMA_EMPLOYER_RATE,
     survivalFloorHTG: SURVIVAL_FLOOR_HTG,
+    onaEnabled: true,
+    ofatmaEnabled: true,
   };
 
   if (!config) {
@@ -87,33 +89,45 @@ export function resolveTaxRatesForDate(
       cnsRateEmployee: 0,
       cnsRateEmployer: 0,
       survivalFloorHTG: resolvedFloor,
+      onaEnabled: false,
+      ofatmaEnabled: false,
     };
   }
 
   const getActiveRates = () => {
-    const cnssEmp = typeof config.cnssRateEmployee === "number"
-      ? config.cnssRateEmployee
-      : typeof (config as any).onaEmployeeRate === "number"
-      ? (config as any).onaEmployeeRate
-      : (config as any).socialContributions?.cnssOna?.employeeRate ?? defaults.cnssRateEmployee;
+    const onaActive = TaxPolicyEngine.isOnaEnabled(config);
+    const ofatmaActive = TaxPolicyEngine.isOfatmaEnabled(config);
+    const cnssEmp = onaActive
+      ? (typeof config.cnssRateEmployee === "number"
+          ? config.cnssRateEmployee
+          : typeof (config as any).onaEmployeeRate === "number"
+          ? (config as any).onaEmployeeRate
+          : (config as any).socialContributions?.cnssOna?.employeeRate ?? defaults.cnssRateEmployee)
+      : 0;
 
-    const cnssEmpr = typeof config.cnssRateEmployer === "number"
-      ? config.cnssRateEmployer
-      : typeof (config as any).onaEmployerRate === "number"
-      ? (config as any).onaEmployerRate
-      : (config as any).socialContributions?.cnssOna?.employerRate ?? defaults.cnssRateEmployer;
+    const cnssEmpr = onaActive
+      ? (typeof config.cnssRateEmployer === "number"
+          ? config.cnssRateEmployer
+          : typeof (config as any).onaEmployerRate === "number"
+          ? (config as any).onaEmployerRate
+          : (config as any).socialContributions?.cnssOna?.employerRate ?? defaults.cnssRateEmployer)
+      : 0;
 
-    const cnsEmp = typeof config.cnsRateEmployee === "number"
-      ? config.cnsRateEmployee
-      : typeof (config as any).ofatmaEmployeeRate === "number"
-      ? (config as any).ofatmaEmployeeRate
-      : (config as any).socialContributions?.ofatmaCns?.employeeRate ?? defaults.cnsRateEmployee;
+    const cnsEmp = ofatmaActive
+      ? (typeof config.cnsRateEmployee === "number"
+          ? config.cnsRateEmployee
+          : typeof (config as any).ofatmaEmployeeRate === "number"
+          ? (config as any).ofatmaEmployeeRate
+          : (config as any).socialContributions?.ofatmaCns?.employeeRate ?? defaults.cnsRateEmployee)
+      : 0;
 
-    const cnsEmpr = typeof config.cnsRateEmployer === "number"
-      ? config.cnsRateEmployer
-      : typeof (config as any).ofatmaEmployerRate === "number"
-      ? (config as any).ofatmaEmployerRate
-      : (config as any).socialContributions?.ofatmaCns?.employerRate ?? defaults.cnsRateEmployer;
+    const cnsEmpr = ofatmaActive
+      ? (typeof config.cnsRateEmployer === "number"
+          ? config.cnsRateEmployer
+          : typeof (config as any).ofatmaEmployerRate === "number"
+          ? (config as any).ofatmaEmployerRate
+          : (config as any).socialContributions?.ofatmaCns?.employerRate ?? defaults.cnsRateEmployer)
+      : 0;
 
     return {
       cnssRateEmployee: cnssEmp,
@@ -121,7 +135,27 @@ export function resolveTaxRatesForDate(
       cnsRateEmployee: cnsEmp,
       cnsRateEmployer: cnsEmpr,
       survivalFloorHTG: resolvedFloor,
+      onaEnabled: onaActive,
+      ofatmaEnabled: ofatmaActive,
     };
+  };
+
+  const toNormalizedDateOnly = (raw: unknown): string | null => {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d{4}-\d{2}$/.test(trimmed)) return `${trimmed}-01`;
+    const m = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    return m ? m[1] : null;
+  };
+
+  const pickFiniteRate = (...candidates: unknown[]): number => {
+    for (const c of candidates) {
+      if (c === undefined || c === null || c === "") continue;
+      const n = Number(c);
+      if (Number.isFinite(n)) return n;
+    }
+    return 0;
   };
 
   // Fallback if no history is defined or history is empty
@@ -134,20 +168,23 @@ export function resolveTaxRatesForDate(
     return getActiveRates();
   }
 
-  // Parse target date
-  const targetDate = new Date(dateStr);
+  const targetDateOnly = toNormalizedDateOnly(dateStr);
+  const targetDate = new Date(targetDateOnly || dateStr);
   if (isNaN(targetDate.getTime())) {
-    return {
-      cnssRateEmployee: typeof config.cnssRateEmployee === "number" ? config.cnssRateEmployee : defaults.cnssRateEmployee,
-      cnssRateEmployer: typeof config.cnssRateEmployer === "number" ? config.cnssRateEmployer : defaults.cnssRateEmployer,
-      cnsRateEmployee: typeof config.cnsRateEmployee === "number" ? config.cnsRateEmployee : defaults.cnsRateEmployee,
-      cnsRateEmployer: typeof config.cnsRateEmployer === "number" ? config.cnsRateEmployer : defaults.cnsRateEmployer,
-      survivalFloorHTG: typeof config.survivalFloorHTG === "number" ? config.survivalFloorHTG : defaults.survivalFloorHTG,
-    };
+    return getActiveRates();
   }
 
   // Search through history to find matching effective period with explicit deterministic precedence
   const matches = config.history.filter(record => {
+    const fromOnly = toNormalizedDateOnly(record.effectiveFrom);
+    const toOnly = record.effectiveTo ? toNormalizedDateOnly(record.effectiveTo) : null;
+
+    if (targetDateOnly && fromOnly) {
+      if (targetDateOnly < fromOnly) return false;
+      if (toOnly && targetDateOnly > toOnly) return false;
+      return true;
+    }
+
     const from = new Date(record.effectiveFrom);
     if (isNaN(from.getTime())) return false;
     
@@ -171,38 +208,107 @@ export function resolveTaxRatesForDate(
   });
 
   // Sort candidates by explicit deterministic precedence rule:
-  // Latest effectiveFrom date first, then highest policyVersion/id
+  // Latest effectiveFrom date first, then highest policyVersion/version/id
   if (matches.length > 0) {
     matches.sort((a, b) => {
+      const fromOnlyA = toNormalizedDateOnly(a.effectiveFrom);
+      const fromOnlyB = toNormalizedDateOnly(b.effectiveFrom);
+      if (fromOnlyA && fromOnlyB && fromOnlyB !== fromOnlyA) {
+        return fromOnlyB.localeCompare(fromOnlyA);
+      }
+
       const fromA = new Date(a.effectiveFrom).getTime();
       const fromB = new Date(b.effectiveFrom).getTime();
       if (fromB !== fromA) return fromB - fromA;
 
-      const verA = Number((a as any).policyVersion) || 0;
-      const verB = Number((b as any).policyVersion) || 0;
+      const verA = Number((a as any).policyVersion ?? (a as any).version) || 0;
+      const verB = Number((b as any).policyVersion ?? (b as any).version) || 0;
       if (verB !== verA) return verB - verA;
 
-      return ((b as any).id || "").localeCompare((a as any).id || "");
+      return String((b as any).id || "").localeCompare(String((a as any).id || ""));
     });
 
-    const match = matches[0];
+    const match: any = matches[0];
+    const activeFallback = getActiveRates();
+    const matchMasterEnabled =
+      match.masterEnabled !== undefined
+        ? Boolean(match.masterEnabled)
+        : match.enableTaxes !== undefined
+          ? Boolean(match.enableTaxes)
+          : match.enable_social_taxes !== undefined
+            ? Boolean(match.enable_social_taxes)
+            : match.socialContributions?.enabled !== undefined
+              ? Boolean(match.socialContributions.enabled)
+              : true;
+
+    const matchOnaEnabled =
+      matchMasterEnabled &&
+      (match.onaEnabled !== undefined
+        ? Boolean(match.onaEnabled)
+        : match.socialContributions?.cnssOna?.enabled !== undefined
+          ? Boolean(match.socialContributions.cnssOna.enabled)
+          : true);
+
+    const matchOfatmaEnabled =
+      matchMasterEnabled &&
+      (match.ofatmaEnabled !== undefined
+        ? Boolean(match.ofatmaEnabled)
+        : match.socialContributions?.ofatmaCns?.enabled !== undefined
+          ? Boolean(match.socialContributions.ofatmaCns.enabled)
+          : true);
+
+    const rawCnssEmp = pickFiniteRate(
+      match.cnssRateEmployee,
+      match.onaEmployeeRate,
+      match.tax_cnss_employee,
+      match.socialContributions?.cnssOna?.employeeRate,
+      activeFallback.cnssRateEmployee,
+      STATUTORY_TAX_RATES.ONA.EMPLOYEE_RATE
+    );
+    const rawCnssEmpr = pickFiniteRate(
+      match.cnssRateEmployer,
+      match.onaEmployerRate,
+      match.tax_cnss_employer,
+      match.socialContributions?.cnssOna?.employerRate,
+      activeFallback.cnssRateEmployer,
+      STATUTORY_TAX_RATES.ONA.EMPLOYER_RATE
+    );
+    const rawCnsEmp = pickFiniteRate(
+      match.cnsRateEmployee,
+      match.ofatmaEmployeeRate,
+      match.tax_cns_employee,
+      match.socialContributions?.ofatmaCns?.employeeRate,
+      activeFallback.cnsRateEmployee,
+      STATUTORY_TAX_RATES.OFATMA.EMPLOYEE_RATE
+    );
+    const rawCnsEmpr = pickFiniteRate(
+      match.cnsRateEmployer,
+      match.ofatmaEmployerRate,
+      match.tax_cns_employer,
+      match.socialContributions?.ofatmaCns?.employerRate,
+      activeFallback.cnsRateEmployer,
+      STATUTORY_TAX_RATES.OFATMA.EMPLOYER_RATE_DEFAULT
+    );
+    const resolvedFloor = pickFiniteRate(
+      match.survivalFloorHTG,
+      activeFallback.survivalFloorHTG,
+      SURVIVAL_FLOOR_HTG
+    );
+
     return {
-      cnssRateEmployee: match.cnssRateEmployee,
-      cnssRateEmployer: match.cnssRateEmployer,
-      cnsRateEmployee: match.cnsRateEmployee,
-      cnsRateEmployer: match.cnsRateEmployer,
-      survivalFloorHTG: match.survivalFloorHTG,
-    };
+      cnssRateEmployee: matchOnaEnabled ? rawCnssEmp : 0,
+      cnssRateEmployer: matchOnaEnabled ? rawCnssEmpr : 0,
+      cnsRateEmployee: matchOfatmaEnabled ? rawCnsEmp : 0,
+      cnsRateEmployer: matchOfatmaEnabled ? rawCnsEmpr : 0,
+      survivalFloorHTG: resolvedFloor,
+      onaEnabled: matchOnaEnabled,
+      ofatmaEnabled: matchOfatmaEnabled,
+      masterEnabled: matchMasterEnabled,
+    } as any;
   }
 
   // Fallback to active rates
-  return {
-    cnssRateEmployee: typeof config.cnssRateEmployee === "number" ? config.cnssRateEmployee : defaults.cnssRateEmployee,
-    cnssRateEmployer: typeof config.cnssRateEmployer === "number" ? config.cnssRateEmployer : defaults.cnssRateEmployer,
-    cnsRateEmployee: typeof config.cnsRateEmployee === "number" ? config.cnsRateEmployee : defaults.cnsRateEmployee,
-    cnsRateEmployer: typeof config.cnsRateEmployer === "number" ? config.cnsRateEmployer : defaults.cnsRateEmployer,
-    survivalFloorHTG: typeof config.survivalFloorHTG === "number" ? config.survivalFloorHTG : defaults.survivalFloorHTG,
-  };
+  return getActiveRates();
 }
 
 /**

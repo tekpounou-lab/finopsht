@@ -13,10 +13,13 @@ describe("FINOPS P0-2.5 — Firestore Financial Write Lockdown Rules", () => {
     return match![1];
   };
 
-  it("denies all client create, update, and delete on ledger_transactions while preserving tenant-scoped reads", () => {
+  it("denies all client create, update, and delete on ledger_transactions and restricts reads to authorized tenant roles or self records", () => {
     const block = getMatchBlock("ledger_transactions");
-    expect(block).toContain("allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));");
-    expect(block).toContain("allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));");
+    expect(block).toContain("isTenantScoped(getBusinessId(resource.data))");
+    expect(block).toContain("isTenantFinanceOrManager(getBusinessId(resource.data))");
+    expect(block).toContain("isTenantAuditor(getBusinessId(resource.data))");
+    expect(block).toContain("isTenantCashOperator(getBusinessId(resource.data))");
+    expect(block).toContain("isSelfEmployeeRecord(resource.data)");
     expect(block).toMatch(/allow create,\s*update,\s*delete:\s*if false;/);
   });
 

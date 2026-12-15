@@ -14,6 +14,8 @@ export interface TaxRates {
   ofatmaEmployee: number;
   ofatmaEmployer: number;
   enabled: boolean;
+  onaEnabled?: boolean;
+  ofatmaEnabled?: boolean;
   resolutionStates?: {
     onaEmployee: "VALID_VALUE" | "VALID_ZERO" | "STATUTORY_DEFAULT";
     onaEmployer: "VALID_VALUE" | "VALID_ZERO" | "STATUTORY_DEFAULT";
@@ -192,6 +194,124 @@ export class TaxPolicyEngine {
   }
 
   /**
+   * Independent toggle check for ONA (Office National d'Assurance-Vieillesse).
+   * Respects master social tax toggle first, then ONA-specific flags.
+   */
+  static isOnaEnabled(source?: any): boolean {
+    if (!this.isSocialTaxEnabled(source)) {
+      return false;
+    }
+    if (!source || typeof source !== "object") {
+      return true;
+    }
+
+    const candidates = [
+      source.onaEnabled,
+      source.ona_enabled,
+      source.socialContributions?.cnssOna?.enabled,
+      source.payroll?.onaEnabled,
+      source.payroll?.ona_enabled,
+      source.payroll?.taxes?.onaEnabled,
+      source.payroll?.socialContributions?.cnssOna?.enabled,
+      source.payroll_policies?.onaEnabled,
+      source.payroll_policies?.ona_enabled,
+      source.payroll_policies?.socialContributions?.cnssOna?.enabled,
+      source.payrollPolicies?.onaEnabled,
+      source.payrollPolicies?.socialContributions?.cnssOna?.enabled,
+      source.payrollPolicy?.socialContributions?.cnssOna?.enabled,
+      source.tax_config?.onaEnabled,
+      source.taxConfig?.onaEnabled,
+      source.settings?.payroll?.onaEnabled,
+      source.settings?.payroll?.taxes?.onaEnabled,
+      source.settings?.payroll_policies?.onaEnabled,
+      source.settings?.tax_config?.onaEnabled,
+    ];
+
+    for (const val of candidates) {
+      if (val !== undefined) {
+        return Boolean(val);
+      }
+    }
+
+    const rawTaxes =
+      source.payroll?.taxes?.additionalTaxes ||
+      source.taxes?.additionalTaxes ||
+      source.tax_config?.additionalTaxes ||
+      source.additionalTaxes;
+    if (Array.isArray(rawTaxes)) {
+      const onaRule = rawTaxes.find((t: any) => t?.id === "tax_cnss");
+      if (onaRule && onaRule.enabled !== undefined) {
+        return Boolean(onaRule.enabled) && onaRule.status !== "INACTIVE";
+      }
+    }
+
+    if (source.settings) {
+      return this.isOnaEnabled(source.settings);
+    }
+
+    return true;
+  }
+
+  /**
+   * Independent toggle check for OFATMA (Assurance Accidents, Maladie & Maternité).
+   * Respects master social tax toggle first, then OFATMA-specific flags.
+   */
+  static isOfatmaEnabled(source?: any): boolean {
+    if (!this.isSocialTaxEnabled(source)) {
+      return false;
+    }
+    if (!source || typeof source !== "object") {
+      return true;
+    }
+
+    const candidates = [
+      source.ofatmaEnabled,
+      source.ofatma_enabled,
+      source.socialContributions?.ofatmaCns?.enabled,
+      source.payroll?.ofatmaEnabled,
+      source.payroll?.ofatma_enabled,
+      source.payroll?.taxes?.ofatmaEnabled,
+      source.payroll?.socialContributions?.ofatmaCns?.enabled,
+      source.payroll_policies?.ofatmaEnabled,
+      source.payroll_policies?.ofatma_enabled,
+      source.payroll_policies?.socialContributions?.ofatmaCns?.enabled,
+      source.payrollPolicies?.ofatmaEnabled,
+      source.payrollPolicies?.socialContributions?.ofatmaCns?.enabled,
+      source.payrollPolicy?.socialContributions?.ofatmaCns?.enabled,
+      source.tax_config?.ofatmaEnabled,
+      source.taxConfig?.ofatmaEnabled,
+      source.settings?.payroll?.ofatmaEnabled,
+      source.settings?.payroll?.taxes?.ofatmaEnabled,
+      source.settings?.payroll_policies?.ofatmaEnabled,
+      source.settings?.tax_config?.ofatmaEnabled,
+    ];
+
+    for (const val of candidates) {
+      if (val !== undefined) {
+        return Boolean(val);
+      }
+    }
+
+    const rawTaxes =
+      source.payroll?.taxes?.additionalTaxes ||
+      source.taxes?.additionalTaxes ||
+      source.tax_config?.additionalTaxes ||
+      source.additionalTaxes;
+    if (Array.isArray(rawTaxes)) {
+      const ofatmaRule = rawTaxes.find((t: any) => t?.id === "tax_ofatma" || t?.id === "tax_cns");
+      if (ofatmaRule && ofatmaRule.enabled !== undefined) {
+        return Boolean(ofatmaRule.enabled) && ofatmaRule.status !== "INACTIVE";
+      }
+    }
+
+    if (source.settings) {
+      return this.isOfatmaEnabled(source.settings);
+    }
+
+    return true;
+  }
+
+  /**
    * Determine whether the statutory survival floor (plancher de survie) is active.
    */
   static isSurvivalFloorEnabled(source?: any): boolean {
@@ -314,7 +434,10 @@ export class TaxPolicyEngine {
    * Preserves configured percentages while reporting whether taxes are enabled.
    */
   static getTaxRates(source?: any): TaxRates {
-    const enabled = this.isSocialTaxEnabled(source);
+    const masterEnabled = this.isSocialTaxEnabled(source);
+    const onaActive = masterEnabled && this.isOnaEnabled(source);
+    const ofatmaActive = masterEnabled && this.isOfatmaEnabled(source);
+    const anySocialActive = onaActive || ofatmaActive;
 
     const parseRate = (val: any, fallback: number): { rate: number; state: "VALID_VALUE" | "VALID_ZERO" | "STATUTORY_DEFAULT" } => {
       if (val === undefined || val === null || val === "" || (typeof val === "number" && isNaN(val))) {
@@ -349,11 +472,13 @@ export class TaxPolicyEngine {
     );
 
     return {
-      enabled,
-      onaEmployee: enabled ? onaEmp.rate : 0,
-      onaEmployer: enabled ? onaEmpr.rate : 0,
-      ofatmaEmployee: enabled ? ofatmaEmp.rate : 0,
-      ofatmaEmployer: enabled ? ofatmaEmpr.rate : 0,
+      enabled: anySocialActive,
+      onaEnabled: onaActive,
+      ofatmaEnabled: ofatmaActive,
+      onaEmployee: onaActive ? onaEmp.rate : 0,
+      onaEmployer: onaActive ? onaEmpr.rate : 0,
+      ofatmaEmployee: ofatmaActive ? ofatmaEmp.rate : 0,
+      ofatmaEmployer: ofatmaActive ? ofatmaEmpr.rate : 0,
       resolutionStates: {
         onaEmployee: onaEmp.state,
         onaEmployer: onaEmpr.state,
@@ -407,8 +532,8 @@ export class TaxPolicyEngine {
     source?: any,
     baseSalaryHtg?: number
   ): DualSideContributionResult {
-    const isEnabled = this.isSocialTaxEnabled(source);
-    if (!isEnabled || grossHtg <= 0) {
+    const masterEnabled = this.isSocialTaxEnabled(source);
+    if (!masterEnabled || grossHtg <= 0) {
       return {
         isTaxesEnabled: false,
         grossPay: grossHtg,
@@ -500,7 +625,7 @@ export class TaxPolicyEngine {
     const totalEmployerPayrollCost = Math.round((grossHtg + totalEmployerContributions) * 100) / 100;
 
     return {
-      isTaxesEnabled: true,
+      isTaxesEnabled: Boolean(rates.enabled || processedItems.length > 0),
       grossPay: grossHtg,
       onaEmployee,
       onaEmployer,

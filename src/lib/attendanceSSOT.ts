@@ -81,8 +81,9 @@ export function getDeviceMetadata(): DeviceMetadata {
  * Returns rounded number to specified precision (default 2 decimals).
  */
 export function calculateAttendanceVariance(realHours: number, plannedHours: number = 8, precision: number = 2): number {
-  const safeReal = Number(realHours) || 0;
-  const safePlanned = Number(plannedHours) > 0 ? Number(plannedHours) : 8;
+  const safeReal = Number.isFinite(Number(realHours)) ? Number(realHours) : 0;
+  const parsedPlanned = Number(plannedHours);
+  const safePlanned = Number.isFinite(parsedPlanned) && parsedPlanned >= 0 ? parsedPlanned : 8;
   const diff = safeReal - safePlanned;
   const factor = Math.pow(10, precision);
   return Math.round(diff * factor) / factor;
@@ -127,25 +128,29 @@ export function findEmployeeByQrPayload(rawSearchId: string, employees: any[]): 
   const target = String(rawSearchId).trim().toLowerCase();
   if (!target) return null;
 
-  return employees.find((e) => {
+  // 1. Prioritize exact canonical identifiers (id, badgeId/badgeNumber, code, matricule, nif)
+  const exactIdMatch = employees.find((e) => {
     if (!e) return false;
     const id = String(e.id || "").trim().toLowerCase();
     const badgeNumber = String(e.badgeNumber || e.badge_number || e.badgeId || e.badge_id || "").trim().toLowerCase();
     const code = String(e.code || e.employee_number || "").trim().toLowerCase();
     const registrationNumber = String(e.registrationNumber || e.registration_number || e.matricule || "").trim().toLowerCase();
     const nif = String(e.nif || "").trim().toLowerCase();
-    const email = String(e.email || "").trim().toLowerCase();
-    const name = String(e.name || "").trim().toLowerCase();
-
     return (
       id === target ||
-      badgeNumber === target ||
-      code === target ||
-      registrationNumber === target ||
-      nif === target ||
-      email === target ||
-      name === target
+      (badgeNumber && badgeNumber === target) ||
+      (code && code === target) ||
+      (registrationNumber && registrationNumber === target) ||
+      (nif && nif === target)
     );
+  });
+  if (exactIdMatch) return exactIdMatch;
+
+  // 2. Fallback to exact email only (avoid ambiguous homonym name matching on structured IDs)
+  return employees.find((e) => {
+    if (!e) return false;
+    const email = String(e.email || "").trim().toLowerCase();
+    return Boolean(email && email === target);
   }) || null;
 }
 

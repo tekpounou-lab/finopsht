@@ -7,6 +7,8 @@ import {
   resolveAnalyticsPayrollDate,
 } from "../../../utils/dateNormalization";
 import { ReferenceResolver } from "../../../services/ReferenceResolver";
+import { evaluateAttendanceRecordForDisplay } from "../../attendance/attendanceCalculator";
+import { getTodayInBusinessTimezone } from "../../attendance/manualOverrideCalculator";
 import {
   Employee,
   LedgerTransaction,
@@ -1204,6 +1206,7 @@ export class AnalyticsEngine {
       normalizationContext?: NormalizationContext;
       invoices?: Invoice[];
       cashSettlements?: CashSettlement[];
+      includeNonOperationalForPersonalScorecard?: boolean;
     },
     customRange?: { startDate: string; endDate: string } | undefined,
     employees?: Employee[],
@@ -1239,6 +1242,7 @@ export class AnalyticsEngine {
     let actualAccountingMode: "CASH" | "ACCRUAL" = "ACCRUAL";
     let actualInvoices: Invoice[] = [];
     let actualCashSettlements: CashSettlement[] = [];
+    let includeNonOperationalForPersonalScorecard = false;
 
     if (typeof periodOrOptions === "object" && periodOrOptions !== null) {
       const opts = periodOrOptions;
@@ -1261,6 +1265,7 @@ export class AnalyticsEngine {
       normalizationContext = opts.normalizationContext;
       actualInvoices = opts.invoices || [];
       actualCashSettlements = opts.cashSettlements || [];
+      includeNonOperationalForPersonalScorecard = Boolean(opts.includeNonOperationalForPersonalScorecard);
     } else {
       period = periodOrOptions as AnalyticsPeriod;
     }
@@ -1448,9 +1453,18 @@ export class AnalyticsEngine {
       return s > e ? { startDate: s, endDate: s } : { startDate: s, endDate: e };
     })();
 
-    // Business scope active operational staff (excludes OWNER / SUPER_ADMIN)
-    const matchedEmployees = filterOperationalEmployees(actualEmployees.filter((e) => matchesBusiness(e)));
-    const activeEmployees = matchedEmployees.length > 0 ? matchedEmployees : filterOperationalEmployees(actualEmployees);
+    // Business scope active operational staff (excludes OWNER / SUPER_ADMIN unless explicitly requested for personal workspace scorecard)
+    const scopedEmployees = actualEmployees.filter((e) => matchesBusiness(e));
+    const baseEmployees = scopedEmployees.length > 0 ? scopedEmployees : actualEmployees;
+    const matchedEmployees = includeNonOperationalForPersonalScorecard
+      ? baseEmployees
+      : filterOperationalEmployees(baseEmployees);
+    const activeEmployees =
+      matchedEmployees.length > 0
+        ? matchedEmployees
+        : includeNonOperationalForPersonalScorecard
+          ? actualEmployees
+          : filterOperationalEmployees(actualEmployees);
 
     console.debug("[AnalyticsEngine.generateSnapshot] Filtered collections breakdown:", {
       currentRange: current,
@@ -2618,15 +2632,42 @@ export class AnalyticsEngine {
 
     // 7. Individual scorecards (Employees)
     const employeeScorecards: EmployeeScorecard[] = activeEmployees.map((emp) => {
-      const empAttendance = curAttendance.filter((a) => a.employeeId === emp.id || (a as any).employee_id === emp.id);
-      const empCurPayrolls = curPayroll.filter((p) => p.employeeId === emp.id || p.employee_id === emp.id);
+      const empEmail = emp.email ? emp.email.toLowerCase().trim() : "";
+      const empIdCandidates = new Set(
+        [emp.id, (emp as any).employee_id, (emp as any).firebase_uid, (emp as any).uid, (emp as any).user_uid]
+          .filter(Boolean)
+          .map(String)
+      );
+
+      const empAttendance = curAttendance.filter((a) => {
+        const attIds = [
+          a.employeeId,
+          (a as any).employee_id,
+          (a as any).employeeUid,
+          (a as any).employee_uid,
+          (a as any).userId,
+        ]
+          .filter(Boolean)
+          .map(String);
+        if (attIds.some((id) => empIdCandidates.has(id))) return true;
+        const aEmail = ((a as any).employee_email || (a as any).email || "").toLowerCase().trim();
+        return Boolean(aEmail && empEmail && empEmail === aEmail);
+      });
+
+      const empCurPayrolls = curPayroll.filter((p) => {
+        const pIds = [p.employeeId, p.employee_id, (p as any).user_uid, (p as any).firebase_uid]
+          .filter(Boolean)
+          .map(String);
+        if (pIds.some((id) => empIdCandidates.has(id))) return true;
+        const pEmail = ((p as any).employee_email || (p as any).email || "").toLowerCase().trim();
+        return Boolean(pEmail && empEmail && empEmail === pEmail);
+      });
       const relevantPayrolls = empCurPayrolls;
 
-      const empEmail = emp.email ? emp.email.toLowerCase().trim() : "";
       const empTxs = curTxs.filter(
         (t) =>
-          t.employeeId === emp.id ||
-          (t as any).employee_id === emp.id ||
+          empIdCandidates.has(String(t.employeeId || "")) ||
+          empIdCandidates.has(String((t as any).employee_id || "")) ||
           (empEmail &&
             (((t as any).employee_email && (t as any).employee_email.toLowerCase().trim() === empEmail) ||
               ((t as any).employeeEmail && (t as any).employeeEmail.toLowerCase().trim() === empEmail) ||
@@ -2668,13 +2709,47 @@ export class AnalyticsEngine {
       }
 
       const latestPayroll = relevantPayrolls[0];
-      const totalDays = empAttendance.length;
-      const lates = empAttendance.filter((a) => a.status === "LATE").length;
-      const absents = empAttendance.filter((a) => a.status === "ABSENT").length;
-      const overtimeLogs = empAttendance.filter((a) => a.status === "OVERTIME");
-      const presentRecords = empAttendance.filter((a) => a.status !== "ABSENT" || getAttendanceHours(a) > 0);
+      const analyticsTodayStr = getTodayInBusinessTimezone(actualSettings?.timezone);
+      const evaluatedEmpAttendance = empAttendance.map((a) => ({
+        raw: a,
+        eval: evaluateAttendanceRecordForDisplay(a, analyticsTodayStr, {
+          timezone: actualSettings?.timezone,
+          excusedPaid: Boolean(actualSettings?.excusedPaid)
+        })
+      }));
+      const completedOrCountableDays = evaluatedEmpAttendance.filter(
+        (x) => !x.eval.isInProgress
+      );
+      const totalDays = completedOrCountableDays.length;
+      const lates = evaluatedEmpAttendance.filter(
+        (x) => x.eval.effectiveStatus === "LATE" || x.eval.lateMinutes > 0
+      ).length;
+      const absents = evaluatedEmpAttendance.filter(
+        (x) => x.eval.countsAsUnjustifiedAbsence
+      ).length;
+      const presentRecords = evaluatedEmpAttendance.filter(
+        (x) => x.eval.countsAsWorkedDay || x.eval.actualHours > 0
+      );
 
-      const empContract = (actualContracts || []).find((c) => c.employeeId === emp.id || (c as any).employee_id === emp.id);
+      const matchingContracts = (actualContracts || []).filter((c) => {
+        const cIds = [c.employeeId, (c as any).employee_id, (c as any).firebase_uid, (c as any).uid]
+          .filter(Boolean)
+          .map(String);
+        if (cIds.some((id) => empIdCandidates.has(id))) return true;
+        const cEmail = ((c as any).employee_email || (c as any).email || "").toLowerCase().trim();
+        return Boolean(cEmail && empEmail && empEmail === cEmail);
+      });
+      const empContract =
+        matchingContracts
+          .slice()
+          .sort((a: any, b: any) => {
+            const aActive = String(a?.status || "active").toLowerCase() !== "terminated" ? 1 : 0;
+            const bActive = String(b?.status || "active").toLowerCase() !== "terminated" ? 1 : 0;
+            if (aActive !== bActive) return bActive - aActive;
+            const aTs = Date.parse(a?.updatedAt || a?.updated_at || a?.generatedAt || a?.createdAt || "") || 0;
+            const bTs = Date.parse(b?.updatedAt || b?.updated_at || b?.generatedAt || b?.createdAt || "") || 0;
+            return bTs - aTs;
+          })[0] || undefined;
       const res = resolveEmployeeContractualHours(emp, empContract, actualSettings);
       const holidaysList = actualSettings?.holidays || actualSettings?.business_settings?.holidays;
       const specificDays =
@@ -2684,8 +2759,20 @@ export class AnalyticsEngine {
           ? undefined
           : actualSettings?.workingDays);
 
-      const overtimeHours = overtimeLogs.reduce((sum, a) => sum + Math.max(0, getAttendanceHours(a) - (typeof a.plannedHours === "number" && a.plannedHours > 0 ? a.plannedHours : (res.dailyHours || 0))), 0);
-      let totalHours = presentRecords.reduce((sum, a) => sum + getAttendanceHours(a), 0);
+      const overtimeHours = evaluatedEmpAttendance.reduce((sum, x) => {
+        if (x.eval.overtimeMinutes > 0) {
+          return sum + x.eval.overtimeMinutes / 60;
+        }
+        if (x.eval.effectiveStatus === "OVERTIME") {
+          const planned =
+            x.eval.plannedHours !== null && x.eval.plannedHours >= 0
+              ? x.eval.plannedHours
+              : (res.dailyHours || 0);
+          return sum + Math.max(0, x.eval.actualHours - planned);
+        }
+        return sum;
+      }, 0);
+      let totalHours = presentRecords.reduce((sum, x) => sum + (x.eval.actualHours > 0 ? x.eval.actualHours : getAttendanceHours(x.raw)), 0);
       if (totalHours === 0 && relevantPayrolls.length > 0) {
         totalHours = relevantPayrolls.reduce((sum, p: any) => {
           const factor = AnalyticsEngine.getRecordProrationFactor(p, current, cycleMap);

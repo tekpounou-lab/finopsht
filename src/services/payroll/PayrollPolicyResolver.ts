@@ -31,6 +31,8 @@ export interface EffectiveResolvedPolicy {
   absencePenaltyCents: number;
   enableTaxes: boolean;
   enableSocialTaxes: boolean;
+  onaEnabled: boolean;
+  ofatmaEnabled: boolean;
   onaEmployeeRate: number;
   onaEmployerRate: number;
   ofatmaEmployeeRate: number;
@@ -62,6 +64,8 @@ export class PayrollPolicyResolver {
       "late_penalty_cents",
       "absence_penalty_cents",
       "enable_social_taxes",
+      "ona_enabled",
+      "ofatma_enabled",
       "cnss_ona_employee_rate",
       "cnss_ona_employer_rate",
       "ofatma_cns_employee_rate",
@@ -83,6 +87,8 @@ export class PayrollPolicyResolver {
 
     const stdHours = Number(results["standard_hours"]?.value) || 96;
     const enableTaxes = Boolean(results["enable_social_taxes"]?.value);
+    const onaEnabled = enableTaxes && results["ona_enabled"]?.value !== false;
+    const ofatmaEnabled = enableTaxes && results["ofatma_enabled"]?.value !== false;
     const enableFloor = Boolean(results["enable_survival_floor"]?.value);
     const floorHtg = Number(results["survival_floor_htg"]?.value);
     const requireAtt = Boolean(results["require_attendance_for_payroll"]?.value);
@@ -104,6 +110,8 @@ export class PayrollPolicyResolver {
       absencePenaltyCents: Number(results["absence_penalty_cents"]?.value) || 0,
       enableTaxes,
       enableSocialTaxes: enableTaxes,
+      onaEnabled,
+      ofatmaEnabled,
       onaEmployeeRate: Number(results["cnss_ona_employee_rate"]?.value) ?? 0.06,
       onaEmployerRate: Number(results["cnss_ona_employer_rate"]?.value) ?? 0.06,
       ofatmaEmployeeRate: Number(results["ofatma_cns_employee_rate"]?.value) ?? 0.02,
@@ -269,6 +277,14 @@ export class PayrollPolicyResolver {
       case "enableTaxes":
         return policy.socialContributions?.enabled;
 
+      case "ona_enabled":
+      case "onaEnabled":
+        return policy.socialContributions?.cnssOna?.enabled ?? (policy as any).onaEnabled ?? true;
+
+      case "ofatma_enabled":
+      case "ofatmaEnabled":
+        return policy.socialContributions?.ofatmaCns?.enabled ?? (policy as any).ofatmaEnabled ?? true;
+
       case "cnss_ona_employee_rate":
       case "tax_cnss_employee":
       case "onaEmployeeRate":
@@ -348,6 +364,10 @@ export class PayrollPolicyResolver {
       case "enable_social_taxes":
       case "enableSocialTaxes":
       case "enableTaxes":
+      case "ona_enabled":
+      case "onaEnabled":
+      case "ofatma_enabled":
+      case "ofatmaEnabled":
         return true;
 
       case "cnss_ona_employee_rate":
