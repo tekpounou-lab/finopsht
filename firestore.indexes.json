@@ -325,15 +325,6 @@
       "queryScope": "COLLECTION",
       "fields": [
         { "fieldPath": "business_id", "order": "ASCENDING" },
-        { "fieldPath": "status", "order": "ASCENDING" },
-        { "fieldPath": "date", "order": "DESCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "ledger_transactions",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "business_id", "order": "ASCENDING" },
         { "fieldPath": "branch_id", "order": "ASCENDING" },
         { "fieldPath": "date", "order": "DESCENDING" }
       ]
