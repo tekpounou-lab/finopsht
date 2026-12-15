@@ -1531,24 +1531,38 @@ service cloud.firestore {
       allow delete: if isSuperAdmin();
     }
 
+    function canReadLedgerTransaction(data) {
+      let d = data;
+      let b = getBusinessId(d);
+      let role = getActorRoleLower();
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          !(b in ['none', '', null]) && (
+            (
+              hasTokenOrProfileTenant(b) && (
+                role in [
+                  'owner', 'admin', 'manager', 'owner_admin',
+                  'accountant', 'hr_payroll', 'auditor',
+                  'head_teller', 'master_head_teller', 'senior_teller', 'junior_teller', 'teller'
+                ] ||
+                isSelfEmployeeRecord(d)
+              )
+            ) ||
+            isDocBusinessOwner(b)
+          )
+        )
+      );
+    }
+
     match /ledger_transactions/{txId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && isTenantScoped(getBusinessId(resource.data)) && (
-          isTenantFinanceOrManager(getBusinessId(resource.data)) ||
-          isTenantAuditor(getBusinessId(resource.data)) ||
-          isTenantCashOperator(getBusinessId(resource.data)) ||
-          isSelfEmployeeRecord(resource.data)
-        ))
+        (resource != null && canReadLedgerTransaction(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
-        (isTenantScoped(getBusinessId(resource.data)) && (
-          isTenantFinanceOrManager(getBusinessId(resource.data)) ||
-          isTenantAuditor(getBusinessId(resource.data)) ||
-          isTenantCashOperator(getBusinessId(resource.data)) ||
-          isSelfEmployeeRecord(resource.data)
-        ))
+        canReadLedgerTransaction(resource.data)
       );
       allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/ledger/*, /api/cash/*, /api/transfers/*)
     }
