@@ -94,24 +94,35 @@ export class AnalyticsRepository {
    */
   static async fetchTransactions(
     businessId: string,
-    options?: PaginationOptions & { type?: string; branchId?: string }
+    options?: PaginationOptions & { type?: string; branchId?: string; startDate?: string; endDate?: string }
   ): Promise<PaginatedResult<LedgerTransaction>> {
-    const cacheKey = `txs_${businessId}_${options?.type || "ALL"}_${options?.branchId || "ALL"}_${options?.limitSize || 100}`;
+    const cacheKey = `txs_${businessId}_${options?.type || "ALL"}_${options?.branchId || "ALL"}_${options?.startDate || ""}_${options?.endDate || ""}_${options?.limitSize || 150}_${options?.lastDoc?.id || "start"}`;
     const cached = this.getCached<PaginatedResult<LedgerTransaction>>(cacheKey);
     if (cached) return cached;
 
     try {
+      const hasType = Boolean(options?.type && options.type !== "ALL");
+      const hasBranch = Boolean(options?.branchId && options.branchId !== "ALL");
+
       let q = query(
         collection(db, "ledger_transactions"),
         where("business_id", "==", businessId),
         orderBy("date", "desc")
       );
 
-      if (options?.type && options.type !== "ALL") {
-        q = query(q, where("type", "==", options.type));
+      // Avoid uncovered 4-field combination (business_id + type + branchId + date DESC):
+      // push at most one secondary dimension to Firestore (both single-dimension indexes are READY in Production)
+      // and apply the second filter deterministically in memory.
+      if (hasBranch) {
+        q = query(q, where("branchId", "==", options!.branchId));
+      } else if (hasType) {
+        q = query(q, where("type", "==", options!.type));
       }
-      if (options?.branchId && options.branchId !== "ALL") {
-        q = query(q, where("branchId", "==", options.branchId));
+      if (options?.startDate) {
+        q = query(q, where("date", ">=", options.startDate));
+      }
+      if (options?.endDate) {
+        q = query(q, where("date", "<=", options.endDate));
       }
       if (options?.limitSize) {
         q = query(q, limit(options.limitSize));
@@ -124,7 +135,13 @@ export class AnalyticsRepository {
 
       const snap = await getDocs(q);
       const items: LedgerTransaction[] = [];
-      snap.forEach((d) => items.push({ id: d.id, ...d.data() } as LedgerTransaction));
+      snap.forEach((d) => {
+        const tx = { id: d.id, ...d.data() } as LedgerTransaction;
+        if (hasBranch && hasType && tx.type !== options!.type) {
+          return;
+        }
+        items.push(tx);
+      });
 
       const lastDoc = snap.docs[snap.docs.length - 1];
       const result = { items, lastDoc };

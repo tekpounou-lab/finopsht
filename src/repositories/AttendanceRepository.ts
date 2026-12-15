@@ -378,7 +378,10 @@ export const AttendanceRepository = {
   },
 
   /**
-   * Queries attendance records leveraging composite index (business_id + employeeId + date)
+   * Queries attendance logs for a specific employee and date range.
+   * Uses composite index (business_id + employeeId + date DESC) when available on `attendance_logs`,
+   * with a deterministic fallback to the Production-READY (business_id + date DESC) index
+   * (`CICAgJim14AK`) if the employeeId composite index is not yet deployed.
    */
   async listByEmployeeAndDate(
     businessId: string,
@@ -386,21 +389,47 @@ export const AttendanceRepository = {
     startDate: string,
     endDate: string
   ): Promise<AttendanceRecord[]> {
-    const q = tenantQuery(
-      collection(db, "attendance_logs"),
-      businessId,
-      where("employeeId", "==", employeeId),
-      where("date", ">=", startDate),
-      where("date", "<=", endDate),
-      orderBy("date", "desc")
-    );
+    const isMissingIndex = (err: any): boolean => {
+      const msg = `${err?.code || ""} ${err?.message || ""}`.toLowerCase();
+      return msg.includes("failed-precondition") || msg.includes("requires an index");
+    };
 
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(docSnap => mapAttendanceRecord<AttendanceRecord>({ id: docSnap.id, ...docSnap.data() }));
+    try {
+      const q = tenantQuery(
+        collection(db, "attendance_logs"),
+        businessId,
+        where("employeeId", "==", employeeId),
+        where("date", ">=", startDate),
+        where("date", "<=", endDate),
+        orderBy("date", "desc")
+      );
+
+      const snapshot = await getDocs(q);
+      return snapshot.docs.map(docSnap => mapAttendanceRecord<AttendanceRecord>({ id: docSnap.id, ...docSnap.data() }));
+    } catch (err) {
+      if (!isMissingIndex(err)) {
+        throw err;
+      }
+      // Fallback using Production-READY composite index (business_id ASC, date DESC) on attendance_logs
+      const fallbackQ = tenantQuery(
+        collection(db, "attendance_logs"),
+        businessId,
+        where("date", ">=", startDate),
+        where("date", "<=", endDate),
+        orderBy("date", "desc")
+      );
+      const fallbackSnap = await getDocs(fallbackQ);
+      return fallbackSnap.docs
+        .map(docSnap => mapAttendanceRecord<AttendanceRecord>({ id: docSnap.id, ...docSnap.data() }))
+        .filter((rec: any) => rec.employeeId === employeeId || rec.employee_id === employeeId);
+    }
   },
 
   /**
    * Fetches attendance logs using Firestore cursor-based pagination.
+   * Preserves deterministic ordering by `date DESC` and falls back cleanly to the
+   * Production-READY (business_id + date DESC) index when filtering by `employeeId`
+   * if the 3-field index on `attendance_logs` is not yet deployed.
    */
   async listByBusinessPaginated(
     businessId: string,
@@ -410,26 +439,52 @@ export const AttendanceRepository = {
       return { items: [], lastDoc: null, hasMore: false, totalFetched: 0 };
     }
 
-    const constraints: QueryConstraint[] = [where("business_id", "==", businessId)];
-    if (options.employeeId && options.employeeId !== "ALL") {
-      constraints.push(where("employeeId", "==", options.employeeId));
-    }
+    const hasEmployeeFilter = Boolean(options.employeeId && options.employeeId !== "ALL");
+    const baseConstraints: QueryConstraint[] = [where("business_id", "==", businessId)];
     if (options.startDate) {
-      constraints.push(where("date", ">=", options.startDate));
+      baseConstraints.push(where("date", ">=", options.startDate));
     }
     if (options.endDate) {
-      constraints.push(where("date", "<=", options.endDate));
+      baseConstraints.push(where("date", "<=", options.endDate));
     }
 
-    return await PaginatedRepository.getPaginated<AttendanceRecord>({
-      collectionPath: "attendance_logs",
-      constraints,
-      pageSize: options.pageSize || 50,
-      lastDoc: options.lastDoc,
-      orderByField: "date",
-      orderDirection: "desc",
-      transform: (d) => mapAttendanceRecord<AttendanceRecord>({ id: d.id, ...d.data() })
-    });
+    const constraints: QueryConstraint[] = hasEmployeeFilter
+      ? [where("business_id", "==", businessId), where("employeeId", "==", options.employeeId!), ...baseConstraints.slice(1)]
+      : baseConstraints;
+
+    try {
+      return await PaginatedRepository.getPaginated<AttendanceRecord>({
+        collectionPath: "attendance_logs",
+        constraints,
+        pageSize: options.pageSize || 50,
+        lastDoc: options.lastDoc,
+        orderByField: "date",
+        orderDirection: "desc",
+        transform: (d) => mapAttendanceRecord<AttendanceRecord>({ id: d.id, ...d.data() })
+      });
+    } catch (err: any) {
+      const msg = `${err?.code || ""} ${err?.message || ""}`.toLowerCase();
+      if (!hasEmployeeFilter || !(msg.includes("failed-precondition") || msg.includes("requires an index"))) {
+        throw err;
+      }
+      const fallbackResult = await PaginatedRepository.getPaginated<AttendanceRecord>({
+        collectionPath: "attendance_logs",
+        constraints: baseConstraints,
+        pageSize: options.pageSize || 50,
+        lastDoc: options.lastDoc,
+        orderByField: "date",
+        orderDirection: "desc",
+        transform: (d) => mapAttendanceRecord<AttendanceRecord>({ id: d.id, ...d.data() })
+      });
+      const filteredItems = fallbackResult.items.filter(
+        (rec: any) => rec.employeeId === options.employeeId || rec.employee_id === options.employeeId
+      );
+      return {
+        ...fallbackResult,
+        items: filteredItems,
+        totalFetched: filteredItems.length,
+      };
+    }
   },
 
   /**

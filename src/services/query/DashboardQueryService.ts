@@ -83,7 +83,14 @@ export class DashboardQueryService {
           limit(500)
         );
 
-        const qLeaves = query(
+        const qLeaveRequests = query(
+          collection(db, "leave_requests"),
+          where("business_id", "==", businessId),
+          where("status", "==", "PENDING"),
+          limit(300)
+        );
+
+        const qLegacyLeaves = query(
           collection(db, "leaves"),
           where("business_id", "==", businessId),
           where("status", "==", "PENDING"),
@@ -103,16 +110,23 @@ export class DashboardQueryService {
           limit(300)
         );
 
-        const [empsSnap, leavesSnap, cyclesSnap, invitesSnap] = await Promise.all([
+        const [empsSnap, leaveRequestsSnap, legacyLeavesSnap, cyclesSnap, invitesSnap] = await Promise.all([
           getDocs(qEmps),
-          getDocs(qLeaves),
+          getDocs(qLeaveRequests),
+          getDocs(qLegacyLeaves),
           getDocs(qCycles),
           getDocs(qInvites)
         ]);
 
+        // Deduplicate canonical `leave_requests` and historical `leaves` by document ID to prevent double counting
+        const pendingLeaveIds = new Set<string>();
+        for (const d of leaveRequestsSnap.docs) pendingLeaveIds.add(d.id);
+        for (const d of legacyLeavesSnap.docs) pendingLeaveIds.add(d.id);
+
         const totalDocs =
           empsSnap.docs.length +
-          leavesSnap.docs.length +
+          leaveRequestsSnap.docs.length +
+          legacyLeavesSnap.docs.length +
           cyclesSnap.docs.length +
           invitesSnap.docs.length;
 
@@ -120,14 +134,14 @@ export class DashboardQueryService {
           operation: "dashboard.queryMetrics",
           collection: "dashboard_metrics",
           outcome: "FIRESTORE_READ",
-          firestoreQueries: 4,
+          firestoreQueries: 5,
           docsRead: totalDocs,
           durationMs: Date.now() - started,
         });
 
         const metrics: DashboardMetricsDTO = {
           activeEmployeesCount: empsSnap.docs.filter((d) => isOperationalEmployee(d.data())).length,
-          pendingLeavesCount: leavesSnap.size,
+          pendingLeavesCount: pendingLeaveIds.size,
           recentCyclesCount: cyclesSnap.docs.filter((d) => !(d.data() as any).deleted && (d.data() as any).deleted !== "true").length,
           pendingInvitationsCount: invitesSnap.size
         };

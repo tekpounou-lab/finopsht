@@ -47,18 +47,39 @@ export function calculatePayrollPostingDate(input: PayrollPostingDateInput): str
     month = now.getMonth() + 1;
   }
 
-  // Determine whether First Half (Q1) or Second Half (Q2)
-  const isFirstHalf = 
-    input.label === "Q1" || 
-    input.cycleType === "REGULAR_FIRST_HALF" ||
-    (startStr ? parseInt(startStr.split("-")[2] || "1", 10) <= 15 : true);
+  const endStr = input.endDate || input.end_date;
+  const normalizedCycleType = String(input.cycleType || "").trim().toUpperCase();
+  const normalizedLabel = String(input.label || "").trim().toUpperCase();
+
+  // Explicit MONTHLY cycles always post on the last calendar day of the payroll month
+  if (normalizedCycleType === "MONTHLY" || normalizedLabel === "MONTHLY") {
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    return `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+  }
+
+  // Explicit Q2 / REGULAR_SECOND_HALF always posts on the last calendar day of the payroll month
+  if (normalizedLabel === "Q2" || normalizedCycleType === "REGULAR_SECOND_HALF") {
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    return `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+  }
+
+  // Explicit Q1 / REGULAR_FIRST_HALF always posts on the 15th
+  if (normalizedLabel === "Q1" || normalizedCycleType === "REGULAR_FIRST_HALF") {
+    return `${year}-${String(month).padStart(2, "0")}-15`;
+  }
+
+  // Infer from start/end date bounds when cycleType/label is omitted:
+  // If the cycle spans past the 15th (e.g. 1..30/31 full month or 16..31 Q2), post on end of month.
+  const startDay = startStr ? parseInt(startStr.split("-")[2] || "1", 10) : 1;
+  const endDay = endStr ? parseInt(endStr.split("-")[2] || "0", 10) : 0;
+  const isFirstHalf = endDay > 0 ? (startDay <= 15 && endDay <= 15) : startDay <= 15;
 
   if (isFirstHalf) {
     // 15th day of the payroll month
     return `${year}-${String(month).padStart(2, "0")}-15`;
   } else {
-    // Last calendar day of the payroll month
-    const lastDay = new Date(year, month, 0).getDate();
+    // Last calendar day of the payroll month (UTC-safe, leap-year-aware)
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
     return `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
   }
 }

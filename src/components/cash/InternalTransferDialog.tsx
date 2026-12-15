@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import { CashTill, BranchSafe, CurrencyCode } from "../../types/cashManagement";
 import { TransferUserContext } from "../../domains/cash/services/CashTransferEngine";
 import { auth } from "../../lib/firebase";
@@ -27,6 +27,73 @@ const TRANSFER_INITIATOR_ROLES = new Set<string>([
   "SENIOR_TELLER"
 ]);
 
+/**
+ * Pure fail-closed container scoping for internal transfers.
+ * Branch-scoped tellers only see containers explicitly assigned to their branch_id (never untagged containers).
+ */
+export function scopeTransferContainers<T extends { branch_id?: string | null }>(
+  containers: T[],
+  isBranchScopedTeller: boolean,
+  actorBranchId: string
+): T[] {
+  if (!isBranchScopedTeller) return containers;
+  const cleanBranch = (actorBranchId || "").trim();
+  if (!cleanBranch) return [];
+  return containers.filter((c) => Boolean(c.branch_id && c.branch_id.trim() === cleanBranch));
+}
+
+export interface InternalTransferValidationInput {
+  canInitiateTransfer: boolean;
+  normalizedRole: string | null;
+  isBranchScopedTeller: boolean;
+  actorBranchId: string;
+  sourceType: "TILL" | "SAFE" | "BANK";
+  sourceId: string;
+  destType: "TILL" | "SAFE" | "BANK";
+  destId: string;
+  currency: CurrencyCode;
+  amountCents: number;
+  sourceCurrency?: CurrencyCode;
+  destCurrency?: CurrencyCode;
+}
+
+/**
+ * Pure pre-submit validation for InternalTransferDialog to prevent empty container IDs
+ * and cross-currency mismatches before calling `/api/cash/transfers/internal/request`.
+ */
+export function validateInternalTransferSubmission(
+  input: InternalTransferValidationInput
+): string | null {
+  if (!input.canInitiateTransfer) {
+    return `Accès refusé : le rôle (${input.normalizedRole || "INCONNU"}) n'est pas autorisé à initier un transfert interne.`;
+  }
+  if (input.isBranchScopedTeller && !input.actorBranchId) {
+    return "Succursale assignée manquante : impossible d'initier un transfert sans branch_id.";
+  }
+  if (!input.sourceId || !input.sourceId.trim()) {
+    return "Veuillez sélectionner un emplacement source valide.";
+  }
+  if (!input.destId || !input.destId.trim()) {
+    return "Veuillez sélectionner un emplacement destination valide.";
+  }
+  if (input.sourceType === input.destType && input.sourceId === input.destId) {
+    return "La source et la destination ne peuvent pas être identiques.";
+  }
+  if (input.sourceCurrency && input.destCurrency && input.sourceCurrency !== input.destCurrency) {
+    return `Incompatibilité de devises : la source est en ${input.sourceCurrency} mais la destination est en ${input.destCurrency}.`;
+  }
+  if (input.sourceCurrency && input.sourceCurrency !== input.currency) {
+    return `La devise du transfert (${input.currency}) doit correspondre à celle de la source (${input.sourceCurrency}).`;
+  }
+  if (input.destCurrency && input.destCurrency !== input.currency) {
+    return `La devise du transfert (${input.currency}) doit correspondre à celle de la destination (${input.destCurrency}).`;
+  }
+  if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+    return "Le montant du transfert doit être un entier positif supérieur à zéro.";
+  }
+  return null;
+}
+
 export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
   isOpen,
   onClose,
@@ -42,27 +109,78 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
   const actorBranchId = (currentUser?.branch_id || currentUser?.branchId || branchId || "").trim();
   const isBranchScopedTeller = isBranchScopedTellerRole(normalizedRole);
 
-  const scopedSafes = useMemo(() => {
-    if (!isBranchScopedTeller) return safes;
-    if (!actorBranchId) return [];
-    return safes.filter((s) => !s.branch_id || s.branch_id === actorBranchId);
-  }, [safes, isBranchScopedTeller, actorBranchId]);
+  const scopedSafes = useMemo(
+    () => scopeTransferContainers(safes, isBranchScopedTeller, actorBranchId),
+    [safes, isBranchScopedTeller, actorBranchId]
+  );
 
-  const scopedTills = useMemo(() => {
-    if (!isBranchScopedTeller) return tills;
-    if (!actorBranchId) return [];
-    return tills.filter((t) => !t.branch_id || t.branch_id === actorBranchId);
-  }, [tills, isBranchScopedTeller, actorBranchId]);
+  const scopedTills = useMemo(
+    () => scopeTransferContainers(tills, isBranchScopedTeller, actorBranchId),
+    [tills, isBranchScopedTeller, actorBranchId]
+  );
 
   const [sourceType, setSourceType] = useState<"TILL" | "SAFE" | "BANK">("SAFE");
   const [sourceId, setSourceId] = useState<string>(scopedSafes[0]?.id || "");
   const [destType, setDestType] = useState<"TILL" | "SAFE" | "BANK">("TILL");
   const [destId, setDestId] = useState<string>(scopedTills[0]?.id || "");
-  const [currency, setCurrency] = useState<CurrencyCode>("HTG");
+  const [currency, setCurrency] = useState<CurrencyCode>(scopedSafes[0]?.currency || "HTG");
   const [amountStr, setAmountStr] = useState<string>("");
   const [description, setDescription] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Hydrate sourceId when containers load asynchronously or dialog reopens
+  useEffect(() => {
+    if (!isOpen) return;
+    if (sourceType === "SAFE") {
+      if (!scopedSafes.some((s) => s.id === sourceId)) {
+        setSourceId(scopedSafes[0]?.id || "");
+      }
+    } else if (sourceType === "TILL") {
+      if (!scopedTills.some((t) => t.id === sourceId)) {
+        setSourceId(scopedTills[0]?.id || "");
+      }
+    } else if (!sourceId) {
+      setSourceId("BANK_SOGEBANK_HTG");
+    }
+  }, [isOpen, sourceType, sourceId, scopedSafes, scopedTills]);
+
+  // Hydrate destId when containers load asynchronously or dialog reopens
+  useEffect(() => {
+    if (!isOpen) return;
+    if (destType === "TILL") {
+      if (!scopedTills.some((t) => t.id === destId)) {
+        setDestId(scopedTills[0]?.id || "");
+      }
+    } else if (destType === "SAFE") {
+      if (!scopedSafes.some((s) => s.id === destId)) {
+        setDestId(scopedSafes[0]?.id || "");
+      }
+    } else if (!destId) {
+      setDestId("BANK_SOGEBANK_HTG");
+    }
+  }, [isOpen, destType, destId, scopedSafes, scopedTills]);
+
+  // Auto-align currency with selected source container (or destination container when source is BANK)
+  useEffect(() => {
+    if (!isOpen) return;
+    const selectedSource =
+      sourceType === "SAFE"
+        ? scopedSafes.find((s) => s.id === sourceId)
+        : sourceType === "TILL"
+        ? scopedTills.find((t) => t.id === sourceId)
+        : undefined;
+    const selectedDest =
+      destType === "SAFE"
+        ? scopedSafes.find((s) => s.id === destId)
+        : destType === "TILL"
+        ? scopedTills.find((t) => t.id === destId)
+        : undefined;
+    const targetCurrency = selectedSource?.currency || selectedDest?.currency;
+    if (targetCurrency && targetCurrency !== currency) {
+      setCurrency(targetCurrency);
+    }
+  }, [isOpen, sourceType, sourceId, destType, destId, scopedSafes, scopedTills, currency]);
 
   if (!isOpen) return null;
 
@@ -92,18 +210,36 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canInitiateTransfer) {
-      setErrorMessage(
-        `Accès refusé : le rôle (${normalizedRole || "INCONNU"}) n'est pas autorisé à initier un transfert interne.`
-      );
-      return;
-    }
-    if (isBranchScopedTeller && !actorBranchId) {
-      setErrorMessage("Succursale assignée manquante : impossible d'initier un transfert sans branch_id.");
-      return;
-    }
-    if (sourceType === destType && sourceId === destId) {
-      setErrorMessage("La source et la destination ne peuvent pas être identiques.");
+    const amountCents = Math.round((parseFloat(amountStr) || 0) * 100);
+    const sourceContainer =
+      sourceType === "SAFE"
+        ? scopedSafes.find((s) => s.id === sourceId)
+        : sourceType === "TILL"
+        ? scopedTills.find((t) => t.id === sourceId)
+        : undefined;
+    const destContainer =
+      destType === "SAFE"
+        ? scopedSafes.find((s) => s.id === destId)
+        : destType === "TILL"
+        ? scopedTills.find((t) => t.id === destId)
+        : undefined;
+
+    const validationError = validateInternalTransferSubmission({
+      canInitiateTransfer,
+      normalizedRole,
+      isBranchScopedTeller,
+      actorBranchId,
+      sourceType,
+      sourceId,
+      destType,
+      destId,
+      currency,
+      amountCents,
+      sourceCurrency: sourceContainer?.currency,
+      destCurrency: destContainer?.currency,
+    });
+    if (validationError) {
+      setErrorMessage(validationError);
       return;
     }
 
@@ -111,11 +247,6 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
     setErrorMessage(null);
 
     try {
-      const amountCents = Math.round((parseFloat(amountStr) || 0) * 100);
-      if (amountCents <= 0) {
-        throw new Error("Le montant du transfert doit être un entier positif supérieur à zéro.");
-      }
-
       const token = auth.currentUser ? await auth.currentUser.getIdToken() : "";
       if (!token) {
         throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");

@@ -98,6 +98,7 @@ export function useAttendance({ businessId, employeeId, actor }: UseAttendanceOp
     const qLogs = tenantQuery(
       collection(db, "attendance_logs"),
       businessId,
+      orderBy("date", "desc"),
       limit(100)
     );
 
@@ -105,11 +106,13 @@ export function useAttendance({ businessId, employeeId, actor }: UseAttendanceOp
       `attendance_logs_recent:${businessId}`,
       qLogs,
       (snapshot) => {
+        const seen = new Set<string>();
         const records: AttendanceRecord[] = [];
         snapshot.forEach((d: any) => {
+          if (seen.has(d.id)) return;
+          seen.add(d.id);
           records.push({ id: d.id, ...d.data() } as AttendanceRecord);
         });
-        // Sort in memory to avoid index requirements
         records.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
         setRecentRecords(records);
       },

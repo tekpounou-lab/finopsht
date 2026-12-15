@@ -1,4 +1,4 @@
-import { collection, query, where, getDocs, limit, doc, serverTimestamp, writeBatch, runTransaction } from "firebase/firestore";
+import { collection, query, where, orderBy, getDocs, limit, doc, serverTimestamp, writeBatch, runTransaction } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { LedgerTransaction, ForensicLog } from "../types";
 import { PaginatedRepository, PaginatedResult } from "./PaginatedRepository";
@@ -160,25 +160,36 @@ export const LedgerRepository = {
     try {
       const constraints: any[] = [where("business_id", "==", businessId)];
 
-      if (options.limitTo) {
+      // Push normalized date bounds to Firestore BEFORE limit so limitTo never drops in-range transactions
+      const normStart = options.startDate ? toDateOnly(options.startDate) : "";
+      const normEnd = options.endDate ? toDateOnly(options.endDate) : "";
+      if (normStart) {
+        constraints.push(where("date", ">=", normStart));
+      }
+      if (normEnd) {
+        constraints.push(where("date", "<=", normEnd));
+      }
+
+      // Deterministic ordering by date DESC (covered by Production-READY index CICAgJiUpoMK: business_id ASC, date DESC)
+      constraints.push(orderBy("date", "desc"));
+
+      // Never combine two `in` clauses (branchId + departmentId) in Firestore, and preserve snake_case/camelCase
+      // historical compatibility by applying branch/department filtering deterministically in filterLedgerTransactions.
+      if (options.limitTo && !normStart && !normEnd && (!options.branchId || options.branchId === 'ALL') && (!options.departmentId || options.departmentId === 'ALL')) {
         constraints.push(limit(options.limitTo));
-      }
-      
-      if (options.branchId && options.branchId !== 'ALL') {
-        const branchIds = Array.isArray(options.branchId) ? options.branchId : [options.branchId];
-        constraints.push(where("branchId", "in", branchIds));
-      }
-      
-      if (options.departmentId && options.departmentId !== 'ALL') {
-        const deptIds = Array.isArray(options.departmentId) ? options.departmentId : [options.departmentId];
-        constraints.push(where("departmentId", "in", deptIds));
       }
 
       const q = query(collection(db, path), ...constraints);
       console.debug(`[LedgerRepository] Executing query on ${path} with constraints:`, constraints);
       
       const snap = await getDocs(q);
-      const txs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LedgerTransaction));
+      const seenIds = new Set<string>();
+      const txs: LedgerTransaction[] = [];
+      for (const d of snap.docs) {
+        if (seenIds.has(d.id)) continue;
+        seenIds.add(d.id);
+        txs.push({ id: d.id, ...d.data() } as LedgerTransaction);
+      }
       
       console.debug(`[LedgerRepository] Found ${txs.length} transactions for business ${businessId}`);
       
@@ -186,7 +197,7 @@ export const LedgerRepository = {
         console.info("[LedgerRepository] Suggestion: No transactions found. Try resetting filters or checking business context.");
       }
 
-      return filterLedgerTransactions(txs, {
+      const filtered = filterLedgerTransactions(txs, {
         startDate: options.startDate,
         endDate: options.endDate,
         period: options.period,
@@ -198,6 +209,8 @@ export const LedgerRepository = {
         status: Array.isArray(options.status) ? (options.status[0] || 'ALL') : (options.status || 'ALL'),
         search: options.search
       }, { businessId });
+
+      return options.limitTo ? filtered.slice(0, options.limitTo) : filtered;
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
       return [];
@@ -217,17 +230,34 @@ export const LedgerRepository = {
 
     const constraints: any[] = [where("business_id", "==", businessId)];
 
-    if (options.branchId && options.branchId !== 'ALL') {
-      const branchIds = Array.isArray(options.branchId) ? options.branchId : [options.branchId];
-      constraints.push(where("branchId", "in", branchIds));
+    const normStart = options.startDate ? toDateOnly(options.startDate) : "";
+    const normEnd = options.endDate ? toDateOnly(options.endDate) : "";
+    if (normStart) {
+      constraints.push(where("date", ">=", normStart));
+    }
+    if (normEnd) {
+      constraints.push(where("date", "<=", normEnd));
     }
 
-    if (options.departmentId && options.departmentId !== 'ALL') {
-      const deptIds = Array.isArray(options.departmentId) ? options.departmentId : [options.departmentId];
-      constraints.push(where("departmentId", "in", deptIds));
+    const branchList = options.branchId && options.branchId !== 'ALL'
+      ? (Array.isArray(options.branchId) ? options.branchId : [options.branchId]).filter((b) => b && b !== 'ALL')
+      : [];
+    const deptList = options.departmentId && options.departmentId !== 'ALL'
+      ? (Array.isArray(options.departmentId) ? options.departmentId : [options.departmentId]).filter((d) => d && d !== 'ALL')
+      : [];
+
+    // Firestore allows at most one `in` clause and has single-dimension composite indexes (branchId OR departmentId, not both).
+    let filterDeptInMemory = false;
+    if (branchList.length > 0 && branchList.length <= 30) {
+      constraints.push(where("branchId", "in", branchList));
+      if (deptList.length > 0) filterDeptInMemory = true;
+    } else if (deptList.length > 0 && deptList.length <= 30 && branchList.length === 0) {
+      constraints.push(where("departmentId", "in", deptList));
+    } else if (deptList.length > 0) {
+      filterDeptInMemory = true;
     }
 
-    return await PaginatedRepository.getPaginated<LedgerTransaction>({
+    const page = await PaginatedRepository.getPaginated<LedgerTransaction>({
       collectionPath: "ledger_transactions",
       constraints,
       pageSize: options.pageSize || 50,
@@ -236,6 +266,24 @@ export const LedgerRepository = {
       orderDirection: "desc",
       transform: (d) => ({ id: d.id, ...d.data() } as LedgerTransaction)
     });
+
+    if (!filterDeptInMemory && branchList.length <= 30) {
+      return page;
+    }
+
+    const filteredItems = page.items.filter((tx) => {
+      const txBranch = tx.branchId || (tx as any).branch_id;
+      const txDept = tx.departmentId || (tx as any).department_id;
+      if (branchList.length > 30 && (!txBranch || !branchList.includes(txBranch))) return false;
+      if (filterDeptInMemory && (!txDept || !deptList.includes(txDept))) return false;
+      return true;
+    });
+
+    return {
+      ...page,
+      items: filteredItems,
+      totalFetched: filteredItems.length,
+    };
   },
 
   /**

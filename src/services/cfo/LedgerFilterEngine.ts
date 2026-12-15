@@ -45,16 +45,21 @@ export function filterLedgerTransactions(
   const { employees, currentRole, currentBranchId, businessId } = context || {};
 
   return transactions.filter(tx => {
-    // 1. Business Tenant Isolation
-    const txBizId = tx.business_id || (tx as any).businessId;
-    if (businessId && txBizId && txBizId !== businessId) {
+    // 1. Business Tenant Isolation (fail-closed when businessId context is provided)
+    const rawBizId = tx.business_id || (tx as any).businessId;
+    const txBizId = typeof rawBizId === "string" ? rawBizId.trim() : "";
+    if (businessId && (!txBizId || txBizId !== businessId)) {
       return false;
     }
 
-    // 2. Role-based Manager Branch Isolation
-    if (currentRole === 'MANAGER' && currentBranchId) {
-      const txBranch = tx.branchId || (tx as any).branch_id || (tx as any).branch;
-      if (txBranch && txBranch !== currentBranchId) {
+    // 2. Role-based Manager Branch Isolation (fail-closed: missing or mismatched branch is denied)
+    if (currentRole === 'MANAGER') {
+      if (!currentBranchId || !String(currentBranchId).trim()) {
+        return false;
+      }
+      const rawBranch = tx.branchId || (tx as any).branch_id || (tx as any).branch;
+      const txBranch = typeof rawBranch === "string" ? rawBranch.trim() : "";
+      if (!txBranch || txBranch !== currentBranchId) {
         return false;
       }
     }
@@ -213,9 +218,41 @@ export function calculateLedgerSummary(filteredTransactions: LedgerTransaction[]
   let totalCreditsCents = 0;
   let unpostedCount = 0;
 
-  // Chronological sort (oldest to newest) to calculate accurate running balance
+  // Chronological sort (oldest to newest) using SSOT date normalization (handles Timestamp, Date, ISO, invalid)
+  const resolveSortableMs = (tx: LedgerTransaction): number => {
+    const raw =
+      tx.date ??
+      (tx as any).transaction_date ??
+      (tx as any).transactionDate ??
+      (tx as any).createdAt ??
+      (tx as any).created_at;
+    if (raw && typeof raw === "object") {
+      if (typeof (raw as any).toDate === "function") {
+        try {
+          const d = (raw as any).toDate();
+          if (d instanceof Date && !isNaN(d.getTime())) return d.getTime();
+        } catch {
+          // fall through
+        }
+      }
+      if (typeof (raw as any).seconds === "number" && Number.isFinite((raw as any).seconds)) {
+        const nanos = typeof (raw as any).nanoseconds === "number" ? (raw as any).nanoseconds : 0;
+        return (raw as any).seconds * 1000 + Math.floor(nanos / 1e6);
+      }
+      if (raw instanceof Date && !isNaN(raw.getTime())) {
+        return raw.getTime();
+      }
+    }
+    const iso = toDateOnly(raw);
+    if (iso) {
+      const ms = Date.parse(`${iso}T00:00:00.000Z`);
+      if (!isNaN(ms)) return ms;
+    }
+    return 0;
+  };
+
   const chronological = [...filteredTransactions].sort(
-    (a, b) => new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime()
+    (a, b) => resolveSortableMs(a) - resolveSortableMs(b)
   );
 
   let runningBalanceCents = 0;

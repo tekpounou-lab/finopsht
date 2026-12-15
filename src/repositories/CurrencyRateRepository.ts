@@ -39,6 +39,11 @@ function isFirestoreNotFoundError(err: any): boolean {
   return msg.includes("not-found") || msg.includes("not_found");
 }
 
+function isFirestoreMissingIndexError(err: any): boolean {
+  const msg = getCurrencyErrorText(err);
+  return msg.includes("failed-precondition") || msg.includes("requires an index");
+}
+
 export type RateTypology = 
   | "ACHAT_CLIENT" 
   | "VENTE_CLIENT" 
@@ -279,7 +284,40 @@ export class CurrencyRateRepository {
         if (isFirestorePermissionOrAuthError(histErr) || isNetworkError(histErr)) {
           throw histErr;
         }
-        if (!isFirestoreNotFoundError(histErr)) {
+        if (isFirestoreMissingIndexError(histErr)) {
+          // Bounded single-field tenant fallback until composite index (businessId ASC, effectiveDate DESC) is deployed
+          const fallbackQ = query(
+            collection(db, this.GRIDS_COLLECTION),
+            where("businessId", "==", businessId),
+            limit(120)
+          );
+          const fallbackSnap = await resilientGetDocs(fallbackQ, undefined, true);
+          const candidates = fallbackSnap.docs
+            .map((d: any) => d.data() as DailyExchangeRateGrid)
+            .filter((g) => Boolean(g?.effectiveDate) && g.effectiveDate <= todayStr)
+            .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate));
+          if (candidates.length > 0) {
+            const previousGrid = candidates[0];
+            const mergedRates = {
+              ...DEFAULT_RATE_GRID_VALUES,
+              ...previousGrid.rates,
+              LOCAL: 1.0000
+            };
+            const hybrid = this.buildRatesHybrid(mergedRates, true, "auto_inherited");
+            return {
+              ...previousGrid,
+              id: docId,
+              company_id: businessId,
+              effectiveDate: todayStr,
+              effective_date: todayStr,
+              grid: null,
+              fallbackDate: previousGrid.effectiveDate,
+              is_inherited: true,
+              source: "auto_inherited",
+              rates: hybrid
+            };
+          }
+        } else if (!isFirestoreNotFoundError(histErr)) {
           throw histErr;
         }
       }
@@ -363,7 +401,21 @@ export class CurrencyRateRepository {
         if (isFirestorePermissionOrAuthError(histErr) || isNetworkError(histErr)) {
           throw histErr;
         }
-        if (!isFirestoreNotFoundError(histErr)) {
+        if (isFirestoreMissingIndexError(histErr)) {
+          const fallbackQ = query(
+            collection(db, this.GRIDS_COLLECTION),
+            where("businessId", "==", businessId),
+            limit(120)
+          );
+          const fallbackSnap = await resilientGetDocs(fallbackQ, undefined, true);
+          const candidates = fallbackSnap.docs
+            .map((d: any) => d.data() as DailyExchangeRateGrid)
+            .filter((g) => Boolean(g?.effectiveDate) && g.effectiveDate < todayStr)
+            .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate));
+          if (candidates.length > 0) {
+            ratesToCopy = { ...DEFAULT_RATE_GRID_VALUES, ...candidates[0].rates, LOCAL: 1.0000 };
+          }
+        } else if (!isFirestoreNotFoundError(histErr)) {
           throw histErr;
         }
       }
@@ -869,8 +921,28 @@ export class CurrencyRateRepository {
           result[data.effectiveDate] = data;
         }
       });
-    } catch (err) {
-      console.warn("[CurrencyRateRepository] Failed to fetch rates for period:", err);
+    } catch (err: any) {
+      if (isFirestorePermissionOrAuthError(err) || isNetworkError(err)) {
+        throw err;
+      }
+      if (isFirestoreMissingIndexError(err)) {
+        // Bounded tenant fallback until composite index (businessId ASC, effectiveDate ASC) is deployed
+        const fallbackQ = query(
+          collection(db, this.GRIDS_COLLECTION),
+          where("businessId", "==", businessId),
+          limit(366)
+        );
+        const fallbackSnap = await resilientGetDocs(fallbackQ, undefined, true);
+        const filtered = fallbackSnap.docs
+          .map((d: any) => d.data() as DailyExchangeRateGrid)
+          .filter((g) => Boolean(g?.effectiveDate) && g.effectiveDate >= startDate && g.effectiveDate <= endDate)
+          .sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+        for (const data of filtered) {
+          result[data.effectiveDate] = data;
+        }
+        return result;
+      }
+      throw err;
     }
 
     return result;

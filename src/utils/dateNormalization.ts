@@ -5,6 +5,64 @@
 
 export type DateInput = string | number | Date | { seconds?: number; nanoseconds?: number; toDate?: () => Date } | null | undefined;
 
+export type DateNormalizationTimezone = "HAITI" | "UTC";
+export type AmbiguousDateOrder = "MDY" | "DMY" | "REJECT";
+
+export interface ToDateOnlyOptions {
+  /**
+   * Timezone used when projecting real instants (Firestore Timestamp, Date, epoch ms/s, ISO with Z or ±HH:MM)
+   * onto a YYYY-MM-DD calendar date. Defaults to "UTC" to preserve canonical ISO/UTC calendar boundaries;
+   * pass "HAITI" (or use `toHaitiBusinessDate`) for explicit America/Port-au-Prince business calendar projection.
+   */
+  timezone?: DateNormalizationTimezone;
+  /**
+   * Convention for ambiguous XX/YY/YYYY strings where both parts <= 12.
+   * Defaults to "MDY" for backward compatibility; pass "DMY" (Haiti/EU) or "REJECT" for strict parsing.
+   */
+  ambiguousOrder?: AmbiguousDateOrder;
+}
+
+let cachedHaitiCalendarFormatter: Intl.DateTimeFormat | null = null;
+function formatInstantToCalendarDate(d: Date, timezone: DateNormalizationTimezone = "UTC"): string {
+  if (isNaN(d.getTime())) return "";
+  if (timezone === "UTC") {
+    const year = d.getUTCFullYear();
+    const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+  try {
+    if (!cachedHaitiCalendarFormatter) {
+      cachedHaitiCalendarFormatter = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/Port-au-Prince",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      });
+    }
+    return cachedHaitiCalendarFormatter.format(d);
+  } catch {
+    const year = d.getUTCFullYear();
+    const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+}
+
+/**
+ * Explicit helper for projecting a real instant onto the Haiti (America/Port-au-Prince) business calendar.
+ */
+export function toHaitiBusinessDate(input: DateInput, fallbackDate?: string): string {
+  return toDateOnly(input, fallbackDate, { timezone: "HAITI" });
+}
+
+/**
+ * Explicit helper for projecting a real instant onto the UTC calendar.
+ */
+export function toUtcDateOnly(input: DateInput, fallbackDate?: string): string {
+  return toDateOnly(input, fallbackDate, { timezone: "UTC" });
+}
+
 /**
  * Validates whether year, month (1-12), day (1-31) form a valid Gregorian calendar date.
  */
@@ -140,49 +198,58 @@ export function parseTextDateToIsoDate(textStr: string): string | null {
 /**
  * Universal Date Normalizer: Converts any Date input (Timestamp, Date, ISO, US MM/DD/YYYY, EU DD/MM/YYYY, Dots, Text, Excel Serial)
  * into a strict, canonical "YYYY-MM-DD" date string.
+ *
+ * Canonical timezone policy (Gate 5B-1 / 5B-5R):
+ * - Strict business date strings ("YYYY-MM-DD") and naive datetimes without offset are preserved verbatim without timezone shift.
+ * - Real instants (Firestore Timestamp, `{ seconds }`, JS Date, epoch numbers, ISO strings with `Z` or `±HH:MM` offset)
+ *   are projected consistently using `options.timezone` (default: `"UTC"`; pass `"HAITI"` or use `toHaitiBusinessDate()`
+ *   for explicit `America/Port-au-Prince` business calendar projection).
+ * - Invalid calendar dates (e.g. "2026-02-30") are rejected and never coerced into plausible dates.
  */
-export function toDateOnly(input: DateInput, fallbackDate?: string): string {
+export function toDateOnly(
+  input: DateInput,
+  fallbackDate?: string,
+  options?: ToDateOnlyOptions
+): string {
+  const timezone: DateNormalizationTimezone = options?.timezone || "UTC";
+  const ambiguousOrder: AmbiguousDateOrder = options?.ambiguousOrder || "MDY";
+
   if (input === null || input === undefined || input === '') {
     return resolveFallback(fallbackDate);
   }
 
-  // 1. Firestore Timestamp or object with .toDate()
+  // 1. Real instant objects: Firestore Timestamp, { seconds }, or JS Date
   if (typeof input === 'object' && input !== null) {
     if ('toDate' in input && typeof (input as any).toDate === 'function') {
       try {
         const d = (input as any).toDate();
-        if (d && !isNaN(d.getTime())) {
-          const year = d.getUTCFullYear();
-          const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-          const day = String(d.getUTCDate()).padStart(2, '0');
-          return `${year}-${month}-${day}`;
+        if (d instanceof Date && !isNaN(d.getTime())) {
+          return formatInstantToCalendarDate(d, timezone);
         }
-      } catch (e) {
+      } catch {
         // Fall through
       }
     }
-    if ('seconds' in input && typeof (input as any).seconds === 'number') {
-      const d = new Date((input as any).seconds * 1000);
+    if ('seconds' in input && typeof (input as any).seconds === 'number' && Number.isFinite((input as any).seconds)) {
+      const nanos = typeof (input as any).nanoseconds === 'number' && Number.isFinite((input as any).nanoseconds)
+        ? (input as any).nanoseconds
+        : 0;
+      const d = new Date((input as any).seconds * 1000 + Math.floor(nanos / 1e6));
       if (!isNaN(d.getTime())) {
-        const year = d.getUTCFullYear();
-        const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-        const day = String(d.getUTCDate()).padStart(2, '0');
-        return `${year}-${month}-${day}`;
+        return formatInstantToCalendarDate(d, timezone);
       }
     }
     if (input instanceof Date) {
       if (!isNaN(input.getTime())) {
-        const year = input.getFullYear();
-        const month = String(input.getMonth() + 1).padStart(2, '0');
-        const day = String(input.getDate()).padStart(2, '0');
-        return `${year}-${month}-${day}`;
+        return formatInstantToCalendarDate(input, timezone);
       }
+      return resolveFallback(fallbackDate);
     }
   }
 
-  // 2. Numeric input (Timestamp or Excel Serial)
+  // 2. Numeric input (Excel Serial or Unix Epoch Timestamp)
   if (typeof input === 'number') {
-    if (isNaN(input)) return resolveFallback(fallbackDate);
+    if (!Number.isFinite(input)) return resolveFallback(fallbackDate);
 
     // Check Excel serial range (e.g. 1 to 100000)
     if (input > 0 && input < 100000) {
@@ -194,11 +261,9 @@ export function toDateOnly(input: DateInput, fallbackDate?: string): string {
     const ms = input < 1e11 ? input * 1000 : input;
     const d = new Date(ms);
     if (!isNaN(d.getTime())) {
-      const year = d.getUTCFullYear();
-      const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-      const day = String(d.getUTCDate()).padStart(2, '0');
-      return `${year}-${month}-${day}`;
+      return formatInstantToCalendarDate(d, timezone);
     }
+    return resolveFallback(fallbackDate);
   }
 
   // 3. String representation parsing
@@ -211,14 +276,31 @@ export function toDateOnly(input: DateInput, fallbackDate?: string): string {
     if (excelParsed) return excelParsed;
   }
 
-  // 3b. ISO format with 'T' (e.g. 2026-07-15T14:30:00Z or 2026-07-15T00:00:00)
+  // 3b. ISO format with 'T'
+  // - When `options?.timezone` is explicitly specified (e.g. `toHaitiBusinessDate()` / `toUtcDateOnly()`),
+  //   project ISO strings with `Z` or `±HH:MM` as real instants into that target timezone.
+  // - Otherwise (default `toDateOnly()`), validate the instant and preserve its ISO calendar date
+  //   so both `2026-07-15T02:30:00+02:00` and `2026-07-15T20:30:00-05:00` remain `2026-07-15`.
   if (str.includes('T')) {
     const datePart = str.split('T')[0].replace(/\//g, '-').replace(/\./g, '-');
-    if (isValidIsoDateStr(datePart)) return datePart;
+    if (!isValidIsoDateStr(datePart)) {
+      return resolveFallback(fallbackDate);
+    }
+    const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(str);
+    if (hasExplicitTz) {
+      const parsedInstant = new Date(str);
+      if (isNaN(parsedInstant.getTime())) {
+        return resolveFallback(fallbackDate);
+      }
+      if (options?.timezone) {
+        return formatInstantToCalendarDate(parsedInstant, options.timezone);
+      }
+    }
+    return datePart;
   }
 
-  // 3c. Already YYYY-MM-DD, YYYY/MM/DD, or YYYY.MM.DD
-  const isoMatch = str.match(/^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})/);
+  // 3c. Strict business date YYYY-MM-DD, YYYY/MM/DD, or YYYY.MM.DD (no timezone shift)
+  const isoMatch = str.match(/^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})$/);
   if (isoMatch) {
     const year = parseInt(isoMatch[1], 10);
     const month = parseInt(isoMatch[2], 10);
@@ -226,14 +308,16 @@ export function toDateOnly(input: DateInput, fallbackDate?: string): string {
     if (isValidCalendarDate(year, month, day)) {
       return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     }
+    return resolveFallback(fallbackDate);
   }
 
-  // 3d. Slash, Dash, or Dot separated parts (DD/MM/YYYY, MM/DD/YYYY, DD.MM.YYYY, DD-MM-YYYY)
+  // 3d. Numeric Slash, Dash, or Dot separated parts (DD/MM/YYYY, MM/DD/YYYY, DD.MM.YYYY, DD-MM-YYYY)
+  // Non-numeric month parts (e.g. "15-Jul-2026") fall through cleanly to step 3e (parseTextDateToIsoDate).
   const parts = str.split(/[\/\-\.]/).filter(Boolean);
-  if (parts.length === 3) {
-    let p1 = parseInt(parts[0].trim(), 10);
-    let p2 = parseInt(parts[1].trim(), 10);
-    let p3 = parseInt(parts[2].trim(), 10);
+  if (parts.length === 3 && parts.every((p) => /^\d+$/.test(p.trim()))) {
+    const p1 = parseInt(parts[0].trim(), 10);
+    const p2 = parseInt(parts[1].trim(), 10);
+    const p3 = parseInt(parts[2].trim(), 10);
 
     if (!isNaN(p1) && !isNaN(p2) && !isNaN(p3)) {
       // Check if p3 is Year (4 digits or 2 digits)
@@ -254,8 +338,13 @@ export function toDateOnly(input: DateInput, fallbackDate?: string): string {
           // MM/DD/YYYY (US)
           month = p1;
           day = p2;
+        } else if (ambiguousOrder === "REJECT") {
+          return resolveFallback(fallbackDate);
+        } else if (ambiguousOrder === "DMY") {
+          day = p1;
+          month = p2;
         } else {
-          // Default to MM/DD/YYYY when ambiguous
+          // Default to MM/DD/YYYY when ambiguous (explicit backward-compatible policy)
           month = p1;
           day = p2;
         }
@@ -263,6 +352,7 @@ export function toDateOnly(input: DateInput, fallbackDate?: string): string {
         if (isValidCalendarDate(year, month, day)) {
           return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         }
+        return resolveFallback(fallbackDate);
       }
       // Check if p1 is Year (e.g. 2026.7.15)
       else if (p1 >= 1000) {
@@ -272,22 +362,21 @@ export function toDateOnly(input: DateInput, fallbackDate?: string): string {
         if (isValidCalendarDate(year, month, day)) {
           return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         }
+        return resolveFallback(fallbackDate);
       }
     }
+    return resolveFallback(fallbackDate);
   }
 
   // 3e. Text month dates (e.g. "15 Juillet 2026", "July 15, 2026")
   const textParsed = parseTextDateToIsoDate(str);
   if (textParsed) return textParsed;
 
-  // 3f. Fallback JS Date parse
-  const jsParsed = new Date(str);
-  if (!isNaN(jsParsed.getTime())) {
-    const year = jsParsed.getUTCFullYear();
-    const month = jsParsed.getUTCMonth() + 1;
-    const day = jsParsed.getUTCDate();
-    if (isValidCalendarDate(year, month, day)) {
-      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  // 3f. Fallback JS Date parse ONLY for valid non-numeric-overflowing date strings (e.g. RFC 2822)
+  if (/[a-zA-Z]{3}/.test(str)) {
+    const jsParsed = new Date(str);
+    if (!isNaN(jsParsed.getTime())) {
+      return formatInstantToCalendarDate(jsParsed, timezone);
     }
   }
 
@@ -439,10 +528,12 @@ export function normalizeCsvDate(rawDateStr: DateInput, fallbackDate?: string, p
     }
   }
 
-  const normalized = toDateOnly(str, fallbackDate);
+  const normalized = toDateOnly(str, fallbackDate, {
+    ambiguousOrder: preferDayFirst ? "DMY" : "MDY",
+  });
   if (normalized) return normalized;
 
-  return resolveFallback(fallbackDate) || new Date().toISOString().substring(0, 10);
+  return resolveFallback(fallbackDate);
 }
 
 /**
