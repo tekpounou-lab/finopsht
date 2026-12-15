@@ -34,7 +34,9 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "ADC_INITIALIZATION_FAILED" ||
     code === "FIRESTORE_DATABASE_ID_REQUIRED" ||
     code === "NETWORK_UNAVAILABLE" ||
-    code === "ATTENDANCE_PERSISTENCE_FAILED"
+    code === "ATTENDANCE_PERSISTENCE_FAILED" ||
+    code === "BADGE_HMAC_SECRET_MISSING" ||
+    code === "BADGE_HMAC_SECRET_INVALID"
   ) {
     return 503;
   }

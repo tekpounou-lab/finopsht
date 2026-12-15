@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { BadgeAdminService } from "../../../domains/staff/services/BadgeAdminService";
+import { BadgeAdminService, computeBadgeHmacSignature } from "../../../domains/staff/services/BadgeAdminService";
 import { BadgeRepository } from "../../../repositories/BadgeRepository";
 import { verifyScannedBadgeSecurity } from "../../../domains/attendance/clientActorResolver";
 import { ServerAttendanceService } from "../../../domains/attendance/ServerAttendanceService";
@@ -135,6 +135,7 @@ const defaultSeed = {
 describe("BADGE-01..05 — Employee Badge Lifecycle & Scanner Compatibility", () => {
   beforeAll(() => {
     process.env.FORENSIC_HMAC_SECRET_V2 = "test-secret-key-for-hmac-v2-at-least-32-chars";
+    process.env.BADGE_HMAC_SECRET = "a3f5c9e1b2d40618293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f91";
   });
 
   beforeEach(() => {
@@ -257,9 +258,25 @@ describe("BADGE-01..05 — Employee Badge Lifecycle & Scanner Compatibility", ()
 
     // 5. Expired badge is rejected
     const expiredId = "bdg_expired";
+    const expiredSignature = computeBadgeHmacSignature({
+      badgeId: expiredId,
+      employeeId: badge.employeeId,
+      businessId: badge.business_id,
+      branchId: String(badge.branchId || "BRANCH_DEFAULT"),
+      role: String(badge.role || "EMPLOYEE"),
+      nonce: String((badge as any).nonce),
+      issuedAt: badge.issuedAt
+    });
+    const expiredQrPayload = JSON.stringify({
+      ...parsed,
+      badge_id: expiredId,
+      signature: expiredSignature
+    });
     store.set(`employee_badges/${expiredId}`, {
       ...badge,
       id: expiredId,
+      signature: expiredSignature,
+      qrPayload: expiredQrPayload,
       status: "ACTIVE",
       expiresAt: "2020-01-01T00:00:00.000Z"
     });
@@ -267,8 +284,8 @@ describe("BADGE-01..05 — Employee Badge Lifecycle & Scanner Compatibility", ()
       ServerAttendanceService.verifyBadgeIfProvided(adminDb, "biz-1", "emp-1", {
         method: "QR",
         badgeId: expiredId,
-        qrSignature: badge.signature,
-        badgePayload: badge.qrPayload
+        qrSignature: expiredSignature,
+        badgePayload: expiredQrPayload
       })
     ).rejects.toMatchObject({ code: "BADGE_EXPIRED" });
   });

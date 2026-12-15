@@ -10,27 +10,56 @@ import fs from "fs";
 import path from "path";
 
 const HAS_EMULATOR = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const PROJECT_ID = "finops-gate12-rules-test";
+
+function resolveEmulatorEndpoint(): { host: string; port: number } {
+  const raw = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8088").trim();
+  const lastColon = raw.lastIndexOf(":");
+  if (lastColon <= 0) {
+    return { host: "127.0.0.1", port: 8088 };
+  }
+  const host = raw.slice(0, lastColon) || "127.0.0.1";
+  const parsedPort = Number.parseInt(raw.slice(lastColon + 1), 10);
+  return {
+    host,
+    port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 8088,
+  };
+}
 
 /**
  * Gate 12 — Live Firestore Rules Runtime Verification Suite (@firebase/rules-unit-testing).
  * Execute with:
- *   firebase emulators:exec --only firestore "npx vitest run src/tests/unit/security/Gate12FirestoreRulesEmulator.test.ts"
+ *   firebase emulators:exec --only firestore --project finops-gate12-rules-test "npx vitest run src/tests/unit/security/Gate12FirestoreRulesEmulator.test.ts"
  * Skipped automatically when FIRESTORE_EMULATOR_HOST is not set (e.g. environments without Java runtime).
  */
 describe.skipIf(!HAS_EMULATOR)("Gate 12 — Firestore Rules Runtime Emulator Verification", () => {
   let testEnv: RulesTestEnvironment;
 
   beforeAll(async () => {
-    const rules = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
+    const rulesPath = path.resolve(process.cwd(), "firestore.rules");
+    if (!fs.existsSync(rulesPath)) {
+      throw new Error(`firestore.rules not found at ${rulesPath}`);
+    }
+    const rules = fs.readFileSync(rulesPath, "utf8");
+    const { host, port } = resolveEmulatorEndpoint();
+    console.info(
+      `[Gate12FirestoreRulesEmulator] Initializing RulesTestEnvironment (projectId=${PROJECT_ID}, host=${host}, port=${port}, rulesBytes=${rules.length})`
+    );
     testEnv = await initializeTestEnvironment({
-      projectId: "finops-gate12-rules-test",
-      firestore: { rules }
+      projectId: PROJECT_ID,
+      firestore: {
+        host,
+        port,
+        rules,
+      },
     });
-  });
+  }, 45_000);
 
   afterAll(async () => {
-    await testEnv?.cleanup();
-  });
+    if (testEnv) {
+      await testEnv.cleanup();
+    }
+  }, 20_000);
 
   beforeEach(async () => {
     await testEnv.clearFirestore();
@@ -41,6 +70,7 @@ describe.skipIf(!HAS_EMULATOR)("Gate 12 — Firestore Rules Runtime Emulator Ver
         role: "EMPLOYEE",
         business_id: "biz_a",
         branch_id: "br_1",
+        employeeId: "emp1",
         email: "emp1@biz-a.test"
       });
       await setDoc(doc(db, "users/uid_emp2"), {
@@ -48,6 +78,7 @@ describe.skipIf(!HAS_EMULATOR)("Gate 12 — Firestore Rules Runtime Emulator Ver
         role: "EMPLOYEE",
         business_id: "biz_a",
         branch_id: "br_2",
+        employeeId: "emp2",
         email: "emp2@biz-a.test"
       });
       await setDoc(doc(db, "users/uid_mgr1"), {

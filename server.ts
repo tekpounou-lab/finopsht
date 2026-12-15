@@ -2770,7 +2770,9 @@ export async function createApp() {
       code === "FORENSIC_SECRET_MISSING" ||
       code === "FORENSIC_SECRET_TOO_SHORT" ||
       code === "FORENSIC_CRYPTO_UNAVAILABLE" ||
-      code === "FORENSIC_SIGNING_FAILED"
+      code === "FORENSIC_SIGNING_FAILED" ||
+      code === "BADGE_HMAC_SECRET_MISSING" ||
+      code === "BADGE_HMAC_SECRET_INVALID"
     ) {
       return 503;
     }

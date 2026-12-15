@@ -254,6 +254,7 @@ describe("FINOPS Production Fix — QR Badge Lifecycle & POST /api/attendance/ch
 
   beforeAll(async () => {
     process.env.FORENSIC_HMAC_SECRET_V2 = "test-secret-key-for-hmac-v2-at-least-32-chars";
+    process.env.BADGE_HMAC_SECRET = "b4e6d0f2c3a51729304b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9203";
     const app = express();
     app.use(express.json());
     app.use("/api/attendance", attendanceRouter);

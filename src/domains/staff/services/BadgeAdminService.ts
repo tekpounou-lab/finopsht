@@ -45,20 +45,81 @@ export function computeQrPayloadHash(qrPayload: string): string {
   return crypto.createHash("sha256").update(qrPayload.trim(), "utf8").digest("hex");
 }
 
-let EPHEMERAL_BADGE_HMAC_SECRET: string | null = null;
+const MIN_BADGE_HMAC_SECRET_BYTES = 32;
+const MIN_BADGE_HMAC_HEX_CHARS = 64;
+const MIN_BADGE_HMAC_DISTINCT_CHARS = 8;
+const BADGE_NONCE_PATTERN = /^[0-9a-f]{32,64}$/i;
+const PLACEHOLDER_SECRET_PATTERN =
+  /^(changeme|placeholder|replace[_-]?me|default[_-]?secret|your[_-]?secret|dummy|example)/i;
 
-export function getBadgeHmacSecret(): string {
-  const configured =
-    process.env.BADGE_HMAC_SECRET ||
-    process.env.SESSION_SECRET ||
-    process.env.CSRF_SECRET;
-  if (configured && configured.trim().length >= 16) {
-    return configured.trim();
+/**
+ * Resolves and validates the dedicated server-side BADGE_HMAC_SECRET.
+ *
+ * Security policy (Gate 13B):
+ * - Dedicated variable only: NEVER falls back to SESSION_SECRET, CSRF_SECRET, or FORENSIC_HMAC_SECRET_V2.
+ * - Fail-closed: NEVER generates an ephemeral in-memory secret.
+ * - Cryptographic format: UTF-8 string passed directly to crypto.createHmac("sha256", secret).
+ * - Entropy floor: at least 32 bytes of real cryptographic entropy
+ *   (>= 32 UTF-8 bytes, >= 64 chars if pure hex, >= 32 decoded bytes if padded base64,
+ *    >= 8 distinct characters, no whitespace, no placeholder patterns).
+ * - Never logs or exposes any secret value in error messages.
+ */
+export function getBadgeHmacSecret(
+  env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {}
+): string {
+  const raw = typeof env.BADGE_HMAC_SECRET === "string" ? env.BADGE_HMAC_SECRET.trim() : "";
+
+  if (!raw) {
+    throw new FinopsException(
+      "BADGE_HMAC_SECRET_MISSING",
+      "Configuration de sécurité badge manquante : BADGE_HMAC_SECRET requis côté serveur."
+    );
   }
-  if (!EPHEMERAL_BADGE_HMAC_SECRET) {
-    EPHEMERAL_BADGE_HMAC_SECRET = crypto.randomBytes(32).toString("hex");
+
+  if (/\s/.test(raw) || PLACEHOLDER_SECRET_PATTERN.test(raw)) {
+    throw new FinopsException(
+      "BADGE_HMAC_SECRET_INVALID",
+      "Configuration de sécurité badge invalide : BADGE_HMAC_SECRET ne respecte pas les exigences cryptographiques."
+    );
   }
-  return EPHEMERAL_BADGE_HMAC_SECRET;
+
+  const utf8Bytes = Buffer.byteLength(raw, "utf8");
+  if (utf8Bytes < MIN_BADGE_HMAC_SECRET_BYTES) {
+    throw new FinopsException(
+      "BADGE_HMAC_SECRET_INVALID",
+      "Configuration de sécurité badge invalide : BADGE_HMAC_SECRET doit contenir au moins 32 octets d'entropie."
+    );
+  }
+
+  if (/^[0-9a-fA-F]+$/.test(raw) && raw.length < MIN_BADGE_HMAC_HEX_CHARS) {
+    throw new FinopsException(
+      "BADGE_HMAC_SECRET_INVALID",
+      "Configuration de sécurité badge invalide : une clé hexadécimale BADGE_HMAC_SECRET doit contenir au moins 64 caractères (32 octets)."
+    );
+  }
+
+  if (/^[A-Za-z0-9+/]+={1,2}$/.test(raw)) {
+    const decodedLen = Buffer.from(raw, "base64").length;
+    if (decodedLen < MIN_BADGE_HMAC_SECRET_BYTES) {
+      throw new FinopsException(
+        "BADGE_HMAC_SECRET_INVALID",
+        "Configuration de sécurité badge invalide : une clé Base64 BADGE_HMAC_SECRET doit décoder au moins 32 octets."
+      );
+    }
+  }
+
+  if (new Set(raw).size < MIN_BADGE_HMAC_DISTINCT_CHARS) {
+    throw new FinopsException(
+      "BADGE_HMAC_SECRET_INVALID",
+      "Configuration de sécurité badge invalide : entropie insuffisante pour BADGE_HMAC_SECRET."
+    );
+  }
+
+  return raw;
+}
+
+export function isValidBadgeNonce(nonce: unknown): boolean {
+  return typeof nonce === "string" && BADGE_NONCE_PATTERN.test(nonce.trim());
 }
 
 export interface BadgeHmacInput {
@@ -100,29 +161,27 @@ export function verifyBadgeHmacSignature(
   const storedTokenHash = String(badge.tokenHash || "").trim();
   const secVersion = Number(badge.securityVersion || 1);
 
-  if (secVersion >= 2 && badge.nonce && badge.issuedAt) {
+  if (secVersion >= 2) {
+    if (!isValidBadgeNonce(badge.nonce)) {
+      return false;
+    }
+    const issuedAt = typeof badge.issuedAt === "string" ? badge.issuedAt.trim() : "";
+    if (!issuedAt || !Number.isFinite(new Date(issuedAt).getTime())) {
+      return false;
+    }
+
     const expected = computeBadgeHmacSignature({
       badgeId: String(badge.id || badge.badge_id || ""),
       employeeId: String(badge.employeeId || badge.employee_id || ""),
       businessId: extractBusinessId(badge),
       branchId: String(badge.branchId || badge.branch_id || "BRANCH_DEFAULT"),
       role: String(badge.role || "EMPLOYEE"),
-      nonce: String(badge.nonce),
-      issuedAt: String(badge.issuedAt)
+      nonce: String(badge.nonce).trim(),
+      issuedAt
     });
     const a = Buffer.from(trimmed, "utf8");
     const b = Buffer.from(expected, "utf8");
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      return true;
-    }
-    // Also check stored signature in case ephemeral secret rotated across restarts while DB signature matches
-    if (storedSig) {
-      const sBuf = Buffer.from(storedSig, "utf8");
-      if (a.length === sBuf.length && crypto.timingSafeEqual(a, sBuf)) {
-        return true;
-      }
-    }
-    return false;
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
   // Legacy securityVersion 1 compatibility (timing-safe comparison against stored signature/tokenHash)
