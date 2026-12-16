@@ -60,7 +60,10 @@ export const MyActivitySection: React.FC<MyActivitySectionProps> = ({
     : defaultLogsList;
 
   const filteredLogs = logsToDisplay.filter(log => {
-    if (searchQuery && !log.action.toLowerCase().includes(searchQuery.toLowerCase()) && !log.actionDesc.toLowerCase().includes(searchQuery.toLowerCase())) {
+    const q = searchQuery.toLowerCase();
+    const actionStr = String(log.action || "").toLowerCase();
+    const descStr = String(log.actionDesc || "").toLowerCase();
+    if (q && !actionStr.includes(q) && !descStr.includes(q)) {
       return false;
     }
     return true;

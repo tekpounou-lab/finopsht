@@ -291,7 +291,10 @@ export const MyDocumentsSection: React.FC<MyDocumentsSectionProps> = ({
       if (selectedCategory === "ATTESTATION" && !["EMPLOYMENT_CERTIFICATE", "SERVICE_RECORD", "SALARY_CERTIFICATE"].includes(doc.documentType)) return false;
       if (selectedCategory === "POLICY" && !["POLICY_ACCEPTANCE", "CNSS_DOCUMENT", "TAX_DOCUMENT"].includes(doc.documentType)) return false;
     }
-    if (searchQuery && !doc.title.toLowerCase().includes(searchQuery.toLowerCase()) && !doc.reference.toLowerCase().includes(searchQuery.toLowerCase())) {
+    const q = searchQuery.toLowerCase();
+    const titleStr = String(doc.title || "").toLowerCase();
+    const refStr = String(doc.reference || "").toLowerCase();
+    if (q && !titleStr.includes(q) && !refStr.includes(q)) {
       return false;
     }
     return true;

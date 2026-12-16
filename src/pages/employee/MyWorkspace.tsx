@@ -45,9 +45,12 @@ import {
   Users,
   TrendingUp,
   Receipt,
-  X
+  X,
+  AlertTriangle,
+  RefreshCw
 } from "lucide-react";
 
+import { EnterpriseErrorBoundary } from "../../components/ui/ErrorBoundary";
 import { WelcomeBanner } from "./components/WelcomeBanner";
 import { MetricsCards } from "./components/MetricsCards";
 import { InteractiveQrBadge } from "./components/InteractiveQrBadge";
@@ -175,6 +178,8 @@ export function MyWorkspace({
   const [latestBadgeRecord, setLatestBadgeRecord] = useState<EmployeeBadge | undefined>(undefined);
   const [badgeEffectiveStatus, setBadgeEffectiveStatus] = useState<BadgeEffectiveStatus | undefined>(undefined);
   const [isLoadingBadge, setIsLoadingBadge] = useState(false);
+  const [workspaceContextLoading, setWorkspaceContextLoading] = useState(false);
+  const [workspaceContextError, setWorkspaceContextError] = useState<string | null>(null);
 
   const optionalBusinessCtx = useOptionalBusinessContext();
 
@@ -324,6 +329,8 @@ export function MyWorkspace({
       "";
     if (!bizId || bizId === "undefined" || bizId === "null") return;
 
+    setWorkspaceContextLoading(true);
+    setWorkspaceContextError(null);
     try {
       const ctxRes = await safeFetchJson<{
         controls?: EffectiveWorkspaceControls;
@@ -347,8 +354,18 @@ export function MyWorkspace({
       if (Array.isArray(ctxRes?.payrollTaxHistory)) {
         setWorkspaceTaxHistory(ctxRes.payrollTaxHistory);
       }
-    } catch (err) {
-      console.warn("[MyWorkspace] Backend workspace context fetch notice:", err);
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : undefined;
+      const safeMessage =
+        status === 401 || status === 403
+          ? "Accès refusé lors du chargement du contexte Espace Employé. Vérifiez vos permissions ou reconnectez-vous."
+          : "Impossible de charger le contexte opérationnel de votre Espace Employé. Réessayez dans quelques instants.";
+      setWorkspaceContextError(safeMessage);
+      console.warn("[MyWorkspace] Backend workspace context fetch failed", {
+        status: status ?? "NETWORK_OR_UNKNOWN",
+      });
+    } finally {
+      setWorkspaceContextLoading(false);
     }
   }, [resolvedEmployee, identity?.business?.id, optionalBusinessCtx?.currentBusiness?.id]);
 
@@ -386,12 +403,12 @@ export function MyWorkspace({
     return Array.from(map.values());
   }, [attendanceRecords, optimisticAttendance]);
 
-  // Audit Log
+  // Audit Log (sanitized — no PII email/secrets)
   React.useEffect(() => {
     console.debug(
-      `[MyWorkspace] Loading workspace data for employeeId: ${resolvedEmployee.id}, email: ${resolvedEmployee.email}, businessId: ${resolvedEmployee.business_id}, role: ${resolvedEmployee.role}`
+      `[MyWorkspace] Loading workspace data for employeeId: ${resolvedEmployee.id}, businessId: ${resolvedEmployee.business_id}, role: ${resolvedEmployee.role}`
     );
-  }, [resolvedEmployee.id, resolvedEmployee.email, resolvedEmployee.business_id, resolvedEmployee.role]);
+  }, [resolvedEmployee.id, resolvedEmployee.business_id, resolvedEmployee.role]);
 
   // Single Source of Truth Badge Resolution — strictly ACTIVE and non-expired, with explicit status distinction
   const isStrictActiveBadge = (b: any): boolean => {
@@ -715,30 +732,39 @@ export function MyWorkspace({
     [payrollCycles, optionalBusinessCtx?.payrollCycles]
   );
 
-  const empSnapshot = useMemo(() => {
-    const contractsForSnapshot = activeContract
-      ? [activeContract, ...(employeeContracts || []).filter((c) => c.id !== activeContract.id)]
-      : employeeContracts || [];
-    return AnalyticsEngine.generateSnapshot({
-      period: "CUSTOM",
-      customRange: { startDate: evalStartDate, endDate: evalEndDate },
-      employees: [resolvedEmployee],
-      transactions: myTransactions,
-      attendanceLogs: myAttendance,
-      payrollRecords: myPayroll,
-      payrollCycles: effectivePayrollCycles,
-      branches,
-      departments,
-      contracts: contractsForSnapshot,
-      businessId:
-        resolvedEmployee.business_id ||
-        identity?.business?.id ||
-        optionalBusinessCtx?.currentBusiness?.id ||
-        "",
-      language: language as "fr" | "ht" | "en",
-      businessSettings: effectiveSettings,
-      includeNonOperationalForPersonalScorecard: true,
-    });
+  const { snapshot: empSnapshot, error: scorecardError } = useMemo(() => {
+    try {
+      const contractsForSnapshot = activeContract
+        ? [activeContract, ...(employeeContracts || []).filter((c) => c.id !== activeContract.id)]
+        : employeeContracts || [];
+      const snapshot = AnalyticsEngine.generateSnapshot({
+        period: "CUSTOM",
+        customRange: { startDate: evalStartDate, endDate: evalEndDate },
+        employees: [resolvedEmployee],
+        transactions: myTransactions,
+        attendanceLogs: myAttendance,
+        payrollRecords: myPayroll,
+        payrollCycles: effectivePayrollCycles,
+        branches,
+        departments,
+        contracts: contractsForSnapshot,
+        businessId:
+          resolvedEmployee.business_id ||
+          identity?.business?.id ||
+          optionalBusinessCtx?.currentBusiness?.id ||
+          "",
+        language: language as "fr" | "ht" | "en",
+        businessSettings: effectiveSettings,
+        includeNonOperationalForPersonalScorecard: true,
+      });
+      return { snapshot, error: null as string | null };
+    } catch (err: any) {
+      console.error("[MyWorkspace] Scorecard snapshot computation failed:", err?.message || "Unknown error");
+      return {
+        snapshot: null,
+        error: "Le calcul des indicateurs de performance a rencontré une anomalie. Les autres sections restent disponibles.",
+      };
+    }
   }, [
     evalStartDate,
     evalEndDate,
@@ -752,11 +778,12 @@ export function MyWorkspace({
     activeContract,
     employeeContracts,
     identity?.business?.id,
+    optionalBusinessCtx?.currentBusiness?.id,
     language,
     effectiveSettings,
   ]);
 
-  const ssotScorecard = empSnapshot.employeeScorecards[0];
+  const ssotScorecard = empSnapshot?.employeeScorecards?.[0];
 
   // Combine payroll-recorded commissions with live unclosed commissions in evaluated period (zero double-counting)
   const totalCommissionsEarned = useMemo(() => {
@@ -1051,6 +1078,30 @@ export function MyWorkspace({
         </div>
       )}
 
+      {(workspaceContextError || scorecardError) && (
+        <div
+          id="workspace-context-error-banner"
+          role="alert"
+          className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{workspaceContextError || scorecardError}</span>
+          </div>
+          {workspaceContextError && (
+            <button
+              type="button"
+              onClick={() => refreshWorkspaceContext()}
+              disabled={workspaceContextLoading}
+              className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-rose-100 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${workspaceContextLoading ? "animate-spin" : ""}`} />
+              Réessayer
+            </button>
+          )}
+        </div>
+      )}
+
       {/* SECONDARY NAVIGATION TABS - EMPLOYEE WORKSPACE */}
       <div className="flex items-center gap-2 overflow-x-auto pb-6 scrollbar-none relative z-30" id="employee-workspace-nav">
         {navItems.map((item) => {
@@ -1081,6 +1132,11 @@ export function MyWorkspace({
 
       {/* TAB CONTENT AREA */}
       <div className="flex-1 min-h-0 relative">
+        <EnterpriseErrorBoundary
+          key={activeTab}
+          sectionName={`EMPLOYEE_WORKSPACE_${String(activeTab).toUpperCase()}`}
+          onReset={() => refreshWorkspaceContext()}
+        >
         <AnimatePresence mode="wait">
           {activeTab === "dashboard" ? (
             <motion.div
@@ -1424,6 +1480,7 @@ export function MyWorkspace({
             </motion.div>
           )}
         </AnimatePresence>
+        </EnterpriseErrorBoundary>
       </div>
 
       {typeof document !== "undefined" &&

@@ -4,7 +4,7 @@ import { Employee, EmployeeBadge } from "../../../types";
 import { InteractiveQrBadge } from "./InteractiveQrBadge";
 import { QRCodeSVG } from "qrcode.react";
 import { toast } from "sonner";
-import { exportEmployeeBadgePdf } from "../../../lib/generateBadgePdf";
+import { exportEmployeeBadgePdf, exportEmployeeBadgePng } from "../../../lib/generateBadgePdf";
 import { BadgeRepository, type BadgeEffectiveStatus } from "../../../repositories/BadgeRepository";
 import { formatDateOnlyFR } from "../../../domains/attendance/attendanceCalculator";
 
@@ -36,6 +36,7 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
   onRequestLeave,
 }) => {
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isDownloadingPng, setIsDownloadingPng] = useState(false);
   const downloadRef = useRef<HTMLDivElement>(null);
 
   const hasIssuedBadge = Boolean(badge?.qrPayload && badge.qrPayload.trim().length > 0);
@@ -122,6 +123,32 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
     }
   };
 
+  const handleDownloadPng = async () => {
+    if (isDownloadingPng || isDownloading) return;
+    setIsDownloadingPng(true);
+    try {
+      if (!badge?.qrPayload || !badge.qrPayload.trim()) {
+        toast.info(
+          "Aucun badge actif n'a encore été émis pour votre compte. Veuillez contacter votre responsable RH pour activer votre badge."
+        );
+        return;
+      }
+      await exportEmployeeBadgePng({
+        badgeElement: downloadRef.current,
+        employee,
+        badge,
+        branchName,
+        deptName,
+      });
+      toast.success("Badge téléchargé en image PNG haute définition.");
+    } catch (error: any) {
+      console.error("Error generating badge PNG:", error);
+      toast.error(error?.message || "Impossible de générer l'image PNG du badge. Veuillez réessayer.");
+    } finally {
+      setIsDownloadingPng(false);
+    }
+  };
+
   return (
     <div className="space-y-6" id="view-badge-section">
       {/* Hidden badge for PDF generation */}
@@ -190,7 +217,7 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
             <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase" style={{ color: "#64748b" }}>
               <MapPin className="w-3 h-3" style={{ color: "#94a3b8" }} /> {branchName}
             </div>
-            <p className="text-[10px] font-mono tracking-widest" style={{ color: "#94a3b8" }}>ID: {employee.id.toUpperCase()}</p>
+            <p className="text-[10px] font-mono tracking-widest" style={{ color: "#94a3b8" }}>ID: {String(employee?.id || "").toUpperCase()}</p>
           </div>
         </div>
 
@@ -210,7 +237,7 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onRequestLeave && (
             <button
               type="button"
@@ -218,6 +245,17 @@ export const MyBadgeSection: React.FC<MyBadgeSectionProps> = ({
               className="px-4 py-2 bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400/50 text-emerald-400 text-xs font-mono font-bold rounded-xl transition flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-500/5"
             >
               <Calendar className="w-4 h-4" /> Demander un Congé
+            </button>
+          )}
+          {hasIssuedBadge && (
+            <button
+              type="button"
+              onClick={handleDownloadPng}
+              disabled={isDownloadingPng || isDownloading || isLoadingBadge}
+              title="Télécharger votre badge au format image PNG (optimisé mobile)"
+              className="px-4 py-2 bg-slate-900 border border-cyan-500/30 hover:border-cyan-400/60 text-cyan-300 text-xs font-mono font-bold rounded-xl transition flex items-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" /> {isDownloadingPng ? "Génération..." : "Image PNG"}
             </button>
           )}
           <button

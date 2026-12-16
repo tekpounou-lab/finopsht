@@ -32,7 +32,7 @@ import { collection, limit } from "firebase/firestore";
 import { db, auth } from "../../../lib/firebase";
 import { tenantQuery, realtimeManager } from "../../../services/firestore/realtimeManager";
 import { Employee, PayrollRecord } from "../../../types";
-import { useBusinessContext } from "../../../contexts/BusinessContext";
+import { useOptionalBusinessContext } from "../../../contexts/BusinessContext";
 import { TaxPolicyEngine } from "../../../services/payroll/TaxPolicyEngine";
 
 interface MyPayrollSectionProps {
@@ -50,7 +50,8 @@ export const MyPayrollSection: React.FC<MyPayrollSectionProps> = ({
   branchName,
   tw,
 }) => {
-  const { businessSettings } = useBusinessContext();
+  const businessCtx = useOptionalBusinessContext();
+  const businessSettings = businessCtx?.businessSettings;
   const [selectedYear, setSelectedYear] = useState<string>("ALL");
   const [selectedQuarter, setSelectedQuarter] = useState<string>("ALL");
   const [selectedRecord, setSelectedRecord] = useState<PayrollRecord | null>(null);

@@ -194,10 +194,10 @@ export const MyEmploymentSection: React.FC<MyEmploymentSectionProps> = ({
                     <td className="py-3 font-mono uppercase">{employee.contractType || c.contractType}</td>
                     <td className="py-3 font-mono uppercase">{employee.paymentModel || employee.payRegime || c.payRegime}</td>
                     <td className="py-3 font-mono">{(employee.baseSalary ?? employee.salaryBaseHtg ?? c.salaryBaseHtg ?? 0).toLocaleString()} HTG</td>
-                    <td className="py-3 font-mono">{new Date(c.generatedAt).toLocaleDateString("fr-FR")}</td>
+                    <td className="py-3 font-mono">{c.generatedAt ? new Date(c.generatedAt).toLocaleDateString("fr-FR") : "—"}</td>
                     <td className="py-3">
                       <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                        {c.status.toUpperCase()}
+                        {String(c.status || "ACTIF").toUpperCase()}
                       </span>
                     </td>
                     <td className="py-3 text-right">
