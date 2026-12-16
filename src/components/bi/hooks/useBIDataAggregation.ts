@@ -85,6 +85,7 @@ export function useBIDataAggregation({
   const { snapshot, loading, status, contracts: ctxContracts } = useAnalytics();
   const { selectedCurrency, businessSettings, attendanceRules, employeeContracts, payrollCycles, departmentActivities, invoices } = useBusinessContext() as any;
   const [usdToHtgRate, setUsdToHtgRate] = useState<number>(135.0);
+  const [isExchangeRateFallback, setIsExchangeRateFallback] = useState<boolean>(true);
   const [normalizationContext, setNormalizationContext] = useState<NormalizationContext>({});
 
   const normalizationStartDate = useMemo(() => {
@@ -105,10 +106,14 @@ export function useBIDataAggregation({
       if (!currentBusiness?.id) return;
       try {
         const rate = await CurrencyRateRepository.getLatestRate(currentBusiness.id, "USD", "HTG");
-        if (active && rate) {
+        if (active && rate && Number.isFinite(rate) && rate > 0) {
           setUsdToHtgRate(rate);
+          setIsExchangeRateFallback(false);
+        } else if (active) {
+          setIsExchangeRateFallback(true);
         }
       } catch (err) {
+        if (active) setIsExchangeRateFallback(true);
         console.warn("Failed to fetch latest exchange rate:", err);
       }
     };
@@ -1146,7 +1151,7 @@ export function useBIDataAggregation({
       value: convertForChart(value),
     }));
 
-    return entries.length > 0 ? entries : [{ name: "Aucune Dépense", value: 1 }];
+    return entries;
   }, [effectiveSnapshot?.expenseBreakdown, filteredTx, payrollAggregates.totalEmploymentCost, selectedCurrency, usdToHtgRate]);
 
   // Dashboard Chart Data
@@ -1256,46 +1261,65 @@ export function useBIDataAggregation({
       business_id: currentBusiness?.id || "",
     }));
 
-    // Map shifts
-    const shiftInputs = (shifts || []).map((s) => ({
-      id: s.id,
-      employeeId: s.employeeId,
-      departmentId: s.departmentId,
-      branchId: s.branchId,
-      date: s.date,
-      plannedHours: s.plannedHours,
-      status: s.status,
-      void: (s as any).void,
-      business_id: currentBusiness?.id || "",
-    }));
+    // Map shifts with fail-closed branch/department scoping (Gate 17B G17A2-P2-06)
+    const shiftInputs = (shifts || [])
+      .filter((s: any) => {
+        if (selectedBranchId !== "ALL") {
+          const sBranch = s.branchId || s.branch_id;
+          if (!sBranch || sBranch !== selectedBranchId) return false;
+        }
+        if (selectedDeptId !== "ALL") {
+          const sDept = s.departmentId || s.department_id;
+          if (!sDept || sDept !== selectedDeptId) return false;
+        }
+        return true;
+      })
+      .map((s) => ({
+        id: s.id,
+        employeeId: s.employeeId,
+        departmentId: s.departmentId,
+        branchId: s.branchId,
+        date: s.date,
+        plannedHours: s.plannedHours,
+        status: s.status,
+        void: (s as any).void,
+        business_id: currentBusiness?.id || "",
+      }));
+
+    const actualCyclesCount = Array.isArray(payrollCycles) ? payrollCycles.length : 0;
 
     // Historical labor rate certified from phase6c costing if available
     const certifiedLaborRate = phase6cDataset.costing?.analyticalLaborRate?.value
       ? {
           globalRate: phase6cDataset.costing.analyticalLaborRate.value,
-          cyclesCount: 2,
+          cyclesCount: actualCyclesCount,
           currency: selectedCurrency || "HTG",
         }
       : null;
 
     const standardHours = businessSettings?.payrollPolicy?.standardHoursPerCycle ?? null;
     const businessTz = currentBusiness?.settings?.timezone || businessSettings?.timezone || "America/Port-au-Prince";
+    const targetCurr = (selectedCurrency as "HTG" | "USD") || "HTG";
+    const historicalIncomeInTargetCurrency =
+      targetCurr === "USD" && usdToHtgRate > 0
+        ? NormalizedAmountResolver.convertFromHTG(totalRevenue, "USD", usdToHtgRate)
+        : totalRevenue;
 
     return Phase6DForecastingEngine.execute({
       businessId: currentBusiness?.id || "",
       businessTimezone: businessTz,
       horizonStart: startDate,
       horizonEnd: endDate,
-      targetCurrency: (selectedCurrency as "HTG" | "USD") || "HTG",
+      targetCurrency: targetCurr,
       shifts: shiftInputs,
       contracts: contractInputs,
       policy: {
         standardHoursPerCycle: standardHours !== null ? standardHours : undefined,
       },
       historicalRevenue: {
-        totalCertifiedIncome: totalRevenue,
-        currency: selectedCurrency || "HTG",
-        cyclesCount: 2,
+        totalCertifiedIncome: historicalIncomeInTargetCurrency,
+        currency: targetCurr,
+        cyclesCount: actualCyclesCount,
       },
       certifiedHistoricalLaborRate: certifiedLaborRate,
     });
@@ -1304,9 +1328,13 @@ export function useBIDataAggregation({
     currentBusiness?.settings?.timezone,
     businessSettings,
     shifts,
+    payrollCycles,
+    selectedBranchId,
+    selectedDeptId,
     filteredEmployees,
     phase6cDataset,
     totalRevenue,
+    usdToHtgRate,
     startDate,
     endDate,
     selectedCurrency,
@@ -1322,7 +1350,7 @@ export function useBIDataAggregation({
       startDate,
       endDate,
       targetCurrency: (selectedCurrency as "HTG" | "USD") || "HTG",
-      transactions: ledgerTransactions || filteredTx || [],
+      transactions: filteredTx || [],
       payrollRecords: filteredPayrolls || [],
       employees: filteredEmployees || [],
       departments: departments || [],
@@ -1337,7 +1365,6 @@ export function useBIDataAggregation({
     startDate,
     endDate,
     selectedCurrency,
-    ledgerTransactions,
     filteredTx,
     filteredPayrolls,
     filteredEmployees,
@@ -1354,6 +1381,7 @@ export function useBIDataAggregation({
     biSnapshot: effectiveSnapshot,
     snapshot: effectiveSnapshot,
     usdToHtgRate,
+    isExchangeRateFallback,
     isSocialTaxEnabled,
     selectedCurrency,
     formatCurrencyValue,

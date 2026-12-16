@@ -93,12 +93,13 @@ export class FinancialReconciliationEngine {
         category: 'UNPAID_REVENUE',
         sourceModule: 'INVOICE',
         sourceId: 'summary_inv',
-        label: 'Créances clients / Factures émises non encore encaissées',
+        label: 'Écart agrégé non ventilé — Créances clients / Factures émises non encore encaissées',
         cashAmount: 0,
         accrualAmount: variance.revenue,
         variance: variance.revenue,
         currency,
         status: 'PENDING_SETTLEMENT',
+        isUnallocatedResidual: true,
       });
     }
 
@@ -125,12 +126,13 @@ export class FinancialReconciliationEngine {
         category: 'UNPAID_PAYROLL',
         sourceModule: 'PAYROLL',
         sourceId: 'summary_pay',
-        label: 'Masse salariale et charges RH engagées non encore décaissées',
+        label: 'Écart agrégé non ventilé — Masse salariale et charges RH engagées non encore décaissées',
         cashAmount: 0,
         accrualAmount: variance.personnelCost,
         variance: variance.personnelCost,
         currency,
         status: 'PENDING_SETTLEMENT',
+        isUnallocatedResidual: true,
       });
     }
 
@@ -157,12 +159,13 @@ export class FinancialReconciliationEngine {
         category: 'UNPAID_EXPENSE',
         sourceModule: 'LEDGER',
         sourceId: 'summary_exp',
-        label: 'Dépenses d\'exploitation reconnues non encore payées',
+        label: 'Écart agrégé non ventilé — Dépenses d\'exploitation reconnues non encore payées',
         cashAmount: 0,
         accrualAmount: variance.operatingExpenses,
         variance: variance.operatingExpenses,
         currency,
         status: 'PENDING_SETTLEMENT',
+        isUnallocatedResidual: true,
       });
     }
 

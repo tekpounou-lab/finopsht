@@ -35,6 +35,7 @@ export interface SimplifiedMetrics {
   attendanceRate: number | null;
   totalRevenue: number;
   totalExpenses: number;
+  nonPayrollExpenses?: number;
   netProfit: number;
   profitMargin: number;
   netCashFlow?: number;
@@ -66,7 +67,7 @@ export interface BranchMetricBreakdown {
   payroll: number;
   attendanceRate: number | null;
   revenue: number;
-  efficiencyScore: number;
+  efficiencyScore: number | null;
 }
 
 export interface TrendDataPoint {
@@ -124,4 +125,7 @@ export interface RawPerformanceDataSet {
   snapshots: any[];
   branches: any[];
   departments: any[];
+  invoices?: any[];
+  payrollCycles?: any[];
+  contracts?: any[];
 }

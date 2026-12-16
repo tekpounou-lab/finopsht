@@ -38,6 +38,8 @@ export interface ReconciliationItem {
   economicDate?: string;
   settlementDate?: string;
   status: 'PENDING_SETTLEMENT' | 'PARTIALLY_SETTLED' | 'SETTLED' | 'TIMING_LAG';
+  /** True when the line represents an unallocated aggregate variance rather than an itemized voucher */
+  isUnallocatedResidual?: boolean;
 }
 
 export interface FinancialBasisMetrics {

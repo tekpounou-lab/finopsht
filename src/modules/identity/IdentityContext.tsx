@@ -7,7 +7,7 @@ import { realtimeManager } from "../../services/firestore/realtimeManager";
 import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
 import { doc, query, collection, where, limit } from "firebase/firestore";
 import { RuntimeEngine } from "../runtime/RuntimeEngine";
-import { PermissionService } from "../../services/PermissionService";
+import { PermissionService, isTenantAnalyticsReaderRole } from "../../services/PermissionService";
 import { CentralizedCachePurgeManager } from "./CentralizedCachePurgeManager";
 import { SecurityAuditLogger } from "../../services/security/SecurityAuditLogger";
 
@@ -501,29 +501,32 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
     const businessId = identity.business.id;
+    const canSubscribeBusinessSnapshot = isTenantAnalyticsReaderRole(identity?.role);
 
-    const unsubSnap = realtimeManager.subscribe(
-      `business_snapshots:${businessId}`,
-      doc(db, "business_snapshots", businessId),
-      (docSnap) => {
-        if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          console.log(`[FirestoreListener] Business snapshot updated for ${businessId}`);
-          setIdentity(prev => {
-            if (!prev) return null;
-            const updated: IdentitySnapshot = {
-              ...prev,
-              businessSnapshot: { id: docSnap.id, ...data } as any,
-              permissions: data.permissions && data.permissions.length > 0 ? data.permissions : prev.permissions
-            };
-            EnterpriseIdentityOrchestrator.cacheSnapshot(user.uid, updated);
-            return updated;
-          });
-        }
-      },
-      (error) => logFirestoreError(error, OperationType.GET, `business_snapshots/${businessId}`)
-    );
+    const unsubSnap = canSubscribeBusinessSnapshot
+      ? realtimeManager.subscribe(
+          `business_snapshots:${businessId}`,
+          doc(db, "business_snapshots", businessId),
+          (docSnap) => {
+            if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
+            if (docSnap.exists()) {
+              const data = docSnap.data();
+              console.log(`[FirestoreListener] Business snapshot updated for ${businessId}`);
+              setIdentity(prev => {
+                if (!prev) return null;
+                const updated: IdentitySnapshot = {
+                  ...prev,
+                  businessSnapshot: { id: docSnap.id, ...data } as any,
+                  permissions: data.permissions && data.permissions.length > 0 ? data.permissions : prev.permissions
+                };
+                EnterpriseIdentityOrchestrator.cacheSnapshot(user.uid, updated);
+                return updated;
+              });
+            }
+          },
+          (error) => logFirestoreError(error, OperationType.GET, `business_snapshots/${businessId}`)
+        )
+      : () => {};
 
     const unsubDoc = realtimeManager.subscribe(
       `business_doc:${businessId}`,
@@ -554,7 +557,7 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       unsubSnap();
       unsubDoc();
     };
-  }, [user?.uid, identity?.business?.id, stage]);
+  }, [user?.uid, identity?.business?.id, identity?.role, stage]);
 
   // 7. Real-Time Listener: Active Invitations
   useEffect(() => {

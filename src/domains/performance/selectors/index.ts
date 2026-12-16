@@ -42,15 +42,8 @@ export function selectFilteredDataSet(
   const { branchId, departmentId, startDate, endDate, searchQuery, metricType } = filters;
   const filterBusinessId = (filters as any).businessId || (filters as any).business_id;
   const normalizedQuery = normalize(searchQuery);
-
-  console.info(`[PIC] [Selectors] Filtering dataset with:`, {
-    branchId,
-    departmentId,
-    startDate,
-    endDate,
-    metricType,
-    searchQuery: normalizedQuery || "[NONE]",
-  });
+  const resolvedAccountingBasis = (filters.accountingBasis || (filters as any).accountingMode || "CASH") as "CASH" | "ACCRUAL";
+  const isCashBasis = resolvedAccountingBasis === "CASH";
 
   // 1. Filter Employees
   const filteredEmployees = (raw.employees || []).filter((emp) => {
@@ -87,18 +80,17 @@ export function selectFilteredDataSet(
     }
     if (tx.status === "REVERSED" || tx.status === "VOID" || tx.status === "CANCELLED") return false;
 
-    // Branch Filter
+    // Fail-closed Branch Filter (Gate 17B G17A2-P1-04): untagged records excluded when scoped
     if (branchId && branchId !== "ALL") {
       const txBranch = tx.branchId || tx.branch_id || (tx as any).cost_center_id;
-      if (txBranch && txBranch !== branchId) return false;
+      if (!txBranch || txBranch !== branchId) return false;
     }
-    // Department Filter
+    // Fail-closed Department Filter
     if (departmentId && departmentId !== "ALL") {
       const txDept = tx.departmentId || tx.department_id;
-      if (txDept && txDept !== departmentId) return false;
+      if (!txDept || txDept !== departmentId) return false;
     }
     // Date Range Filter
-    const isCashBasis = (filters as any).accountingMode === "CASH";
     const txDate = resolveAnalyticsTxDate(tx, isCashBasis);
     if (!matchesDateFilter(txDate, startDate, endDate)) {
       return false;
@@ -135,18 +127,17 @@ export function selectFilteredDataSet(
       const pBiz = p.business_id || (p as any).businessId;
       if (pBiz && pBiz !== filterBusinessId) return false;
     }
-    // Branch Filter
+    // Fail-closed Branch Filter (Gate 17B G17A2-P1-04)
     if (branchId && branchId !== "ALL") {
       const pBranch = p.branchId || p.branch_id;
-      if (pBranch && pBranch !== branchId) return false;
+      if (!pBranch || pBranch !== branchId) return false;
     }
-    // Department Filter
+    // Fail-closed Department Filter
     if (departmentId && departmentId !== "ALL") {
       const pDept = p.departmentId || p.department_id;
-      if (pDept && pDept !== departmentId) return false;
+      if (!pDept || pDept !== departmentId) return false;
     }
     // Date Filter (cycle, period overlap, or payment date)
-    const isCashBasis = (filters as any).accountingMode === "CASH";
     if (isCashBasis) {
       const pDate = resolveAnalyticsPayrollDate(p, true);
       if (!matchesDateFilter(pDate, startDate, endDate)) {
@@ -181,10 +172,10 @@ export function selectFilteredDataSet(
 
   // 4. Filter Attendance Records
   const filteredAttendance = (raw.attendanceRecords || []).filter((att) => {
-    // Branch Filter
+    // Fail-closed Branch Filter (Gate 17B G17A2-P1-04)
     if (branchId && branchId !== "ALL") {
       const attBranch = att.branchId || att.branch_id;
-      if (attBranch && attBranch !== branchId) return false;
+      if (!attBranch || attBranch !== branchId) return false;
     }
     // Date Filter
     const attDate = resolveAnalyticsAttendanceDate(att);
@@ -197,13 +188,6 @@ export function selectFilteredDataSet(
       if (!employeeIdSet.has(attEmpId)) return false;
     }
     return true;
-  });
-
-  console.info(`[PIC] [Selectors] Filtered results summary:`, {
-    matchedEmployees: filteredEmployees.length,
-    matchedTransactions: filteredTransactions.length,
-    matchedPayrolls: filteredPayrollRecords.length,
-    matchedAttendance: filteredAttendance.length,
   });
 
   return {
@@ -243,11 +227,11 @@ export function selectSimplifiedMetrics(
     }
     if (filters.branchId && filters.branchId !== "ALL") {
       const iBranch = inv.branchId || inv.branch_id || inv.cost_center_id;
-      if (iBranch && iBranch !== filters.branchId) return false;
+      if (!iBranch || iBranch !== filters.branchId) return false;
     }
     if (filters.departmentId && filters.departmentId !== "ALL") {
       const iDept = inv.departmentId || inv.department_id;
-      if (iDept && iDept !== filters.departmentId) return false;
+      if (!iDept || iDept !== filters.departmentId) return false;
     }
     if (filters.metricType && filters.metricType !== "all" && filters.metricType !== "revenue") return false;
     return true;
@@ -261,8 +245,9 @@ export function selectSimplifiedMetrics(
     transactions,
     attendanceLogs: attendanceRecords,
     payrollRecords,
-    payrollCycles: (raw as any).payrollCycles || [],
+    payrollCycles: raw.payrollCycles || [],
     invoices: scopedInvoices,
+    contracts: raw.contracts || [],
     branches,
     departments,
     businessId,
@@ -276,6 +261,7 @@ export function selectSimplifiedMetrics(
   const netProfit = Math.round(snap.profit.currentValue);
   const profitMargin = Math.round(snap.profitMargin);
   const totalPayroll = Math.round(snap.payrollCost.currentValue);
+  const nonPayrollExpenses = Math.max(0, totalExpenses - totalPayroll);
   const activeHeadcount = snap.activeStaff.currentValue ?? (employees.filter((e) => e.status === "ACTIVE" || !e.status).length);
   const attendanceRate = snap.attendanceRate.currentValue;
   const averageHoursWorked = snap.avgHoursWorked.currentValue;
@@ -290,7 +276,8 @@ export function selectSimplifiedMetrics(
     overtimeHoursTotal += (p.overtimeHours150 || 0) + (p.overtimeHours200 || 0);
   });
 
-  const activityRecordsCount = transactions.length + payrollRecords.length + attendanceRecords.length;
+  const activityRecordsCount =
+    transactions.length + payrollRecords.length + attendanceRecords.length + scopedInvoices.length;
   const totalRecordsCount = employees.length + activityRecordsCount;
   const isDataAvailable = activityRecordsCount > 0;
 
@@ -301,6 +288,7 @@ export function selectSimplifiedMetrics(
     attendanceRate,
     totalRevenue,
     totalExpenses,
+    nonPayrollExpenses,
     netProfit,
     profitMargin,
     averageHoursWorked,
@@ -311,7 +299,6 @@ export function selectSimplifiedMetrics(
     incompleteConfigCount: (snap as any).incompleteConfigCount || 0,
   };
 
-  console.info(`[PIC] [Selectors] selectSimplifiedMetrics output (SSOT):`, metrics);
   return metrics;
 }
 
@@ -323,7 +310,6 @@ export function selectExpertMetrics(
   filters: PICFilters,
   normalizationContext?: any
 ): ExpertMetrics {
-  const kpis = selectSimplifiedMetrics(raw, filters, normalizationContext);
   const filtered = selectFilteredDataSet(raw, filters);
   const { employees, transactions, payrollRecords, attendanceRecords, departments: allDepts, branches: allBranches } = filtered;
 
@@ -335,7 +321,7 @@ export function selectExpertMetrics(
     allDepts[0]?.business_id ||
     "";
 
-  const scopedInvoices = ((raw as any).invoices || []).filter((inv: any) => {
+  const scopedInvoices = (raw.invoices || []).filter((inv: any) => {
     const fBiz = (filters as any).businessId || (filters as any).business_id || businessId;
     if (fBiz) {
       const iBiz = inv.businessId || inv.business_id;
@@ -343,17 +329,17 @@ export function selectExpertMetrics(
     }
     if (filters.branchId && filters.branchId !== "ALL") {
       const iBranch = inv.branchId || inv.branch_id || inv.cost_center_id;
-      if (iBranch && iBranch !== filters.branchId) return false;
+      if (!iBranch || iBranch !== filters.branchId) return false;
     }
     if (filters.departmentId && filters.departmentId !== "ALL") {
       const iDept = inv.departmentId || inv.department_id;
-      if (iDept && iDept !== filters.departmentId) return false;
+      if (!iDept || iDept !== filters.departmentId) return false;
     }
     if (filters.metricType && filters.metricType !== "all" && filters.metricType !== "revenue") return false;
     return true;
   });
 
-  // Generate SSOT snapshot via AnalyticsEngine
+  // Single SSOT snapshot via AnalyticsEngine (eliminates duplicate snapshot computation — G17A2-P2-07)
   const snap = AnalyticsEngine.generateSnapshot({
     period: "CUSTOM",
     customRange: { startDate: filters.startDate, endDate: filters.endDate },
@@ -361,16 +347,51 @@ export function selectExpertMetrics(
     transactions,
     attendanceLogs: attendanceRecords,
     payrollRecords,
-    payrollCycles: (raw as any).payrollCycles || [],
+    payrollCycles: raw.payrollCycles || [],
     invoices: scopedInvoices,
     branches: allBranches,
     departments: allDepts,
-    contracts: [],
+    contracts: raw.contracts || [],
     businessId,
     language: "fr",
     accountingMode: filters.accountingBasis || (filters as any).accountingMode || "CASH",
     normalizationContext,
   });
+
+  const totalRevenue = Math.round(snap.revenue.currentValue);
+  const totalExpenses = Math.round(snap.expenses.currentValue);
+  const netProfit = Math.round(snap.profit.currentValue);
+  const profitMargin = Math.round(snap.profitMargin);
+  const totalPayroll = Math.round(snap.payrollCost.currentValue);
+  const nonPayrollExpenses = Math.max(0, totalExpenses - totalPayroll);
+  const activeHeadcount = snap.activeStaff.currentValue ?? (employees.filter((e) => e.status === "ACTIVE" || !e.status).length);
+  const inactiveCount = employees.filter((e) => e.status === "TERMINATED" || e.status === "INACTIVE").length;
+  const turnoverRate = employees.length > 0 ? Math.round((inactiveCount / employees.length) * 100) : 0;
+  let totalCommissions = 0;
+  let overtimeHoursTotal = 0;
+  payrollRecords.forEach((p: any) => {
+    totalCommissions += p.commissionAmount || p.commissionsHTG || (p.commission_cents ? p.commission_cents / 100 : 0) || 0;
+    overtimeHoursTotal += (p.overtimeHours150 || 0) + (p.overtimeHours200 || 0);
+  });
+  const activityRecordsCount =
+    transactions.length + payrollRecords.length + attendanceRecords.length + scopedInvoices.length;
+  const kpis: SimplifiedMetrics = {
+    totalPayroll,
+    activeHeadcount,
+    turnoverRate,
+    attendanceRate: snap.attendanceRate.currentValue,
+    totalRevenue,
+    totalExpenses,
+    nonPayrollExpenses,
+    netProfit,
+    profitMargin,
+    averageHoursWorked: snap.avgHoursWorked.currentValue,
+    overtimeHoursTotal,
+    totalCommissions: Math.round(totalCommissions),
+    isDataAvailable: activityRecordsCount > 0,
+    totalRecordsCount: employees.length + activityRecordsCount,
+    incompleteConfigCount: (snap as any).incompleteConfigCount || 0,
+  };
 
   // 1. Department Breakdown
   const departments: DepartmentMetricBreakdown[] = (snap.departmentPerformance || []).map((d: any) => {
@@ -381,7 +402,7 @@ export function selectExpertMetrics(
       departmentId: d.departmentId || d.id || "gen",
       departmentName: d.departmentName || d.name || "Département",
       headcount: d.employeeCount || 0,
-      payroll: Math.round(d.payrollCost ?? d.payroll ?? d.expenses ?? 0),
+      payroll: Math.round(d.payrollCost ?? d.payroll ?? 0),
       attendanceRate: d.attendanceRate ?? null,
       revenue: Math.round(rev),
       expenses: Math.round(exp),
@@ -396,10 +417,10 @@ export function selectExpertMetrics(
       branchId: b.branchId || b.id || "gen",
       branchName: b.branchName || b.name || "Succursale",
       headcount: b.employeeCount || 0,
-      payroll: Math.round(b.payrollCost ?? b.payroll ?? b.expenses ?? 0),
+      payroll: Math.round(b.payrollCost ?? b.payroll ?? 0),
       attendanceRate: b.attendanceRate ?? null,
       revenue: Math.round(b.revenue || 0),
-      efficiencyScore: b.efficiencyScore || 80,
+      efficiencyScore: typeof b.efficiencyScore === "number" && Number.isFinite(b.efficiencyScore) ? b.efficiencyScore : null,
     };
   });
 

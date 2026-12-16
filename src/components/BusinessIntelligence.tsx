@@ -90,7 +90,8 @@ export default function BusinessIntelligence({
   const authDbEmployee = authState?.dbEmployee || null;
 
   const tbi = biTranslations[language as keyof typeof biTranslations] || biTranslations.fr;
-  const isAuthorized = currentRole === "OWNER" || currentRole === "MANAGER" || (currentRole as string) === "SUPER_ADMIN" || (currentRole as string) === "ADMIN";
+  const normalizedRole = String(currentRole || "").toUpperCase();
+  const isAuthorized = ["OWNER", "MANAGER", "ACCOUNTANT", "AUDITOR", "SUPER_ADMIN", "ADMIN", "DIRECTOR"].includes(normalizedRole);
 
   // State management from custom hook
   const uiState = useBIUIState({
@@ -486,7 +487,11 @@ export default function BusinessIntelligence({
             tbi={tbi}
             cashflowTimeline={dataAgg.cashflowTimeline}
             expenseCategoryChartData={dataAgg.expenseCategoryChartData}
-            totalExpenses={dataAgg.totalExpenses}
+            totalExpenses={
+              dataAgg.selectedCurrency === "USD" && dataAgg.usdToHtgRate > 0
+                ? Number((dataAgg.totalExpenses / dataAgg.usdToHtgRate).toFixed(2))
+                : dataAgg.totalExpenses
+            }
             selectedCurrency={dataAgg.selectedCurrency}
           />
         </React.Fragment>

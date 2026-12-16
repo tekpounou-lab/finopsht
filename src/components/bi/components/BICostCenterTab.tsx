@@ -20,6 +20,12 @@ export const BICostCenterTab: React.FC<BICostCenterTabProps> = ({
   selectedCurrency = "HTG",
 }) => {
   const curr = selectedCurrency || "HTG";
+  const categorySumInSelectedCurrency = (expenseCategoryChartData || []).reduce(
+    (acc, item) => acc + (Number.isFinite(Number(item?.value)) ? Number(item.value) : 0),
+    0
+  );
+  const percentageDenominator =
+    categorySumInSelectedCurrency > 0 ? categorySumInSelectedCurrency : totalExpenses;
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" id="graphs-analytics-panel">
       {/* Cashflow timeline & expense category graph */}
@@ -79,6 +85,12 @@ export const BICostCenterTab: React.FC<BICostCenterTabProps> = ({
 
           {/* Pie Chart element */}
           <div className="w-full h-44 flex items-center justify-center relative font-mono" id="expense-pie">
+            {expenseCategoryChartData.length === 0 ? (
+              <div className="text-center text-xs text-slate-400 px-4" id="expense-pie-empty">
+                Aucune dépense enregistrée sur la période ({curr}).
+              </div>
+            ) : (
+            <>
             <SafeChartContainer height="100%" minHeight={176}>
               <PieChart>
                 <Pie
@@ -98,7 +110,10 @@ export const BICostCenterTab: React.FC<BICostCenterTabProps> = ({
                   content={({ active, payload }) => {
                     if (active && payload && payload.length) {
                       const data = payload[0].payload;
-                      const percentage = totalExpenses > 0 ? ((data.value / totalExpenses) * 100).toFixed(1) : "0";
+                      const percentage =
+                        percentageDenominator > 0
+                          ? ((data.value / percentageDenominator) * 100).toFixed(1)
+                          : "0";
                       return (
                         <div className="bg-slate-950/95 border border-slate-800 p-2.5 rounded-lg shadow-xl font-sans text-[11px] backdrop-blur-md flex flex-col gap-1 min-w-[140px]">
                           <p className="font-extrabold text-slate-200 font-mono border-b border-slate-800 pb-1 mb-1">{data.name}</p>
@@ -122,6 +137,8 @@ export const BICostCenterTab: React.FC<BICostCenterTabProps> = ({
               <span className="text-[10px] text-slate-400 block uppercase font-bold tracking-tight">Dépenses</span>
               <span className="text-xs font-mono font-black text-slate-200">En {curr}</span>
             </div>
+            </>
+            )}
           </div>
 
           {/* Legend indicators */}

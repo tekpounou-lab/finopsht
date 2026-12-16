@@ -218,6 +218,29 @@ export const TENANT_ERP_CAPABILITIES = new Set([
   "transfer.reject"
 ]);
 
+export const TENANT_ANALYTICS_READER_ROLES: ReadonlySet<string> = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "ADMIN",
+  "MANAGER",
+  "OWNER_ADMIN",
+  "ACCOUNTANT",
+  "AUDITOR",
+  "DIRECTOR",
+  "HR_MANAGER",
+  "HR_PAYROLL",
+]);
+
+/**
+ * Canonical client-side mirror of Firestore Rules `isTenantAnalyticsReader(bizId)`.
+ * Single source of truth for gating tenant-wide analytics & business_snapshots access.
+ * Strictly returns false for EMPLOYEE, teller roles, and unknown/empty roles (fail-closed).
+ */
+export function isTenantAnalyticsReaderRole(role?: string | null): boolean {
+  if (!role || typeof role !== "string") return false;
+  return TENANT_ANALYTICS_READER_ROLES.has(role.trim().toUpperCase());
+}
+
 export const DEFAULT_SYSTEM_ROLE_MODULE_MATRIX: Record<string, Record<string, boolean>> = {
   SUPER_ADMIN: {
     platform: true,
@@ -483,7 +506,7 @@ export const DEFAULT_SYSTEM_ROLE_MODULE_MATRIX: Record<string, Record<string, bo
     security: false,
     bi: true,
     personnel: false,
-    performance: false,
+    performance: true,
     organization: false,
     planning: false,
     leave: false,
@@ -515,7 +538,7 @@ export const DEFAULT_SYSTEM_ROLE_MODULE_MATRIX: Record<string, Record<string, bo
     operations: false
   },
   AUDITOR: {
-    accounting: true, ledger: true, bi: true, aicfo: true,
+    accounting: true, ledger: true, bi: true, performance: true, aicfo: true,
     cash_management: true, cash: true, operations: true, documents: true, employeespace: true
   }
 };
@@ -1270,7 +1293,7 @@ class PermissionServiceClass {
     const defaultAllowedRoles: Record<string, string[]> = {
       bi: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "ACCOUNTANT", "AUDITOR"],
       personnel: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "HR_MANAGER"],
-      performance: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "HR_MANAGER"],
+      performance: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "ACCOUNTANT", "AUDITOR", "HR_MANAGER"],
       organization: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER"],
       planning: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "SUPERVISOR", "HEAD_TELLER", "MASTER_HEAD_TELLER", "SENIOR_TELLER", "JUNIOR_TELLER", "TELLER", "TEAM_LEADER", "HR_MANAGER", "EMPLOYEE"],
       leave: ["SUPER_ADMIN", "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "SUPERVISOR", "HEAD_TELLER", "MASTER_HEAD_TELLER", "HR_MANAGER", "TEAM_LEADER", "EMPLOYEE"],

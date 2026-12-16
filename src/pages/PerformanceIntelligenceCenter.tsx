@@ -17,7 +17,7 @@ import { useExecutiveFilters } from "../domains/analytics/context/ExecutiveFilte
 import { OperationalRiskAuditPanel } from "../components/performance/OperationalRiskAuditPanel";
 
 export const PerformanceIntelligenceCenter: React.FC = () => {
-  const { business } = useBusinessContext();
+  const { business, selectedCurrency } = useBusinessContext() as any;
   const { filters: execFilters, setAccountingBasis, setPresentationMode } = useExecutiveFilters();
 
   const isExpertMode = execFilters.presentationMode === "EXPERT";
@@ -41,18 +41,6 @@ export const PerformanceIntelligenceCenter: React.FC = () => {
     branches,
     departments,
   } = usePerformanceData(business?.id);
-
-  // Diagnostic log on filter/mode updates
-  useEffect(() => {
-    console.info(`[PIC] [PerformanceIntelligenceCenter] Rendered state:`, {
-      mode: isExpertMode ? "Expert" : "Simplified",
-      basis: accountingBasis,
-      filters,
-      dataAvailable: simplifiedMetrics.isDataAvailable,
-      totalRecords: simplifiedMetrics.totalRecordsCount,
-      incompleteConfigCount: simplifiedMetrics.incompleteConfigCount || 0,
-    });
-  }, [isExpertMode, accountingBasis, filters, simplifiedMetrics]);
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 sm:px-6 py-6" id="performance-intelligence-center-page">
@@ -119,9 +107,25 @@ export const PerformanceIntelligenceCenter: React.FC = () => {
 
       {/* Error Alert if any */}
       {error && (
-        <div className="bg-rose-950/40 border border-rose-800/80 rounded-2xl p-4 flex items-center gap-3 text-rose-300 text-xs">
-          <AlertCircle className="w-5 h-5 shrink-0" />
-          <span>{error}</span>
+        <div
+          id="pic-error-banner"
+          role="alert"
+          className="bg-rose-950/40 border border-rose-800/80 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-300 text-xs"
+        >
+          <div className="flex items-center gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            id="pic-retry-btn"
+            onClick={refresh}
+            disabled={isLoading}
+            className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-rose-100 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
+            <span>Réessayer</span>
+          </button>
         </div>
       )}
 
@@ -184,7 +188,12 @@ export const PerformanceIntelligenceCenter: React.FC = () => {
           ) : (
             <div className="space-y-4">
               <OperationalRiskAuditPanel alerts={expertMetrics.operationalAuditAlerts} />
-              <PICExpertView metrics={expertMetrics} />
+              <PICExpertView
+                metrics={expertMetrics}
+                filters={filters}
+                currency={selectedCurrency || execFilters?.currency || "HTG"}
+                loadError={error}
+              />
             </div>
           )}
         </div>

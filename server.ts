@@ -3818,13 +3818,19 @@ export async function createApp() {
         ? "SUPER_ADMIN"
         : (req.user!.role || "EMPLOYEE").toUpperCase();
 
+      // Enforce server-authoritative branchId for branch-scoped roles (Gate 17B G17A2-P1-08)
+      const serverBranchId =
+        effectiveRole === "MANAGER"
+          ? ((req.user as any)?.branchId || (req.user as any)?.branch_id || null)
+          : (userContext?.branchId || branch?.id || null);
+
       resolvedUserContext = {
         userId: req.user!.uid,
         userName: req.user!.email || req.user!.uid,
         userEmail: req.user!.email || "",
         role: effectiveRole as any,
         businessId,
-        branchId: userContext?.branchId || branch?.id || null,
+        branchId: serverBranchId,
         departmentId: userContext?.departmentId || null
       };
 
@@ -4173,22 +4179,46 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
         console.info("[AI CFO Service] Activating local deterministic FinancialRatioEngine fallback:", cleanMessage);
       }
       try {
+        // Fail-closed: NEVER serve deterministic fallback if identity or RBAC evaluation did not succeed
+        if (!resolvedUserContext || !evaluation?.allowed) {
+          return res.status(403).json({
+            error: "AI_CFO_ACCESS_DENIED",
+            message: "Analyse AI CFO refusée : contexte d'autorisation non validé."
+          });
+        }
+
         const fallbackPayload = FinancialRatioEngine.calculate(req.body || {}, cleanMessage);
+        if (typeof fallbackPayload?.summary === "string") {
+          fallbackPayload.summary = AICFOResponseFilter.sanitizeResponseText(
+            fallbackPayload.summary,
+            resolvedUserContext
+          );
+        }
+        if (Array.isArray(fallbackPayload?.recommendations)) {
+          fallbackPayload.recommendations = fallbackPayload.recommendations.map((rec: string) =>
+            AICFOResponseFilter.sanitizeResponseText(rec, resolvedUserContext)
+          );
+        }
+
         await AICFOAuditService.logAudit({
-          business_id: resolvedUserContext?.businessId || "biz_demo",
-          user_id: resolvedUserContext?.userId || "usr_current",
-          user_name: resolvedUserContext?.userName || "Opérateur FinOps",
-          role: resolvedUserContext?.role || "OWNER",
-          branch_id: resolvedUserContext?.branchId || null,
-          department_id: resolvedUserContext?.departmentId || null,
+          business_id: resolvedUserContext.businessId,
+          user_id: resolvedUserContext.userId,
+          user_name: resolvedUserContext.userName,
+          role: resolvedUserContext.role,
+          branch_id: resolvedUserContext.branchId,
+          department_id: resolvedUserContext.departmentId,
           question: userQuestion || "",
-          data_accessed: evaluation?.dataAccessed || [],
-          permission_result: evaluation?.permissionResult || "ALLOWED",
+          data_accessed: evaluation.dataAccessed || [],
+          permission_result: evaluation.permissionResult || "ALLOWED",
           ai_response_type: "HEURISTIC_FALLBACK",
-          security_level: evaluation?.securityLevel || "L1_PUBLIC"
+          security_level: evaluation.securityLevel || "L1_PUBLIC"
         }).catch(() => {});
 
-        return res.json(fallbackPayload);
+        return res.json({
+          ...fallbackPayload,
+          degradedMode: true,
+          source: "DETERMINISTIC_FALLBACK",
+        });
       } catch (fatalError: any) {
         console.error("Fatal unhandled error in /api/cfo/analyze:", fatalError);
         return res.status(500).json({

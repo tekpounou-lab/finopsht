@@ -21,33 +21,75 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from "recharts";
-import { ExpertMetrics } from "../../domains/performance/types";
-import { useCashBasisBI } from "../../domains/cash/hooks/useCashBasisBI";
-import { FinancialReconciliationEngine } from "../../domains/cash/reconciliation/FinancialReconciliationEngine";
+import { ExpertMetrics, PICFilters } from "../../domains/performance/types";
+import { useCashBasisBI } from "../../hooks/useCashBasisBI";
+import { FinancialReconciliationEngine, type AccrualBasisInput } from "../../domains/cash/reconciliation/FinancialReconciliationEngine";
 import { FinancialReconciliationBridge } from "../../domains/cash/reconciliation/FinancialReconciliationBridge";
+import type { CashBasisViewModel } from "../../domains/cash/viewmodel/cashViewModel.types";
 
 interface PICExpertViewProps {
   metrics: ExpertMetrics;
+  filters?: PICFilters;
+  currency?: string;
+  loadError?: string | null;
 }
 
-export const PICExpertView: React.FC<PICExpertViewProps> = ({ metrics }) => {
+/**
+ * Pure SSOT reconciliation input builder (Gate 17B G17A2-P0-01 & G17A2-P0-03).
+ * - Zero artificial revenue markup (never multiplies cashIn by 1.15).
+ * - Preserves legitimate 0 values without substituting cash-basis figures.
+ * - Strictly separates payroll from non-payroll operating expenses (zero double-counting).
+ */
+export function buildPICReconciliationInput(
+  metrics: ExpertMetrics | null | undefined,
+  cashVm: CashBasisViewModel | null | undefined
+): AccrualBasisInput | null {
+  if (!cashVm || !metrics?.kpis || !metrics.kpis.isDataAvailable) {
+    return null;
+  }
+
+  const accrualRev = Number.isFinite(metrics.kpis.totalRevenue) ? metrics.kpis.totalRevenue : 0;
+  const accrualPay = Number.isFinite(metrics.kpis.totalPayroll) ? metrics.kpis.totalPayroll : 0;
+  const totalExp = Number.isFinite(metrics.kpis.totalExpenses) ? metrics.kpis.totalExpenses : 0;
+  const accrualOperatingExp =
+    typeof metrics.kpis.nonPayrollExpenses === "number" && Number.isFinite(metrics.kpis.nonPayrollExpenses)
+      ? Math.max(0, metrics.kpis.nonPayrollExpenses)
+      : Math.max(0, totalExp - accrualPay);
+
+  return {
+    revenue: accrualRev,
+    personnelCost: accrualPay,
+    operatingExpenses: accrualOperatingExp,
+    netResult: accrualRev - (accrualPay + accrualOperatingExp),
+  };
+}
+
+export const PICExpertView: React.FC<PICExpertViewProps> = ({
+  metrics,
+  filters,
+  currency = "HTG",
+  loadError = null,
+}) => {
   const [activeTab, setActiveTab] = useState<"departments" | "branches" | "trends" | "matrix" | "rankings" | "reconciliation">("reconciliation");
 
-  const { viewModel: cashVm } = useCashBasisBI();
+  const { viewModel: cashVm, error: cashError } = useCashBasisBI(
+    filters
+      ? {
+          startDate: filters.startDate || undefined,
+          endDate: filters.endDate || undefined,
+          branchId: filters.branchId,
+          departmentId: filters.departmentId,
+          currency,
+        }
+      : { currency }
+  );
 
   const reconciliationData = useMemo(() => {
-    if (!cashVm) return null;
-    const accrualRev = metrics?.kpis?.totalRevenue || cashVm.executive.totalCashIn * 1.15;
-    const accrualPay = metrics?.kpis?.totalPayroll || cashVm.payroll.totalPersonnelCashOut;
-    const accrualExp = metrics?.kpis?.totalExpenses || (cashVm.executive.totalCashOut - cashVm.payroll.totalPersonnelCashOut);
-
-    return FinancialReconciliationEngine.reconcile(cashVm, {
-      revenue: accrualRev,
-      personnelCost: accrualPay,
-      operatingExpenses: accrualExp,
-      netResult: accrualRev - (accrualPay + accrualExp),
-    });
-  }, [cashVm, metrics]);
+    if (loadError || cashError) return null;
+    const accrualInput = buildPICReconciliationInput(metrics, cashVm);
+    if (!cashVm || !accrualInput) return null;
+    return FinancialReconciliationEngine.reconcile(cashVm, accrualInput);
+  }, [cashVm, metrics, loadError, cashError]);
 
   return (
     <div className="space-y-6" id="pic-expert-container">
@@ -139,8 +181,26 @@ export const PICExpertView: React.FC<PICExpertViewProps> = ({ metrics }) => {
       </div>
 
       {/* 0. RECONCILIATION BRIDGE VIEW */}
-      {activeTab === "reconciliation" && reconciliationData && (
-        <FinancialReconciliationBridge reconciliation={reconciliationData} />
+      {activeTab === "reconciliation" && (
+        reconciliationData ? (
+          <FinancialReconciliationBridge reconciliation={reconciliationData} />
+        ) : (
+          <div
+            id="pic-reconciliation-unavailable"
+            className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300 space-y-1.5"
+          >
+            <p className="font-bold text-slate-100">
+              {loadError || cashError
+                ? "Erreur de chargement du Pont de Réconciliation"
+                : "Données insuffisantes pour le Pont de Réconciliation"}
+            </p>
+            <p className="text-slate-400">
+              {loadError ||
+                cashError ||
+                "Aucune donnée comptable ou de trésorerie vérifiée n'est disponible pour la période et le périmètre sélectionnés. Aucun chiffre n'est fabriqué."}
+            </p>
+          </div>
+        )
       )}
 
       {/* 1. DEPARTMENTS VIEW */}

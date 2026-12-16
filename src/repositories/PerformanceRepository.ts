@@ -24,44 +24,54 @@ export class PerformanceRepository {
     console.info(`[PIC] [PerformanceRepository] Fetching performance data for business: ${businessId}`, filterSummary);
 
     try {
-      // 1. Fetch Employees
-      const empQuery = query(
-        collection(db, "employees"),
-        where("business_id", "==", businessId)
-      );
-      const empSnap = await resilientGetDocs(empQuery, `pic_emp_${businessId}`);
-      const employees = empSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const empQuery = query(collection(db, "employees"), where("business_id", "==", businessId));
+      const txQuery = query(collection(db, "ledger_transactions"), where("business_id", "==", businessId));
+      const payrollQuery = query(collection(db, "payroll_records"), where("business_id", "==", businessId));
+      const attendanceQuery = query(collection(db, "attendance_records"), where("business_id", "==", businessId));
+      const logsQuery = query(collection(db, "attendance_logs"), where("business_id", "==", businessId));
+      const branchQuery = query(collection(db, "branches"), where("business_id", "==", businessId));
+      const deptQuery = query(collection(db, "departments"), where("business_id", "==", businessId));
+      const snapQuery = query(collection(db, "analytics_snapshots"), where("business_id", "==", businessId));
+      const invoicesQuery = collection(db, "businesses", businessId, "invoices");
+      const cyclesQuery = query(collection(db, "payroll_cycles"), where("business_id", "==", businessId));
+      const contractsQuery = query(collection(db, "employee_contracts"), where("business_id", "==", businessId));
 
-      // 2. Fetch Ledger Transactions
-      let txQuery = query(
-        collection(db, "ledger_transactions"),
-        where("business_id", "==", businessId)
-      );
-      const txSnap = await resilientGetDocs(txQuery, `pic_tx_${businessId}`);
-      const transactions = txSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-      // 3. Fetch Payroll Records
-      const payrollQuery = query(
-        collection(db, "payroll_records"),
-        where("business_id", "==", businessId)
-      );
-      const payrollSnap = await resilientGetDocs(payrollQuery, `pic_payroll_${businessId}`);
-      const payrollRecords = payrollSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-      // 4. Fetch Attendance Records & Logs (Deduplicated SSOT)
-      const attendanceQuery = query(
-        collection(db, "attendance_records"),
-        where("business_id", "==", businessId)
-      );
-      const logsQuery = query(
-        collection(db, "attendance_logs"),
-        where("business_id", "==", businessId)
-      );
-
-      const [attendanceSnap, logsSnap] = await Promise.all([
-        resilientGetDocs(attendanceQuery, `pic_attendance_${businessId}`).catch(() => ({ docs: [] as any[] })),
-        resilientGetDocs(logsQuery, `pic_logs_${businessId}`).catch(() => ({ docs: [] as any[] })),
+      // Execute independent tenant-scoped queries in parallel; never silently mask permission/network errors as []
+      const [
+        empSnap,
+        txSnap,
+        payrollSnap,
+        attendanceSnap,
+        logsSnap,
+        branchSnap,
+        deptSnap,
+        snapSnap,
+        invoicesSnap,
+        cyclesSnap,
+        contractsSnap,
+      ] = await Promise.all([
+        resilientGetDocs(empQuery, `pic_emp_${businessId}`),
+        resilientGetDocs(txQuery, `pic_tx_${businessId}`),
+        resilientGetDocs(payrollQuery, `pic_payroll_${businessId}`),
+        resilientGetDocs(attendanceQuery, `pic_attendance_${businessId}`),
+        resilientGetDocs(logsQuery, `pic_logs_${businessId}`),
+        resilientGetDocs(branchQuery, `pic_branch_${businessId}`),
+        resilientGetDocs(deptQuery, `pic_dept_${businessId}`),
+        resilientGetDocs(snapQuery, `pic_snap_${businessId}`),
+        resilientGetDocs(invoicesQuery, `pic_invoices_${businessId}`),
+        resilientGetDocs(cyclesQuery, `pic_cycles_${businessId}`),
+        resilientGetDocs(contractsQuery, `pic_contracts_${businessId}`),
       ]);
+
+      const employees = empSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const transactions = txSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const payrollRecords = payrollSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const branches = branchSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const departments = deptSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const snapshots = snapSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const invoices = invoicesSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const payrollCycles = cyclesSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const contracts = contractsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
       const attMap = new Map<string, any>();
       attendanceSnap.docs.forEach((d) => attMap.set(d.id, { id: d.id, ...d.data() }));
@@ -83,42 +93,6 @@ export class PerformanceRepository {
       });
       const attendanceRecords = Array.from(attMap.values());
 
-      // 5. Fetch Branches & Departments
-      const branchQuery = query(
-        collection(db, "branches"),
-        where("business_id", "==", businessId)
-      );
-      const branchSnap = await resilientGetDocs(branchQuery, `pic_branch_${businessId}`);
-      const branches = branchSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-      const deptQuery = query(
-        collection(db, "departments"),
-        where("business_id", "==", businessId)
-      );
-      const deptSnap = await resilientGetDocs(deptQuery, `pic_dept_${businessId}`);
-      const departments = deptSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-      // 6. Fetch Snapshots
-      const snapQuery = query(
-        collection(db, "analytics_snapshots"),
-        where("business_id", "==", businessId)
-      );
-      const snapSnap = await resilientGetDocs(snapQuery, `pic_snap_${businessId}`);
-      const snapshots = snapSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-
-      console.info(
-        `[PIC] [PerformanceRepository] Successfully fetched data for business ${businessId}:`,
-        {
-          employeesCount: employees.length,
-          transactionsCount: transactions.length,
-          payrollRecordsCount: payrollRecords.length,
-          attendanceRecordsCount: attendanceRecords.length,
-          branchesCount: branches.length,
-          departmentsCount: departments.length,
-          snapshotsCount: snapshots.length,
-        }
-      );
-
       return {
         employees,
         transactions,
@@ -127,6 +101,9 @@ export class PerformanceRepository {
         branches,
         departments,
         snapshots,
+        invoices,
+        payrollCycles,
+        contracts,
       };
     } catch (error) {
       console.error(`[PIC] [PerformanceRepository] Error fetching performance dataset:`, error);

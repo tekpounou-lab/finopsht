@@ -16,6 +16,8 @@ import {
 } from "../domains/performance/selectors";
 import { useBusinessContext } from "../contexts/BusinessContext";
 import { useExecutiveFilters } from "../domains/analytics/context/ExecutiveFilterContext";
+import { useOptionalAuth } from "./useAuth";
+import { resolveScopedBranchId } from "../components/bi/hooks/useBIUIState";
 
 /**
  * Calculates start and end dates from a standard period preset
@@ -60,18 +62,41 @@ export function calculateDateRangeForPeriod(period: PICPeriod): { startDate: str
 }
 
 export function usePerformanceData(businessIdProp?: string) {
-  const { business, branches: ctxBranches, departments: ctxDepartments, employees: ctxEmployees, ledgerTransactions: ctxTxs, payrollRecords: ctxPayrolls, attendanceRecords: ctxAtt } = useBusinessContext();
+  const {
+    business,
+    branches: ctxBranches,
+    departments: ctxDepartments,
+    employees: ctxEmployees,
+    ledgerTransactions: ctxTxs,
+    payrollRecords: ctxPayrolls,
+    attendanceRecords: ctxAtt,
+    invoices: ctxInvoices = [],
+    payrollCycles: ctxPayrollCycles = [],
+    employeeContracts: ctxContracts = [],
+    currentBranch: ctxCurrentBranch = null,
+  } = useBusinessContext() as any;
+  const authState = useOptionalAuth();
+  const currentRole = (authState?.identity?.role || authState?.dbUser?.role || authState?.dbEmployee?.role) as any;
+  const assignedBranchId =
+    (authState?.dbEmployee as any)?.branch_id ||
+    (authState?.dbEmployee as any)?.branchId ||
+    (authState?.dbUser as any)?.branch_id ||
+    (authState?.dbUser as any)?.branchId ||
+    ctxCurrentBranch?.id ||
+    null;
+  const effectiveCurrentBranch = assignedBranchId ? { id: assignedBranchId } : ctxCurrentBranch;
+  const scopedInitialBranchId = resolveScopedBranchId("ALL", currentRole, effectiveCurrentBranch);
   const businessId = businessIdProp || business?.id;
 
   // Default date range (30 days)
   const defaultDates = useMemo(() => calculateDateRangeForPeriod("30d"), []);
 
-  // Unified Filter State
+  // Unified Filter State (fail-closed MANAGER branch scoping)
   const [filters, setFilters] = useState<PICFilters>({
     period: "30d",
     startDate: defaultDates.startDate,
     endDate: defaultDates.endDate,
-    branchId: "ALL",
+    branchId: scopedInitialBranchId,
     departmentId: "ALL",
     metricType: "all",
     searchQuery: "",
@@ -180,9 +205,9 @@ export function usePerformanceData(businessIdProp?: string) {
   }, []);
 
   const setBranchId = useCallback((branchId: string) => {
-    console.info(`[PIC] [usePerformanceData] Updating branchId filter: ${branchId}`);
-    setFilters((prev) => ({ ...prev, branchId }));
-  }, []);
+    const enforcedBranch = resolveScopedBranchId(branchId, currentRole, effectiveCurrentBranch);
+    setFilters((prev) => ({ ...prev, branchId: enforcedBranch }));
+  }, [currentRole, effectiveCurrentBranch]);
 
   const setDepartmentId = useCallback((departmentId: string) => {
     console.info(`[PIC] [usePerformanceData] Updating departmentId filter: ${departmentId}`);
@@ -269,15 +294,12 @@ export function usePerformanceData(businessIdProp?: string) {
             branches: mergeById(fetchedData.branches, ctxBranches),
             departments: mergeById(fetchedData.departments, ctxDepartments),
             snapshots: fetchedData.snapshots || [],
+            invoices: mergeById(fetchedData.invoices || [], ctxInvoices),
+            payrollCycles: mergeById(fetchedData.payrollCycles || [], ctxPayrollCycles),
+            contracts: mergeById(fetchedData.contracts || [], ctxContracts),
           };
 
           setRawDataSet(merged);
-          console.info(`[PIC] [usePerformanceData] Data fetch successful. Total records stored:`, {
-            employees: merged.employees.length,
-            transactions: merged.transactions.length,
-            payrollRecords: merged.payrollRecords.length,
-            attendanceRecords: merged.attendanceRecords.length,
-          });
         }
       } catch (err: any) {
         console.error(`[PIC] [usePerformanceData] Failed to load performance data:`, err);
@@ -341,13 +363,14 @@ export function usePerformanceData(businessIdProp?: string) {
   const effectiveFilters: PICFilters = useMemo(
     () => ({
       ...filters,
+      branchId: resolveScopedBranchId(filters.branchId, currentRole, effectiveCurrentBranch),
       accountingBasis:
         execFilters?.accountingBasis ||
         (execFilters as any)?.accountingMode ||
         filters.accountingBasis ||
         "CASH",
     }),
-    [filters, execFilters?.accountingBasis, (execFilters as any)?.accountingMode]
+    [filters, currentRole, effectiveCurrentBranch, execFilters?.accountingBasis, (execFilters as any)?.accountingMode]
   );
 
   // Pure memoized metrics selection with active filter propagation

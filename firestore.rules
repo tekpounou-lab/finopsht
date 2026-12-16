@@ -305,6 +305,25 @@ service cloud.firestore {
       );
     }
 
+    function isTenantAnalyticsReader(bizId) {
+      let b = bizId;
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          !(b in ['none', '', null]) && (
+            isDocBusinessOwner(b) ||
+            (
+              hasTokenOrProfileTenant(b) &&
+              (
+                request.auth.token.get('role', '').lower() in ['owner', 'admin', 'manager', 'owner_admin', 'accountant', 'auditor', 'director', 'hr_manager', 'hr_payroll'] ||
+                hasProfileRoleIn(['owner', 'admin', 'manager', 'owner_admin', 'accountant', 'auditor', 'director', 'hr_manager', 'hr_payroll'])
+              )
+            )
+          )
+        )
+      );
+    }
+
     function getActorEmployeeId() {
       let tokEmp = request.auth.token.get('employeeId', request.auth.token.get('employee_id', ''));
       return tokEmp != ''
@@ -965,7 +984,7 @@ service cloud.firestore {
     }
 
     match /businesses/{businessId}/metric_snapshots/{id} {
-      allow read: if isTenantScoped(businessId);
+      allow read: if isTenantAnalyticsReader(businessId);
       allow write: if isTenantAdminOrManager(businessId);
     }
 
@@ -988,8 +1007,8 @@ service cloud.firestore {
     }
 
     match /businesses/{businessId}/invoices/{invoiceId} {
-      allow read: if isTenantScoped(businessId);
-      allow create, update: if isTenantScoped(businessId) && isValidAmount(request.resource.data.get('totalAmount', 0));
+      allow read: if isTenantAnalyticsReader(businessId);
+      allow create, update: if isTenantFinanceOrManager(businessId) && isValidAmount(request.resource.data.get('totalAmount', 0));
       allow delete: if isTenantAdminOrManager(businessId);
     }
 
@@ -1060,15 +1079,18 @@ service cloud.firestore {
     }
 
     match /businesses/{businessId}/{subcollection}/{document=**} {
-      allow read: if isTenantScoped(businessId);
-      allow write: if subcollection != 'settings' && 
-                      subcollection != 'features' && 
-                      subcollection != 'subscriptions' && 
-                      subcollection != 'entitlements' && 
-                      subcollection != 'employees' &&
-                      subcollection != 'payroll_cycles' &&
-                      subcollection != 'payrollPolicies' &&
-                      isTenantAdminOrManager(businessId);
+      allow read: if !(subcollection in ['metric_snapshots', 'invoices']) && isTenantScoped(businessId);
+      allow write: if !(subcollection in [
+        'settings',
+        'features',
+        'subscriptions',
+        'entitlements',
+        'employees',
+        'payroll_cycles',
+        'payrollPolicies',
+        'metric_snapshots',
+        'invoices'
+      ]) && isTenantAdminOrManager(businessId);
     }
 
     // === BUSINESS SETTINGS ===
@@ -1579,8 +1601,8 @@ service cloud.firestore {
     }
 
     match /financial_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow create: if isAuthenticated() && (isSuperAdmin() || isTenantFinanceOrManager(getBusinessId(request.resource.data)));
       allow update: if isAuthenticated() && (isSuperAdmin() || (isTenantFinanceOrManager(getBusinessId(resource.data)) && getBusinessId(request.resource.data) == getBusinessId(resource.data)));
       allow delete: if isSuperAdmin();
@@ -1595,8 +1617,8 @@ service cloud.firestore {
     }
 
     match /analytics_processed_transactions/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow create: if isAuthenticated() && (isSuperAdmin() || isTenantFinanceOrManager(getBusinessId(request.resource.data)));
       allow update, delete: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
     }
@@ -1678,8 +1700,8 @@ service cloud.firestore {
 
     // === ANALYTICS SNAPSHOTS ===
     match /analytics_snapshots/{snapId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow create, update: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
       allow delete: if isSuperAdmin();
     }
@@ -2352,10 +2374,10 @@ service cloud.firestore {
     }
 
     match /business_snapshots/{id} {
-      allow read: if isSuperAdmin() || (isAuthenticated() && ((getUserBusinessId() != 'none' && id == getUserBusinessId()) || isTenantScoped(id) || (resource != null && isTenantScoped(getBusinessId(resource.data)))));
+      allow read: if isSuperAdmin() || (isAuthenticated() && (isTenantAnalyticsReader(id) || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data)))));
       allow create, update: if isAuthenticated() && (
         isSuperAdmin() ||
-        isNonAuditorTenantMember(id)
+        isTenantAdminOrManager(id)
       );
       allow delete: if isSuperAdmin();
     }
@@ -2399,36 +2421,53 @@ service cloud.firestore {
     }
 
     match /employee_performance_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (
+        isSuperAdmin() ||
+        (resource != null && (
+          isTenantAnalyticsReader(getBusinessId(resource.data)) ||
+          (isTenantScoped(getBusinessId(resource.data)) && isSelfEmployeeRecord(resource.data))
+        ))
+      );
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        isTenantAnalyticsReader(getBusinessId(resource.data)) ||
+        (isTenantScoped(getBusinessId(resource.data)) && isSelfEmployeeRecord(resource.data))
+      );
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /department_performance_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /branch_performance_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /business_performance_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /employee_attendance_snapshots/{id} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource == null && isPathPrefixedWithActorTenant(id, '') && isTenantScoped(getActorTenantId())) ||
-        (resource != null && isTenantScoped(getBusinessId(resource.data)))
+        (resource == null && isPathPrefixedWithActorTenant(id, '') && isTenantAnalyticsReader(getActorTenantId())) ||
+        (resource != null && (
+          isTenantAnalyticsReader(getBusinessId(resource.data)) ||
+          (isTenantScoped(getBusinessId(resource.data)) && isSelfEmployeeRecord(resource.data))
+        ))
       );
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow list: if isAuthenticated() && (
+        isSuperAdmin() ||
+        isTenantAnalyticsReader(getBusinessId(resource.data)) ||
+        (isTenantScoped(getBusinessId(resource.data)) && isSelfEmployeeRecord(resource.data))
+      );
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
@@ -2554,16 +2593,16 @@ service cloud.firestore {
     match /invoices/{invoiceId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && isTenantScoped(getBusinessId(resource.data)))
+        (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data)))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
-        isTenantScoped(getBusinessId(resource.data))
+        isTenantAnalyticsReader(getBusinessId(resource.data))
       );
       allow create: if isAuthenticated() && (
         isSuperAdmin() ||
         (
-          isTenantScoped(getBusinessId(request.resource.data)) &&
+          isTenantFinanceOrManager(getBusinessId(request.resource.data)) &&
           isValidAmount(request.resource.data.get('totalAmount', 0)) &&
           isValidInvoiceStatus(request.resource.data.get('status', 'DRAFT'))
         )
@@ -2571,7 +2610,8 @@ service cloud.firestore {
       allow update: if isAuthenticated() && (
         isSuperAdmin() ||
         (
-          isTenantScoped(getBusinessId(resource.data)) &&
+          isTenantFinanceOrManager(getBusinessId(resource.data)) &&
+          getBusinessId(request.resource.data) == getBusinessId(resource.data) &&
           isValidAmount(request.resource.data.get('totalAmount', 0)) &&
           isValidInvoiceStatus(request.resource.data.get('status', 'DRAFT'))
         )
@@ -2602,8 +2642,8 @@ service cloud.firestore {
     }
 
     match /analytics_anomalies/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
@@ -2614,39 +2654,39 @@ service cloud.firestore {
     }
 
     match /workforce_performance_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     // === PHASE 7: WORKFORCE INTELLIGENCE, METRICS & BENCHMARKS ===
     match /workforce_productivity_benchmarks/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /labor_economics_metrics/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /shift_labor_efficiency/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /metric_snapshots/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 
     match /financial_metrics/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantAnalyticsReader(getBusinessId(resource.data))));
+      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantAnalyticsReader(getBusinessId(resource.data)));
       allow write: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(request.resource.data)));
     }
 

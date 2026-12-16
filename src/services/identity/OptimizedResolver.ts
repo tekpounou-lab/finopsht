@@ -2,6 +2,7 @@ import { doc, getDoc as firestoreGetDoc, getDocFromCache } from "firebase/firest
 import { db, auth } from "../../lib/firebase";
 import { resilientGetDoc, invalidateResilientDoc, FirestoreNetworkError, isNetworkError } from "../../utils/resilientFirestore";
 import { Business, BusinessSnapshot, UserProfile } from "../../types";
+import { isTenantAnalyticsReaderRole } from "../PermissionService";
 
 export interface ResolvedTenantContext {
   business: Business | null;
@@ -327,8 +328,9 @@ export class OptimizedResolver {
     startTime: number
   ): Promise<ResolvedTenantContext | null> {
     try {
+      const canReadBusinessSnapshot = isTenantAnalyticsReaderRole(role);
       const bizRef = doc(db, "businesses", businessId);
-      const snapRef = doc(db, "business_snapshots", businessId);
+      const snapRef = canReadBusinessSnapshot ? doc(db, "business_snapshots", businessId) : null;
       const settingsRef = doc(db, "business_settings", businessId);
       const subRef = doc(db, "subscriptions", businessId);
       const modernFeatRef = doc(db, "businesses", businessId, "settings", "features");
@@ -336,7 +338,7 @@ export class OptimizedResolver {
 
       const [bizSnap, snapshotSnap, settingsSnap, subSnap, modernFeatSnap, legacyFeatSnap] = await Promise.all([
         getDocFromCache(bizRef).catch(() => null),
-        getDocFromCache(snapRef).catch(() => null),
+        snapRef ? getDocFromCache(snapRef).catch(() => null) : Promise.resolve(null),
         getDocFromCache(settingsRef).catch(() => null),
         getDocFromCache(subRef).catch(() => null),
         getDocFromCache(modernFeatRef).catch(() => null),
@@ -403,8 +405,9 @@ export class OptimizedResolver {
       };
     }
     try {
+      const canReadBusinessSnapshot = isTenantAnalyticsReaderRole(role);
       const bizRef = doc(db, "businesses", businessId);
-      const snapRef = doc(db, "business_snapshots", businessId);
+      const snapRef = canReadBusinessSnapshot ? doc(db, "business_snapshots", businessId) : null;
       const settingsRef = doc(db, "business_settings", businessId);
       const subRef = doc(db, "subscriptions", businessId);
       const modernFeatRef = doc(db, "businesses", businessId, "settings", "features");
@@ -412,7 +415,9 @@ export class OptimizedResolver {
 
       const [bizDoc, snapshotDoc, settingsDoc, subDoc, modernFeatDoc, legacyFeatDoc] = await Promise.all([
         resilientGetDoc(bizRef, { maxRetries: 2, timeoutMs: 2500, throwOnNetworkFailure: false }),
-        resilientGetDoc(snapRef, { maxRetries: 2, timeoutMs: 2500, throwOnNetworkFailure: false }),
+        snapRef
+          ? resilientGetDoc(snapRef, { maxRetries: 2, timeoutMs: 2500, throwOnNetworkFailure: false }).catch(() => null)
+          : Promise.resolve(null),
         resilientGetDoc(settingsRef, { maxRetries: 2, timeoutMs: 2500, throwOnNetworkFailure: false }),
         resilientGetDoc(subRef, { maxRetries: 1, timeoutMs: 2500, throwOnNetworkFailure: false }).catch(() => null),
         resilientGetDoc(modernFeatRef, { maxRetries: 1, timeoutMs: 2500, throwOnNetworkFailure: false }).catch(() => null),
