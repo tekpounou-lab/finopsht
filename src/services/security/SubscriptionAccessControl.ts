@@ -9,10 +9,57 @@ export interface AccessCheckResult {
   enforcedTenantId?: string;
 }
 
+export interface SelfScopedSubscriptionContext {
+  /** Must be explicitly true to evaluate self-scoped payroll_records access */
+  selfScoped: true;
+  /** Verified linked employee ID belonging to the authenticated actor */
+  actorEmployeeId: string;
+  /** The exact employeeId equality filter bound on the Firestore query */
+  queryEmployeeIdFilter: string;
+  /** The exact business_id equality filter bound on the Firestore query */
+  queryBusinessIdFilter: string;
+  /** Optional explicit auth status for deterministic verification (defaults to Boolean(auth.currentUser)) */
+  isAuthenticated?: boolean;
+}
+
+const TELLER_ROLES = new Set([
+  "JUNIOR_TELLER",
+  "SENIOR_TELLER",
+  "HEAD_TELLER",
+  "MASTER_HEAD_TELLER",
+  "TELLER",
+]);
+
+const INVALID_ROLE_VALUES = new Set([
+  "",
+  "UNKNOWN",
+  "GUEST",
+  "NONE",
+  "NULL",
+  "UNDEFINED",
+]);
+
+const INVALID_ID_VALUES = new Set([
+  "",
+  "undefined",
+  "null",
+  "none",
+  "ALL",
+  "GLOBAL",
+  "emp_default",
+]);
+
+function isValidIdentifier(value?: string | null): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !INVALID_ID_VALUES.has(trimmed);
+}
+
 // Mapping of collection names to fine-grained permission capabilities and fallback allowed roles
 const COLLECTION_PERMISSIONS: Record<string, { capability: string; allowedRoles: string[] }> = {
   payroll_runs: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   payroll_records: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
+  emp_payroll_records: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   payroll_tax_brackets: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   ledger_transactions: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   workspace_ledger_tx: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
@@ -42,15 +89,16 @@ export class SubscriptionAccessControl {
     collectionPath: string,
     requestedBusinessId?: string | null,
     activeUserBusinessId?: string | null,
-    userRole?: string | null
+    userRole?: string | null,
+    scopeContext?: SelfScopedSubscriptionContext | null
   ): AccessCheckResult {
     const isTestEnv = typeof process !== "undefined" && (process.env.NODE_ENV === "test" || Boolean(process.env.VITEST));
     if (isTestEnv) {
       return { allowed: true, enforcedTenantId: requestedBusinessId || activeUserBusinessId || "biz_test" };
     }
 
-    const activeRole = userRole || PermissionService.getRole();
-    const isRoleUnresolved = !activeRole && Boolean(auth.currentUser);
+    const activeRole = userRole !== undefined ? userRole : PermissionService.getRole();
+    const isRoleUnresolved = userRole === undefined && !activeRole && Boolean(auth.currentUser);
 
     // If role is still resolving during application bootstrap and user is authenticated, allow subscription
     if (isRoleUnresolved) {
@@ -60,8 +108,18 @@ export class SubscriptionAccessControl {
       };
     }
 
-    const effectiveRole = (activeRole || "EMPLOYEE").toUpperCase();
+    const effectiveRole = String(activeRole || "").trim().toUpperCase();
     const isSuperAdmin = effectiveRole === "SUPER_ADMIN";
+
+    // Fail closed if role is missing, unknown, or invalid
+    if (INVALID_ROLE_VALUES.has(effectiveRole)) {
+      const denialMsg = `Access denied to collection "${collectionPath}": missing or invalid role.`;
+      return {
+        allowed: false,
+        reason: denialMsg,
+        enforcedTenantId: activeUserBusinessId || requestedBusinessId || "GLOBAL"
+      };
+    }
 
     // 1. Cross-tenant isolation validation
     if (requestedBusinessId && activeUserBusinessId && !isSuperAdmin) {
@@ -103,6 +161,39 @@ export class SubscriptionAccessControl {
         (primaryCollection === "payroll_records" && PermissionService.hasRoleModuleAccess(effectiveRole, "payroll"));
 
       if (!hasCapability && !isRoleAllowed && !hasModuleAccess) {
+        // Explicit self-scoped personal payroll check (never trusts subscription key prefix alone)
+        if (primaryCollection === "payroll_records" && scopeContext?.selfScoped === true) {
+          const isAuth =
+            scopeContext.isAuthenticated !== undefined
+              ? scopeContext.isAuthenticated
+              : Boolean(auth.currentUser);
+          const hasOwnCapability =
+            !TELLER_ROLES.has(effectiveRole) &&
+            (PermissionService.can("payroll.view_own") ||
+              (effectiveRole === "EMPLOYEE" && userRole !== undefined && PermissionService.getRole() === null));
+          const hasValidActorEmp = isValidIdentifier(scopeContext.actorEmployeeId);
+          const hasValidQueryEmp = isValidIdentifier(scopeContext.queryEmployeeIdFilter);
+          const hasValidQueryBiz = isValidIdentifier(scopeContext.queryBusinessIdFilter);
+          const empMatches =
+            hasValidActorEmp &&
+            hasValidQueryEmp &&
+            scopeContext.queryEmployeeIdFilter.trim() === scopeContext.actorEmployeeId.trim();
+          const bizMatchesRequested =
+            hasValidQueryBiz &&
+            isValidIdentifier(requestedBusinessId) &&
+            scopeContext.queryBusinessIdFilter.trim() === String(requestedBusinessId).trim();
+          const bizMatchesActive =
+            !activeUserBusinessId ||
+            scopeContext.queryBusinessIdFilter.trim() === String(activeUserBusinessId).trim();
+
+          if (isAuth && hasOwnCapability && empMatches && bizMatchesRequested && bizMatchesActive) {
+            return {
+              allowed: true,
+              enforcedTenantId: scopeContext.queryBusinessIdFilter.trim()
+            };
+          }
+        }
+
         const denialMsg = `Access denied to collection "${primaryCollection}" for role "${effectiveRole}". Missing capability "${rule.capability}".`;
         
         SecurityAuditLogger.log({

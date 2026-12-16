@@ -96,6 +96,7 @@ export const TENANT_ERP_CAPABILITIES = new Set([
   "lock_payroll",
   "validate_payroll",
   "payroll.view",
+  "payroll.view_own",
   "payroll.read",
   "payroll.calculate",
   "payroll.approve",
@@ -772,6 +773,7 @@ class PermissionServiceClass {
         "lock_payroll",
         "validate_payroll",
         "payroll.view",
+        "payroll.view_own",
         "payroll.read",
         "payroll.calculate",
         "payroll.approve",
@@ -977,6 +979,14 @@ class PermissionServiceClass {
         case "payroll.view":
         case "payroll.read":
           result = this.permissions.includes("view_payroll") || this.permissions.includes("manage_payroll") || ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT", "PAYROLL_MANAGER"].includes(this.activeRole || "") || this.hasRoleModuleAccess(this.activeRole || undefined, "payroll");
+          break;
+        case "payroll.view_own":
+          result =
+            this.activeRole === "EMPLOYEE" ||
+            this.permissions.includes("payroll.view_own") ||
+            this.permissions.includes("view_payroll") ||
+            this.permissions.includes("manage_payroll") ||
+            ["SUPER_ADMIN", "OWNER", "OWNER_ADMIN", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT", "HR_PAYROLL", "HR_MANAGER", "PAYROLL_MANAGER", "AUDITOR"].includes(this.activeRole || "");
           break;
         case "payroll.calculate":
           result = this.permissions.includes("manage_payroll");

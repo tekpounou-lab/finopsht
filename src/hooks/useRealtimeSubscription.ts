@@ -15,6 +15,7 @@ import {
 import { onAuthStateChanged, User } from "firebase/auth";
 import { db, auth, isRetriableFirestoreError } from "../lib/firebase";
 import { realtimeManager, tenantQuery } from "../services/firestore/realtimeManager";
+import type { SelfScopedSubscriptionContext } from "../services/security/SubscriptionAccessControl";
 import { CacheInvalidationService, CacheRefreshPayload } from "../services/performance/CacheInvalidationService";
 import { InputSanitizer } from "../services/security/InputSanitizer";
 import { LogSanitizer } from "../services/security/LogSanitizer";
@@ -34,6 +35,10 @@ export interface UseRealtimeSubscriptionOptions {
   businessId?: string;
   deps?: any[];
   keyPrefix?: string;
+  selfScopedPayroll?: {
+    actorEmployeeId: string;
+    expectedBusinessId: string;
+  };
 }
 
 export interface UseRealtimeSubscriptionResult<T> {
@@ -100,7 +105,8 @@ export function useRealtimeSubscription<T = any>(
     enabled = true,
     businessId: explicitBusinessId,
     deps = [],
-    keyPrefix
+    keyPrefix,
+    selfScopedPayroll
   } = options;
 
   const [data, setData] = useState<T[]>([]);
@@ -188,6 +194,8 @@ export function useRealtimeSubscription<T = any>(
     // Build constraints with sanitization
     const constraints: QueryConstraint[] = [];
     let hasExplicitBusinessIdFilter = false;
+    let verifiedQueryBusinessIdFilter = "";
+    let verifiedQueryEmployeeIdFilter = "";
 
     if (filters && filters.length > 0) {
       for (const f of filters) {
@@ -196,6 +204,12 @@ export function useRealtimeSubscription<T = any>(
           if (sanitizedFilter) {
             if (sanitizedFilter.field === "business_id" || sanitizedFilter.field === "businessId") {
               hasExplicitBusinessIdFilter = true;
+              if (sanitizedFilter.operator === "==" && typeof sanitizedFilter.value === "string") {
+                verifiedQueryBusinessIdFilter = sanitizedFilter.value;
+              }
+            }
+            if (sanitizedFilter.field === "employeeId" && sanitizedFilter.operator === "==" && typeof sanitizedFilter.value === "string") {
+              verifiedQueryEmployeeIdFilter = sanitizedFilter.value;
             }
             constraints.push(where(sanitizedFilter.field, sanitizedFilter.operator, sanitizedFilter.value));
           }
@@ -233,6 +247,18 @@ export function useRealtimeSubscription<T = any>(
     logger.debug(`[useRealtimeSubscription] Subscribing to "${LogSanitizer.sanitizeString(subKey)}"`);
     setLoading(true);
     setError(null);
+
+    // Derive explicit self-scoped payroll context from actual Firestore query filters (never from key prefix)
+    const effectiveScopeContext: SelfScopedSubscriptionContext | null =
+      selfScopedPayroll && sanitizedPath === "payroll_records"
+        ? {
+            selfScoped: true,
+            actorEmployeeId: selfScopedPayroll.actorEmployeeId,
+            queryEmployeeIdFilter: verifiedQueryEmployeeIdFilter,
+            queryBusinessIdFilter: verifiedQueryBusinessIdFilter || (resolvedBusinessId && !hasExplicitBusinessIdFilter ? resolvedBusinessId : ""),
+            isAuthenticated: Boolean(auth.currentUser),
+          }
+        : null;
 
     const unsubscribe = realtimeManager.subscribe(
       subKey,
@@ -275,7 +301,8 @@ export function useRealtimeSubscription<T = any>(
           setError(err);
           setLoading(false);
         }
-      }
+      },
+      effectiveScopeContext
     );
 
     return () => {

@@ -33,6 +33,7 @@ import {
 import { tenantQuery, realtimeManager } from "../services/firestore/realtimeManager";
 import { InvoiceRepository } from "../repositories/crm/InvoiceRepository";
 import type { Invoice } from "../types/crm";
+import { logger } from "../services/observability/Logger";
 
 export function useCompensationModels(business_id: string | undefined) {
   const { data } = useRealtimeSubscription<CompensationModelConfig>(
@@ -233,11 +234,32 @@ export function useAttendanceRecords(business_id: string | undefined) {
 export function usePayrollRecords(business_id: string | undefined) {
   const { identity } = useIdentity();
   const canReadAll = canReadAllHrPayrollInTenant(identity?.role);
-  const selfEmpId = identity?.employee?.id || identity?.user_uid;
+  const rawLinkedEmpId = String(
+    identity?.employee?.id ||
+      (identity as any)?.employee_id ||
+      (identity as any)?.employeeId ||
+      ""
+  ).trim();
+  const hasReliableEmployeeLink =
+    rawLinkedEmpId.length > 0 &&
+    rawLinkedEmpId !== "emp_default" &&
+    rawLinkedEmpId !== "undefined" &&
+    rawLinkedEmpId !== "null";
+  const selfEmpId = hasReliableEmployeeLink ? rawLinkedEmpId : "";
+
+  useEffect(() => {
+    if (business_id && !canReadAll && identity?.role === "EMPLOYEE" && !hasReliableEmployeeLink) {
+      logger.warn(
+        "[usePayrollRecords] Fail-closed: authenticated EMPLOYEE has no reliable linked employeeId; payroll_records subscription disabled."
+      );
+    }
+  }, [business_id, canReadAll, identity?.role, hasReliableEmployeeLink]);
+
   const filters: QueryFilter[] = useMemo(() => {
     if (!business_id) return [];
     const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
-    if (!canReadAll && selfEmpId) {
+    if (!canReadAll) {
+      if (!selfEmpId) return [];
       arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
     }
     return arr;
@@ -247,31 +269,35 @@ export function usePayrollRecords(business_id: string | undefined) {
     "payroll_records",
     filters,
     { 
-      enabled: Boolean(business_id && (canReadAll || selfEmpId)), 
+      enabled: Boolean(business_id && (canReadAll || (identity?.role === "EMPLOYEE" && hasReliableEmployeeLink))),
       businessId: business_id,
       limitCount: 500,
-      deps: [identity?.role, selfEmpId]
+      deps: [identity?.role, selfEmpId],
+      selfScopedPayroll:
+        !canReadAll && business_id && selfEmpId
+          ? { actorEmployeeId: selfEmpId, expectedBusinessId: business_id }
+          : undefined,
     }
   );
 
   return useMemo(() => {
     const rawList = (data || []).filter((r) => !(r as any).deleted && (r as any).deleted !== "true");
     
-    // RBAC Scope Check for EMPLOYEE role
+    // RBAC Scope Check for EMPLOYEE role (defense-in-depth alongside Firestore Rules)
     if (identity?.role === "EMPLOYEE") {
-      const empId = identity.employee?.id || identity.user_uid;
+      if (!selfEmpId) return [];
       const userEmail = (identity.employee?.email || identity.email || "").toLowerCase().trim();
       
-      return rawList.filter((r) => 
-        r.employeeId === empId || 
-        r.employee_id === empId || 
-        (r as any).user_uid === empId ||
+      return rawList.filter((r) =>
+        r.employeeId === selfEmpId ||
+        r.employee_id === selfEmpId ||
+        (r as any).user_uid === identity.user_uid ||
         (userEmail && (r as any).employee_email && (r as any).employee_email.toLowerCase().trim() === userEmail)
       );
     }
 
     return rawList;
-  }, [data, identity?.role, identity?.employee?.id, identity?.employee?.email, identity?.user_uid, identity?.email]);
+  }, [data, identity?.role, selfEmpId, identity?.employee?.email, identity?.user_uid, identity?.email]);
 }
 
 export function useEvents(business_id: string | undefined) {

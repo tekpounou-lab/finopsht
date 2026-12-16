@@ -3,7 +3,8 @@ import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../../lib/firebase";
 import { subscriptionRegistry } from "./subscriptionRegistry";
 import { InputSanitizer } from "../security/InputSanitizer";
-import { SubscriptionAccessControl } from "../security/SubscriptionAccessControl";
+import { SubscriptionAccessControl, SelfScopedSubscriptionContext } from "../security/SubscriptionAccessControl";
+import { PermissionService } from "../PermissionService";
 import { LogSanitizer } from "../security/LogSanitizer";
 import { logger } from "../observability/Logger";
 
@@ -50,7 +51,8 @@ export const realtimeManager = {
     key: string,
     queryInstance: Query | DocumentReference,
     onNext: (snapshot: any, changes?: any[]) => void,
-    onError?: (error: any) => void
+    onError?: (error: any) => void,
+    scopeContext?: SelfScopedSubscriptionContext | null
   ): () => void {
     if (!key || key.endsWith(":undefined") || key.endsWith(":null") || key.includes(":undefined:") || key.includes(":null:")) {
       logger.warn(`[realtimeManager] Subscription key is invalid or contains undefined tenant ("${LogSanitizer.sanitizeString(key)}"). Skipping registration.`);
@@ -66,9 +68,16 @@ export const realtimeManager = {
     const keyParts = key.split(":");
     const collectionPath = keyParts[0] || "unknown";
     const requestedBizId = keyParts.length > 1 ? keyParts[1] : null;
+    const activeUserBusinessId = PermissionService.getBusinessId();
 
-    // Evaluate subscription permissions
-    const access = SubscriptionAccessControl.evaluateSubscription(collectionPath, requestedBizId);
+    // Evaluate subscription permissions (with explicit self-scoped context when provided)
+    const access = SubscriptionAccessControl.evaluateSubscription(
+      collectionPath,
+      requestedBizId,
+      activeUserBusinessId,
+      undefined,
+      scopeContext
+    );
     if (!access.allowed) {
       logger.warn(`[realtimeManager] Permission gatekeeper blocked subscription to "${LogSanitizer.sanitizeString(key)}": ${access.reason}`);
       if (onError) {
