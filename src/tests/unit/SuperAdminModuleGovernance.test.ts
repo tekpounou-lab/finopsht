@@ -131,15 +131,38 @@ describe("FINOPS ERP — Super Admin Module & Feature Governance Tests", () => {
     expect(enterpriseFeatures.aiCfo).toBe(true);
   });
 
-  it("5. validates that SubscriptionService.upgradePlan applies plan modules and enforces tenant isolation", async () => {
+  it("5. validates that SubscriptionService.upgradePlan routes through POST /api/subscriptions/select-plan and enforces tenant isolation", async () => {
     PermissionService.init("OWNER", ["all"], {} as any, "STARTER", "ACTIVE", TEST_BIZ_ID);
 
-    // Initial business setup in store
-    docStore.set(`businesses/${TEST_BIZ_ID}`, {
-      id: TEST_BIZ_ID,
-      name: "Acme Corp",
-      plan: "STARTER"
+    // Cross-tenant attempt blocked client-side before network
+    await expect(
+      SubscriptionService.upgradePlan("other_biz_999", "ENTERPRISE", {
+        role: "OWNER",
+        businessId: TEST_BIZ_ID
+      })
+    ).rejects.toThrow(/autre workspace/i);
+
+    // Valid own-tenant request routes cleanly through authoritative server endpoint
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        requiresPayment: true,
+        message: "En attente de paiement",
+        subscription: {
+          business_id: TEST_BIZ_ID,
+          plan: "STARTER",
+          pendingPlanId: "ENTERPRISE",
+          status: "PENDING_PAYMENT",
+          allowedLimits: { maxEmployees: 500, featuresEnabled: ["attendance", "payroll", "hr"] }
+        }
+      })
     });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const { auth } = await import("../../lib/firebase");
+    (auth as any).currentUser = { uid: "uid_owner_test", getIdToken: async () => "mock_id_token" };
 
     const result = await SubscriptionService.upgradePlan(TEST_BIZ_ID, "ENTERPRISE", {
       role: "OWNER",
@@ -147,11 +170,12 @@ describe("FINOPS ERP — Super Admin Module & Feature Governance Tests", () => {
     });
 
     expect(result.success).toBe(true);
-
-    const bizData = docStore.get(`businesses/${TEST_BIZ_ID}`);
-    expect(bizData.plan).toBe("ENTERPRISE");
-
-    const savedFeatures = await FeatureRepository.getWorkspaceFeatures(TEST_BIZ_ID);
-    expect(savedFeatures.payroll).toBe(true);
+    expect(result.requiresPayment).toBe(true);
+    expect(result.subscription.status).toBe("PENDING_PAYMENT");
+    expect(mockFetch).toHaveBeenCalledWith(
+      "/api/subscriptions/select-plan",
+      expect.objectContaining({ method: "POST" })
+    );
+    vi.unstubAllGlobals();
   });
 });

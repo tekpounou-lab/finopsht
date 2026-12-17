@@ -3,7 +3,11 @@ import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "../../lib/firebase";
 import { subscriptionRegistry } from "./subscriptionRegistry";
 import { InputSanitizer } from "../security/InputSanitizer";
-import { SubscriptionAccessControl, SelfScopedSubscriptionContext } from "../security/SubscriptionAccessControl";
+import {
+  SubscriptionAccessControl,
+  SelfScopedSubscriptionContext,
+  SubscriptionAccessContext,
+} from "../security/SubscriptionAccessControl";
 import { PermissionService } from "../PermissionService";
 import { LogSanitizer } from "../security/LogSanitizer";
 import { logger } from "../observability/Logger";
@@ -46,13 +50,65 @@ export function tenantQuery(
  * 3. Sanitization of subscription keys and query parameters.
  * 4. PII-sanitized logging.
  */
+function isExplicitAccessContext(
+  ctx: SelfScopedSubscriptionContext | SubscriptionAccessContext | null | undefined
+): ctx is SubscriptionAccessContext {
+  return Boolean(ctx && typeof ctx === "object" && "scopeType" in ctx && "collectionPath" in ctx);
+}
+
+function deriveLegacyAccessContext(
+  key: string,
+  selfScopedPayroll?: SelfScopedSubscriptionContext | null
+): SubscriptionAccessContext {
+  const keyParts = key.split(":");
+  const first = keyParts[0] || "unknown";
+
+  if (first === "user_preferences" || first === "user_invitations_norm" || first === "user_profile_doc") {
+    return {
+      collectionPath:
+        first === "user_invitations_norm"
+          ? "invitations"
+          : first === "user_profile_doc"
+          ? "users"
+          : "user_preferences",
+      scopeType: "self_uid",
+      ownerUid: keyParts.length > 1 ? keyParts[1] : null,
+    };
+  }
+
+  if (first.startsWith("notif_") && keyParts.length >= 3) {
+    return {
+      collectionPath: keyParts[1] || "notifications",
+      scopeType: "tenant",
+      businessId: keyParts[2] || null,
+    };
+  }
+
+  if (first === "employee_doc" || first === "membership_doc") {
+    // Composite/document keys MUST pass an explicit SubscriptionAccessContext; never treat docId as businessId
+    return {
+      collectionPath: first === "employee_doc" ? "employees" : "memberships",
+      scopeType: "doc_id",
+      documentId: keyParts.length > 1 ? keyParts[1] : null,
+      businessId: null,
+    };
+  }
+
+  return {
+    collectionPath: first,
+    scopeType: "tenant",
+    businessId: keyParts.length > 1 ? keyParts[1] : null,
+    selfScopedPayroll: selfScopedPayroll || null,
+  };
+}
+
 export const realtimeManager = {
   subscribe<T = any>(
     key: string,
     queryInstance: Query | DocumentReference,
     onNext: (snapshot: any, changes?: any[]) => void,
     onError?: (error: any) => void,
-    scopeContext?: SelfScopedSubscriptionContext | null
+    scopeOrAccessContext?: SelfScopedSubscriptionContext | SubscriptionAccessContext | null
   ): () => void {
     if (!key || key.endsWith(":undefined") || key.endsWith(":null") || key.includes(":undefined:") || key.includes(":null:")) {
       logger.warn(`[realtimeManager] Subscription key is invalid or contains undefined tenant ("${LogSanitizer.sanitizeString(key)}"). Skipping registration.`);
@@ -64,19 +120,14 @@ export const realtimeManager = {
       return () => {};
     }
 
-    // Extract collection path from key for RBAC evaluation (e.g. "employees:biz_123" -> collection="employees", biz="biz_123")
-    const keyParts = key.split(":");
-    const collectionPath = keyParts[0] || "unknown";
-    const requestedBizId = keyParts.length > 1 ? keyParts[1] : null;
     const activeUserBusinessId = PermissionService.getBusinessId();
+    const resolvedAccessContext: SubscriptionAccessContext = isExplicitAccessContext(scopeOrAccessContext)
+      ? scopeOrAccessContext
+      : deriveLegacyAccessContext(key, scopeOrAccessContext);
 
-    // Evaluate subscription permissions (with explicit self-scoped context when provided)
-    const access = SubscriptionAccessControl.evaluateSubscription(
-      collectionPath,
-      requestedBizId,
-      activeUserBusinessId,
-      undefined,
-      scopeContext
+    const access = SubscriptionAccessControl.evaluateSubscriptionWithContext(
+      resolvedAccessContext,
+      activeUserBusinessId
     );
     if (!access.allowed) {
       logger.warn(`[realtimeManager] Permission gatekeeper blocked subscription to "${LogSanitizer.sanitizeString(key)}": ${access.reason}`);

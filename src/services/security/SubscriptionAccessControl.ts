@@ -9,6 +9,18 @@ export interface AccessCheckResult {
   enforcedTenantId?: string;
 }
 
+export type SubscriptionScopeType = "tenant" | "self_uid" | "doc_id";
+
+export interface SubscriptionAccessContext {
+  collectionPath: string;
+  scopeType: SubscriptionScopeType;
+  businessId?: string | null;
+  documentId?: string | null;
+  ownerUid?: string | null;
+  actorUid?: string | null;
+  selfScopedPayroll?: SelfScopedSubscriptionContext | null;
+}
+
 export interface SelfScopedSubscriptionContext {
   /** Must be explicitly true to evaluate self-scoped payroll_records access */
   selfScoped: true;
@@ -82,6 +94,151 @@ const COLLECTION_PERMISSIONS: Record<string, { capability: string; allowedRoles:
 
 export class SubscriptionAccessControl {
   /**
+   * Evaluates a typed, explicit subscription access context without guessing tenant IDs from composite keys.
+   */
+  public static evaluateSubscriptionWithContext(
+    context: SubscriptionAccessContext,
+    activeUserBusinessId?: string | null,
+    userRole?: string | null
+  ): AccessCheckResult {
+    const activeRole = userRole !== undefined ? userRole : PermissionService.getRole();
+    const isRoleUnresolved = userRole === undefined && !activeRole && Boolean(auth.currentUser);
+
+    if (isRoleUnresolved) {
+      return {
+        allowed: true,
+        enforcedTenantId: context.businessId || activeUserBusinessId || "GLOBAL"
+      };
+    }
+
+    const effectiveRole = String(activeRole || "").trim().toUpperCase();
+    const isSuperAdmin = effectiveRole === "SUPER_ADMIN";
+
+    if (INVALID_ROLE_VALUES.has(effectiveRole)) {
+      const denialMsg = `Access denied to collection "${context.collectionPath}": missing or invalid role.`;
+      return {
+        allowed: false,
+        reason: denialMsg,
+        enforcedTenantId: activeUserBusinessId || context.businessId || "GLOBAL"
+      };
+    }
+
+    const effectiveActorUid = context.actorUid !== undefined ? context.actorUid : auth.currentUser?.uid || null;
+
+    // 1. Self-UID scoped subscriptions (user_preferences, user_invitations_norm): validate UID, NEVER compare UID to businessId
+    if (context.scopeType === "self_uid") {
+      if (!isValidIdentifier(context.ownerUid)) {
+        return {
+          allowed: false,
+          reason: `Access denied to self-scoped collection "${context.collectionPath}": missing or invalid ownerUid.`,
+          enforcedTenantId: activeUserBusinessId || "GLOBAL"
+        };
+      }
+      if (!isSuperAdmin && (!isValidIdentifier(effectiveActorUid) || context.ownerUid !== effectiveActorUid)) {
+        const violationMsg = `Cross-user self-scoped subscription blocked on "${context.collectionPath}": actor "${LogSanitizer.maskUid(effectiveActorUid)}" attempted accessing UID "${LogSanitizer.maskUid(context.ownerUid)}".`;
+        SecurityAuditLogger.log({
+          eventType: "ISOLATION_VIOLATION_BLOCKED",
+          business_id: activeUserBusinessId || "GLOBAL",
+          collection_name: context.collectionPath,
+          actor_uid: effectiveActorUid,
+          actor_role: effectiveRole,
+          status: "BLOCKED",
+          reason: violationMsg
+        }).catch(() => {});
+        return {
+          allowed: false,
+          reason: violationMsg,
+          enforcedTenantId: activeUserBusinessId || "GLOBAL"
+        };
+      }
+      return {
+        allowed: true,
+        enforcedTenantId: activeUserBusinessId || "GLOBAL"
+      };
+    }
+
+    // 2. Document-ID scoped subscriptions (employee_doc, membership_doc): validate documentId, tenant businessId, and ownerUid separately
+    if (context.scopeType === "doc_id") {
+      if (!isValidIdentifier(context.documentId)) {
+        return {
+          allowed: false,
+          reason: `Access denied to document subscription "${context.collectionPath}": missing or invalid documentId.`,
+          enforcedTenantId: activeUserBusinessId || "GLOBAL"
+        };
+      }
+      if (!isSuperAdmin) {
+        if (!isValidIdentifier(context.businessId) || !isValidIdentifier(activeUserBusinessId)) {
+          return {
+            allowed: false,
+            reason: `Access denied to document subscription "${context.collectionPath}": missing tenant context.`,
+            enforcedTenantId: activeUserBusinessId || "GLOBAL"
+          };
+        }
+        if (context.businessId !== activeUserBusinessId) {
+          const violationMsg = `Cross-tenant document subscription blocked: user in tenant "${LogSanitizer.maskBusinessId(activeUserBusinessId)}" attempted subscribing to tenant "${LogSanitizer.maskBusinessId(context.businessId)}" on "${context.collectionPath}/${LogSanitizer.sanitizeString(String(context.documentId))}".`;
+          SecurityAuditLogger.log({
+            eventType: "ISOLATION_VIOLATION_BLOCKED",
+            business_id: activeUserBusinessId,
+            target_business_id: context.businessId,
+            collection_name: context.collectionPath,
+            actor_uid: effectiveActorUid,
+            actor_role: effectiveRole,
+            status: "BLOCKED",
+            reason: violationMsg
+          }).catch(() => {});
+          return {
+            allowed: false,
+            reason: violationMsg,
+            enforcedTenantId: activeUserBusinessId
+          };
+        }
+        if (context.ownerUid !== undefined && context.ownerUid !== null) {
+          if (!isValidIdentifier(effectiveActorUid) || context.ownerUid !== effectiveActorUid) {
+            const violationMsg = `Cross-user membership/document subscription blocked on "${context.collectionPath}": actor "${LogSanitizer.maskUid(effectiveActorUid)}" attempted accessing UID "${LogSanitizer.maskUid(context.ownerUid)}".`;
+            SecurityAuditLogger.log({
+              eventType: "ISOLATION_VIOLATION_BLOCKED",
+              business_id: activeUserBusinessId,
+              collection_name: context.collectionPath,
+              actor_uid: effectiveActorUid,
+              actor_role: effectiveRole,
+              status: "BLOCKED",
+              reason: violationMsg
+            }).catch(() => {});
+            return {
+              allowed: false,
+              reason: violationMsg,
+              enforcedTenantId: activeUserBusinessId
+            };
+          }
+          if (
+            context.collectionPath === "memberships" &&
+            context.documentId !== `${context.businessId}_${context.ownerUid}`
+          ) {
+            return {
+              allowed: false,
+              reason: `Invalid membership documentId "${LogSanitizer.sanitizeString(String(context.documentId))}" for actor tenant/uid.`,
+              enforcedTenantId: activeUserBusinessId
+            };
+          }
+        }
+      }
+      return {
+        allowed: true,
+        enforcedTenantId: context.businessId || activeUserBusinessId || "GLOBAL"
+      };
+    }
+
+    // 3. Standard tenant-scoped collection subscription
+    return this.evaluateSubscription(
+      context.collectionPath,
+      context.businessId,
+      activeUserBusinessId,
+      userRole,
+      context.selfScopedPayroll
+    );
+  }
+
+  /**
    * Evaluates if the current user has permission to subscribe to a collection
    * and enforces strict multi-tenant isolation.
    */
@@ -92,11 +249,6 @@ export class SubscriptionAccessControl {
     userRole?: string | null,
     scopeContext?: SelfScopedSubscriptionContext | null
   ): AccessCheckResult {
-    const isTestEnv = typeof process !== "undefined" && (process.env.NODE_ENV === "test" || Boolean(process.env.VITEST));
-    if (isTestEnv) {
-      return { allowed: true, enforcedTenantId: requestedBusinessId || activeUserBusinessId || "biz_test" };
-    }
-
     const activeRole = userRole !== undefined ? userRole : PermissionService.getRole();
     const isRoleUnresolved = userRole === undefined && !activeRole && Boolean(auth.currentUser);
 

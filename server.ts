@@ -351,6 +351,7 @@ export async function createApp() {
     allowedHeaders: [
       "Content-Type", 
       "Authorization", 
+      "Idempotency-Key",
       "X-Requested-With", 
       "X-CSRF-Token",
       "X-Client-Session-Id",
@@ -2495,6 +2496,55 @@ export async function createApp() {
     } catch (error: any) {
       console.error("[Subscription Plans API] Error:", error);
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to fetch plans." });
+    }
+  });
+
+  // API endpoint: Select / Assign Subscription Plan (Authoritative Admin SDK SSOT for OWNER & SUPER_ADMIN)
+  app.post("/api/subscriptions/select-plan", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { selectSubscriptionPlanServer } = await import("./src/services/billing/SubscriptionServerService");
+      const adminDb = getAdminFirestore();
+      const user = req.user;
+      if (!user?.uid) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHENTICATED",
+          message: "Authentification requise.",
+        });
+      }
+
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string | undefined) ||
+        req.body?.idempotencyKey;
+
+      const result = await selectSubscriptionPlanServer(
+        adminDb,
+        {
+          uid: user.uid,
+          email: user.email || "",
+          name: (user as any).name || user.email || "Utilisateur",
+          role: String(user.role || "EMPLOYEE"),
+          businessId: user.business_id || (user as any).businessId || null,
+        },
+        {
+          planId: req.body?.planId,
+          businessId: req.body?.businessId,
+          idempotencyKey,
+          customUserLimit: req.body?.customUserLimit,
+          replacePending: req.body?.replacePending === true,
+          paymentConfirmed: req.body?.paymentConfirmed === true,
+          paymentReference: req.body?.paymentReference,
+        }
+      );
+
+      return res.status(result.httpStatus).json(result.body);
+    } catch (error: any) {
+      console.error("[Subscription Select Plan API] Error:", error);
+      return res.status(500).json({
+        success: false,
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur serveur lors du traitement de la demande d'abonnement.",
+      });
     }
   });
 

@@ -21,10 +21,13 @@ vi.mock("firebase/firestore", async () => {
 import { subscriptionRegistry } from "../../services/firestore/subscriptionRegistry";
 import { realtimeManager } from "../../services/firestore/realtimeManager";
 import { CacheInvalidationService, CacheRefreshPayload } from "../../services/performance/CacheInvalidationService";
+import { PermissionService } from "../../services/PermissionService";
 
 describe("Real-Time Subscription & Firestore Deletion Engine", () => {
   beforeEach(() => {
     subscriptionRegistry.purgeAll();
+    vi.spyOn(PermissionService, "getRole").mockReturnValue("OWNER");
+    vi.spyOn(PermissionService, "getBusinessId").mockReturnValue("biz_test_99");
   });
 
   test("SubscriptionRegistry processes docChanges with type: 'removed' and dispatches to subscribers", async () => {

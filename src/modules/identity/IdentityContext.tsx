@@ -371,7 +371,13 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           return updated;
         });
       },
-      (error) => logFirestoreError(error, OperationType.GET, `users/${user.uid}`)
+      (error) => logFirestoreError(error, OperationType.GET, `users/${user.uid}`),
+      {
+        collectionPath: "users",
+        scopeType: "self_uid",
+        ownerUid: user.uid,
+        actorUid: user.uid,
+      }
     );
 
     return () => {
@@ -386,6 +392,7 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
     const employeeId = identity.employee.id;
+    const employeeBusinessId = identity?.business?.id || (identity?.employee as any)?.business_id || (identity?.employee as any)?.businessId || null;
     console.log(`[FirestoreListener] Subscribing to employees/${employeeId}`);
 
     const unsub = realtimeManager.subscribe(
@@ -411,7 +418,14 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           });
         }
       },
-      (error) => logFirestoreError(error, OperationType.GET, `employees/${employeeId}`)
+      (error) => logFirestoreError(error, OperationType.GET, `employees/${employeeId}`),
+      {
+        collectionPath: "employees",
+        scopeType: "doc_id",
+        businessId: employeeBusinessId,
+        documentId: employeeId,
+        actorUid: user.uid,
+      }
     );
 
     return () => {
@@ -487,7 +501,15 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           resolve(user, true);
         }
       },
-      (error) => logFirestoreError(error, OperationType.GET, `memberships/${membershipId}`)
+      (error) => logFirestoreError(error, OperationType.GET, `memberships/${membershipId}`),
+      {
+        collectionPath: "memberships",
+        scopeType: "doc_id",
+        businessId,
+        documentId: membershipId,
+        ownerUid: user.uid,
+        actorUid: user.uid,
+      }
     );
 
     return () => {
@@ -603,7 +625,13 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       `user_invitations_norm:${user.uid}`,
       qInvNorm,
       handleInvitationSnapshot,
-      (error) => console.warn("[IdentityContext] Invitations listener notice:", error)
+      (error) => console.warn("[IdentityContext] Invitations listener notice:", error),
+      {
+        collectionPath: "invitations",
+        scopeType: "self_uid",
+        ownerUid: user.uid,
+        actorUid: user.uid,
+      }
     );
 
     return () => {

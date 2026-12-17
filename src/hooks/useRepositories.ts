@@ -357,6 +357,10 @@ export function useReadNotifications(userId: string | undefined) {
       }
     }, (error) => {
       console.warn("[Read Notifications Sync] Error fetching user preferences:", error);
+    }, {
+      collectionPath: "user_preferences",
+      scopeType: "self_uid",
+      ownerUid: userId,
     });
     return () => unsubscribe();
   }, [userId]);

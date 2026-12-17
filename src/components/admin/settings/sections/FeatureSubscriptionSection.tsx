@@ -38,6 +38,18 @@ export default function FeatureSubscriptionSection() {
     businessSettings?.subscription?.plan || 
     "STARTER"
   ).toUpperCase();
+  const activeSubscriptionStatus = String(
+    (currentBusiness as any)?.subscription?.status ||
+    businessSettings?.subscription?.status ||
+    "ACTIVE"
+  ).toUpperCase();
+  const pendingPlanId = (
+    (currentBusiness as any)?.subscription?.pendingPlanId ||
+    businessSettings?.subscription?.pendingPlanId ||
+    null
+  );
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [selectionIdempotencyKey, setSelectionIdempotencyKey] = useState<string>("");
 
   const enabledFeatures = businessSettings?.featureFlags || {};
   const activeEmployeesCount = (employees || []).filter((e: any) => e.status !== "TERMINATED" && e.isActive !== false).length;
@@ -82,25 +94,56 @@ export default function FeatureSubscriptionSection() {
     toast.success("Surcharge du module mise à jour par le Super Admin.");
   };
 
-  const handleConfirmUpgrade = async () => {
-    if (!selectedPlanForUpgrade || !businessId) return;
-    setIsUpgrading(true);
-    try {
-      const result = await SubscriptionService.upgradePlan(businessId, selectedPlanForUpgrade.id, {
-        role: userRole
-      });
+  const handleSelectPlan = (plan: SubscriptionPlanDocument) => {
+    setSelectedPlanForUpgrade(plan);
+    setSubmissionError(null);
+    setSelectionIdempotencyKey(`subsel_${businessId}_${plan.id.toUpperCase()}_${Date.now()}`);
+  };
 
-      toast.success(result.message || `Abonnement sur-classé vers le plan ${selectedPlanForUpgrade.name} avec succès !`);
+  const handleConfirmUpgrade = async () => {
+    if (!selectedPlanForUpgrade || !businessId || isUpgrading) return;
+    setIsUpgrading(true);
+    setSubmissionError(null);
+    const idempKey =
+      selectionIdempotencyKey ||
+      `subsel_${businessId}_${selectedPlanForUpgrade.id.toUpperCase()}_${Date.now()}`;
+    try {
+      const result = await SubscriptionService.upgradePlan(
+        businessId,
+        selectedPlanForUpgrade.id,
+        {
+          role: userRole,
+          businessId,
+        },
+        {
+          idempotencyKey: idempKey,
+          replacePending: Boolean(pendingPlanId),
+        }
+      );
+
+      if (result.requiresPayment || result.subscription?.status === "PENDING_PAYMENT") {
+        toast.info(
+          result.message ||
+            `Demande pour le plan ${selectedPlanForUpgrade.name} enregistrée en attente de paiement (PENDING_PAYMENT).`
+        );
+      } else {
+        toast.success(
+          result.message ||
+            `Abonnement activé sur le plan ${selectedPlanForUpgrade.name} avec succès !`
+        );
+      }
       setSelectedPlanForUpgrade(null);
       setShowPlansModal(false);
 
-      // Reload window or trigger soft refresh after short delay so SSOT updates everywhere
+      // Reload authoritative server state so UI reflects real persisted subscription status
       setTimeout(() => {
         window.location.reload();
       }, 600);
     } catch (err: any) {
       console.error("Upgrade error:", err);
-      toast.error(err.message || "Impossible d'effectuer la mise à niveau.");
+      const errMsg = err?.message || "Impossible d'effectuer la mise à niveau.";
+      setSubmissionError(errMsg);
+      toast.error(errMsg);
     } finally {
       setIsUpgrading(false);
     }
@@ -120,9 +163,27 @@ export default function FeatureSubscriptionSection() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 px-4 py-2 bg-emerald-500/10 border border-emerald-500/20 rounded-xl">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider">Plan {activePlanCode} Actif</span>
+          <div className={`flex items-center gap-2 px-4 py-2 rounded-xl border ${
+            activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
+              ? "bg-amber-500/10 border-amber-500/30"
+              : "bg-emerald-500/10 border-emerald-500/20"
+          }`}>
+            <ShieldCheck className={`w-4 h-4 ${
+              activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
+                ? "text-amber-400"
+                : "text-emerald-400"
+            }`} />
+            <span className={`text-xs font-bold uppercase tracking-wider ${
+              activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
+                ? "text-amber-300"
+                : "text-emerald-400"
+            }`}>
+              {activeSubscriptionStatus === "PENDING_PAYMENT"
+                ? `Plan ${pendingPlanId || activePlanCode} — En attente de paiement`
+                : activeSubscriptionStatus === "PENDING_APPROVAL"
+                ? `Plan ${pendingPlanId || activePlanCode} — En attente d'approbation`
+                : `Plan ${activePlanCode} (${activeSubscriptionStatus})`}
+            </span>
           </div>
           {canUpgrade && (
             <button
@@ -400,7 +461,7 @@ export default function FeatureSubscriptionSection() {
                           </div>
                         ) : (
                           <button
-                            onClick={() => setSelectedPlanForUpgrade(plan)}
+                            onClick={() => handleSelectPlan(plan)}
                             className={`w-full py-2.5 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-2 ${
                               isSelected
                                 ? "bg-cyan-400 text-slate-950 font-black"
@@ -414,6 +475,14 @@ export default function FeatureSubscriptionSection() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Explicit API Error Banner */}
+            {submissionError && (
+              <div className="p-3.5 bg-red-500/10 border border-red-500/30 rounded-xl text-xs text-red-300 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
+                <span>{submissionError}</span>
               </div>
             )}
 

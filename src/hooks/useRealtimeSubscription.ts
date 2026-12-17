@@ -15,7 +15,10 @@ import {
 import { onAuthStateChanged, User } from "firebase/auth";
 import { db, auth, isRetriableFirestoreError } from "../lib/firebase";
 import { realtimeManager, tenantQuery } from "../services/firestore/realtimeManager";
-import type { SelfScopedSubscriptionContext } from "../services/security/SubscriptionAccessControl";
+import type {
+  SelfScopedSubscriptionContext,
+  SubscriptionAccessContext,
+} from "../services/security/SubscriptionAccessControl";
 import { CacheInvalidationService, CacheRefreshPayload } from "../services/performance/CacheInvalidationService";
 import { InputSanitizer } from "../services/security/InputSanitizer";
 import { LogSanitizer } from "../services/security/LogSanitizer";
@@ -260,6 +263,13 @@ export function useRealtimeSubscription<T = any>(
           }
         : null;
 
+    const explicitAccessContext: SubscriptionAccessContext = {
+      collectionPath: sanitizedPath,
+      scopeType: "tenant",
+      businessId: verifiedQueryBusinessIdFilter || resolvedBusinessId || null,
+      selfScopedPayroll: effectiveScopeContext,
+    };
+
     const unsubscribe = realtimeManager.subscribe(
       subKey,
       finalQuery,
@@ -302,7 +312,7 @@ export function useRealtimeSubscription<T = any>(
           setLoading(false);
         }
       },
-      effectiveScopeContext
+      explicitAccessContext
     );
 
     return () => {

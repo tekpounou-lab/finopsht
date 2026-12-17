@@ -25,7 +25,8 @@ import {
 } from "./superadmin";
 import { lazyWithRetry } from "../utils/lazyWithRetry";
 import { SubscriptionPlanRepository, SubscriptionPlanDocument, SubscriptionRepository } from "../repositories";
-import { db } from "../lib/firebase";
+import { SubscriptionService } from "../services/billing/SubscriptionService";
+import { auth, db } from "../lib/firebase";
 import { collection, onSnapshot, getDocs, query, limit } from "firebase/firestore";
 import { toast } from "sonner";
 import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
@@ -169,9 +170,16 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
     loadPlans();
   }, [loadPlans]);
 
+  const getAuthenticatedSuperAdminActor = () => ({
+    uid: auth.currentUser?.uid || "super_admin_unknown",
+    email: auth.currentUser?.email || "",
+    name: auth.currentUser?.displayName || auth.currentUser?.email || "Super Admin",
+    role: "SUPER_ADMIN",
+  });
+
   const handleSavePlan = useCallback(async (plan: SubscriptionPlanDocument) => {
     try {
-      await SubscriptionPlanRepository.savePlan(plan, { uid: "super_admin", email: "superadmin@finops.corp", name: "Super Admin" });
+      await SubscriptionPlanRepository.savePlan(plan, getAuthenticatedSuperAdminActor());
       await loadPlans();
       toast.success(`Forfait ${plan.name} enregistré avec succès.`);
     } catch (err) {
@@ -182,7 +190,7 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
 
   const handleDeletePlan = useCallback(async (planId: string) => {
     try {
-      await SubscriptionPlanRepository.deletePlan(planId, { uid: "super_admin", email: "superadmin@finops.corp", name: "Super Admin" });
+      await SubscriptionPlanRepository.deletePlan(planId, getAuthenticatedSuperAdminActor());
       await loadPlans();
       toast.success("Forfait supprimé.");
     } catch (err) {
@@ -204,14 +212,20 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
 
   const handleAssignTenantPlan = useCallback(async (companyId: string, planId: string) => {
     try {
-      await updateTenantPlan(companyId, planId);
-      await SubscriptionRepository.syncSubscriptionWithPlan(companyId, planId);
-      toast.success("Statut et limites de souscription synchronisés avec succès.");
-    } catch (err) {
+      const result = await SubscriptionService.upgradePlan(
+        companyId,
+        planId,
+        getAuthenticatedSuperAdminActor(),
+        {
+          idempotencyKey: `sa_assign_${companyId}_${planId.toUpperCase()}_${Date.now()}`,
+        }
+      );
+      toast.success(result.message || "Statut et limites de souscription synchronisés avec succès.");
+    } catch (err: any) {
       console.error("Failed to assign plan:", err);
-      toast.error("Échec de l'affectation du forfait au tenant.");
+      toast.error(err?.message || "Échec de l'affectation du forfait au tenant.");
     }
-  }, [updateTenantPlan]);
+  }, []);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-6 space-y-6">
