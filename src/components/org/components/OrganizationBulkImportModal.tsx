@@ -358,7 +358,11 @@ export const OrganizationBulkImportModal: React.FC<OrganizationBulkImportModalPr
 
       } else {
         // Persist employees and resolved org entities ONLY on explicit user confirmation
-        const activeStaff = existingEmployees || (await EmployeeRepository.listAll(currentBusiness.id).catch(() => []));
+        const activeStaff =
+          existingEmployees ||
+          (EmployeeRepository.canListAll()
+            ? await EmployeeRepository.listAll(currentBusiness.id)
+            : []);
         const plan = BulkEmployeeImportService.resolveImportPlan(
           currentBusiness.id,
           parsedRows,

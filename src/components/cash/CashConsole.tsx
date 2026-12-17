@@ -822,8 +822,9 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     let isMounted = true;
     const fetchCompanyMetadata = async () => {
       try {
+        const canListEmployees = EmployeeRepository.canListAll(currentUser?.role);
         const [firestoreList, branchesList, departmentsList] = await Promise.all([
-          EmployeeRepository.listAll(businessId),
+          canListEmployees ? EmployeeRepository.listAll(businessId, currentUser?.role) : Promise.resolve([]),
           WorkspaceRepository.getBranches(businessId),
           WorkspaceRepository.getDepartments(businessId)
         ]);
@@ -854,7 +855,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [businessId, employees]);
+  }, [businessId, employees, currentUser?.role]);
 
   const loadData = useCallback(async () => {
     setIsLoading(true);

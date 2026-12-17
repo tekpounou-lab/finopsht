@@ -5,20 +5,21 @@ import { Employee, LedgerTransaction, AttendanceRecord, PayrollRecord, ERPEvent,
 import { tenantQuery, realtimeManager } from "../services/firestore/realtimeManager";
 import { LedgerReadError, classifyLedgerReadError } from "../repositories/LedgerRepository";
 
+/**
+ * Exact 3-layer intersection of roles permitted to mount tenant-wide `ledger_transactions`
+ * listeners across PermissionService (`accounting.view`), SubscriptionAccessControl,
+ * and Firestore Rules (`canReadLedgerTransaction`).
+ * Teller roles, HR_PAYROLL, HR_MANAGER, DIRECTOR, EMPLOYEE, and unknown roles are excluded
+ * (Tellers preserve all cash operations without global General Ledger access).
+ */
 const GLOBAL_LEDGER_LISTENER_ROLES = new Set([
   "SUPER_ADMIN",
   "OWNER",
-  "ADMIN",
   "OWNER_ADMIN",
+  "ADMIN",
   "MANAGER",
   "ACCOUNTANT",
-  "HR_PAYROLL",
   "AUDITOR",
-  "HEAD_TELLER",
-  "MASTER_HEAD_TELLER",
-  "SENIOR_TELLER",
-  "JUNIOR_TELLER",
-  "TELLER"
 ]);
 
 /**

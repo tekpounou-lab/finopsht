@@ -48,6 +48,44 @@ import {
 import { usePayrollCycle } from "../hooks/usePayrollCycle";
 import { useLedgerTransactionsState } from "../hooks/useLedgerTransactions";
 import { canMountGlobalLedgerListener } from "../hooks/useRealtimeEnterpriseSync";
+import {
+  isTenantAnalyticsReaderRole,
+  isTenantPayrollOrHrReaderRole,
+  isTenantAdminOrManagerRole,
+} from "../services/PermissionService";
+
+export interface BusinessContextScopes {
+  hrPayrollBusinessId: string | undefined;
+  adminManagerBusinessId: string | undefined;
+  analyticsReaderBusinessId: string | undefined;
+  ledgerBusinessId: string | undefined;
+}
+
+/**
+ * Fail-closed allowlist scope resolver for BusinessContext tenant-wide listeners (Gate 17D.2F-R).
+ * Every collection scope mirrors its authoritative Firestore Rules predicate 1:1.
+ * Unknown, null, undefined, empty, EMPLOYEE, and Teller roles receive `undefined` on all
+ * tenant-wide HR/admin/analytics/GL streams while keeping their legitimate self-scoped/cash flows.
+ */
+export function resolveBusinessContextScopes(
+  role: string | null | undefined,
+  activeBusinessId: string | undefined
+): BusinessContextScopes {
+  if (!activeBusinessId) {
+    return {
+      hrPayrollBusinessId: undefined,
+      adminManagerBusinessId: undefined,
+      analyticsReaderBusinessId: undefined,
+      ledgerBusinessId: undefined,
+    };
+  }
+  return {
+    hrPayrollBusinessId: isTenantPayrollOrHrReaderRole(role) ? activeBusinessId : undefined,
+    adminManagerBusinessId: isTenantAdminOrManagerRole(role) ? activeBusinessId : undefined,
+    analyticsReaderBusinessId: isTenantAnalyticsReaderRole(role) ? activeBusinessId : undefined,
+    ledgerBusinessId: canMountGlobalLedgerListener(role) ? activeBusinessId : undefined,
+  };
+}
 import type { LedgerReadError } from "../repositories/LedgerRepository";
 
 // --- Enterprise Business Context State Machine ---
@@ -256,21 +294,12 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
   // Enterprise Hooks (will automatically listen to data based on business?.id)
   const canFetch = (state === 'READY' || state === 'REFRESHING') && Boolean(auth.currentUser);
   const activeBusinessId = canFetch ? business?.id : undefined;
-  const roleUpper = String(identity?.role || "").toUpperCase();
-  const isEmployeeOnlyRole = roleUpper === "EMPLOYEE";
-  const canReadTenantWideHrPayroll = [
-    "SUPER_ADMIN",
-    "OWNER",
-    "OWNER_ADMIN",
-    "ADMIN",
-    "MANAGER",
-    "ACCOUNTANT",
-    "AUDITOR",
-    "HR_PAYROLL"
-  ].includes(roleUpper);
-  // Gate admin/finance/HR-wide collections off for basic EMPLOYEE and unknown/unloaded roles (fail-closed, Gate 15A O-03)
-  const adminBusinessId = isEmployeeOnlyRole ? undefined : activeBusinessId;
-  const ledgerBusinessId = canMountGlobalLedgerListener(roleUpper) ? activeBusinessId : undefined;
+  const {
+    hrPayrollBusinessId,
+    adminManagerBusinessId,
+    analyticsReaderBusinessId,
+    ledgerBusinessId,
+  } = resolveBusinessContextScopes(identity?.role, activeBusinessId);
 
   const employees = useEmployees(activeBusinessId);
   const {
@@ -279,33 +308,33 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
     error: ledgerError,
     retry: retryLedgerTransactions
   } = useLedgerTransactionsState(ledgerBusinessId);
-  const events = useEvents(adminBusinessId);
-  const { payrollCycles = [] } = usePayrollCycle(canReadTenantWideHrPayroll ? activeBusinessId : undefined);
+  const events = useEvents(analyticsReaderBusinessId);
+  const { payrollCycles = [] } = usePayrollCycle(hrPayrollBusinessId);
   const payrollRecords = usePayrollRecords(activeBusinessId);
   const attendanceRecords = useAttendanceRecords(activeBusinessId);
-  const forensicLogs = useForensicLogs(adminBusinessId);
+  const forensicLogs = useForensicLogs(analyticsReaderBusinessId);
   const leaves = useLeaves(activeBusinessId);
   const employeeContracts = useEmployeeContracts(activeBusinessId);
   const shifts = useShifts(activeBusinessId);
-  const overtimeRequests = useOvertimeRequests(adminBusinessId);
-  const absenceEvents = useAbsenceEvents(adminBusinessId);
-  const payrollInputsSnapshots = usePayrollInputsSnapshots(adminBusinessId);
-  const salaryStructures = useSalaryStructures(adminBusinessId);
-  const payrollProfiles = usePayrollProfiles(adminBusinessId);
-  const salaryAdvances = useSalaryAdvances(adminBusinessId);
-  const payrollBonuses = usePayrollBonuses(adminBusinessId);
-  const payrollDeductions = usePayrollDeductions(adminBusinessId);
+  const overtimeRequests = useOvertimeRequests(hrPayrollBusinessId);
+  const absenceEvents = useAbsenceEvents(hrPayrollBusinessId);
+  const payrollInputsSnapshots = usePayrollInputsSnapshots(hrPayrollBusinessId);
+  const salaryStructures = useSalaryStructures(hrPayrollBusinessId);
+  const payrollProfiles = usePayrollProfiles(hrPayrollBusinessId);
+  const salaryAdvances = useSalaryAdvances(hrPayrollBusinessId);
+  const payrollBonuses = usePayrollBonuses(hrPayrollBusinessId);
+  const payrollDeductions = usePayrollDeductions(hrPayrollBusinessId);
   const payslips = usePayslips(activeBusinessId);
-  const invitations = useInvitations(adminBusinessId);
+  const invitations = useInvitations(adminManagerBusinessId);
   const employeeBadges = useEmployeeBadges(activeBusinessId);
   const attendanceRules = useAttendanceRules(activeBusinessId);
-  const compensationModels = useCompensationModels(adminBusinessId);
-  const payrollPolicies = usePayrollPolicies(adminBusinessId);
-  const roleProfiles = useRoleProfiles(adminBusinessId);
-  const branchDepartmentLinks = useBranchDepartmentLinks(adminBusinessId);
+  const compensationModels = useCompensationModels(hrPayrollBusinessId);
+  const payrollPolicies = usePayrollPolicies(hrPayrollBusinessId);
+  const roleProfiles = useRoleProfiles(analyticsReaderBusinessId);
+  const branchDepartmentLinks = useBranchDepartmentLinks(analyticsReaderBusinessId);
   const liveBranches = useBranches(activeBusinessId);
   const liveDepartments = useDepartments(activeBusinessId);
-  const invoices = useInvoices(adminBusinessId);
+  const invoices = useInvoices(analyticsReaderBusinessId);
 
   const effectiveBranches = useMemo(() => {
     if (liveBranches && liveBranches.length > 0) return liveBranches;

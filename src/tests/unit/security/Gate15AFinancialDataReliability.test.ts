@@ -218,22 +218,36 @@ describe("Gate 15A — Financial Data Reliability & Employee Listener Hardening 
   });
 
   describe("O-03: Employee Listener Isolation (Fail-Closed)", () => {
-    it("allows global ledger listener for authorized roles and denies EMPLOYEE, empty, and unknown roles", () => {
+    it("allows global ledger listener for authorized accounting roles and denies Tellers, EMPLOYEE, empty, and unknown roles", () => {
       for (const allowed of [
         "OWNER",
+        "OWNER_ADMIN",
+        "ADMIN",
         "MANAGER",
         "ACCOUNTANT",
         "AUDITOR",
-        "HEAD_TELLER",
-        "MASTER_HEAD_TELLER",
-        "SENIOR_TELLER",
-        "JUNIOR_TELLER",
         "SUPER_ADMIN"
       ]) {
         expect(canMountGlobalLedgerListener(allowed)).toBe(true);
       }
 
-      for (const denied of ["EMPLOYEE", "employee", "", null, undefined, "EXTERNAL_GUEST", "UNASSIGNED"]) {
+      for (const denied of [
+        "EMPLOYEE",
+        "employee",
+        "JUNIOR_TELLER",
+        "SENIOR_TELLER",
+        "HEAD_TELLER",
+        "MASTER_HEAD_TELLER",
+        "TELLER",
+        "HR_PAYROLL",
+        "HR_MANAGER",
+        "DIRECTOR",
+        "",
+        null,
+        undefined,
+        "EXTERNAL_GUEST",
+        "UNASSIGNED"
+      ]) {
         expect(canMountGlobalLedgerListener(denied)).toBe(false);
       }
     });

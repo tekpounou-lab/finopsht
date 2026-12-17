@@ -205,7 +205,8 @@ export function classifyLedgerReadError(error: unknown): LedgerReadError {
   if (
     rawCode === "permission-denied" ||
     rawMsg.includes("permission-denied") ||
-    rawMsg.includes("missing or insufficient permissions")
+    rawMsg.includes("missing or insufficient permissions") ||
+    rawMsg.includes("access denied")
   ) {
     return {
       category: "PERMISSION_DENIED",

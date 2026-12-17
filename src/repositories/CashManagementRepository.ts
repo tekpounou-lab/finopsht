@@ -344,17 +344,24 @@ export class CashManagementRepository {
       typeof branchId === "string" && branchId.trim() ? branchId.trim() : undefined;
 
     try {
-      // 1. Gather candidate employees from initialEmployees and EmployeeRepository
+      // 1. Gather candidate employees from initialEmployees and (only if role is authorized) EmployeeRepository
       let candidateEmployees: Employee[] =
         Array.isArray(initialEmployees) && initialEmployees.length > 0 ? [...initialEmployees] : [];
 
-      const firestoreEmployees = await EmployeeRepository.listAll(cleanBusinessId);
-      if (firestoreEmployees && firestoreEmployees.length > 0) {
-        const existingIds = new Set(candidateEmployees.map((e) => e.id));
-        for (const fe of firestoreEmployees) {
-          if (!existingIds.has(fe.id)) {
-            candidateEmployees.push(fe);
-            existingIds.add(fe.id);
+      const canReadEmployeeDirectory =
+        typeof EmployeeRepository.canListAll === "function"
+          ? EmployeeRepository.canListAll()
+          : true;
+
+      if (canReadEmployeeDirectory) {
+        const firestoreEmployees = await EmployeeRepository.listAll(cleanBusinessId);
+        if (firestoreEmployees && firestoreEmployees.length > 0) {
+          const existingIds = new Set(candidateEmployees.map((e) => e.id));
+          for (const fe of firestoreEmployees) {
+            if (!existingIds.has(fe.id)) {
+              candidateEmployees.push(fe);
+              existingIds.add(fe.id);
+            }
           }
         }
       }

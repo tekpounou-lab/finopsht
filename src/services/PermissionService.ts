@@ -242,6 +242,58 @@ export function isTenantAnalyticsReaderRole(role?: string | null): boolean {
   return TENANT_ANALYTICS_READER_ROLES.has(role.trim().toUpperCase());
 }
 
+/**
+ * Canonical client-side mirror of Firestore Rules `isTenantPayrollOrHrReader(bizId)`.
+ * Single source of truth for gating tenant-wide HR/payroll collections
+ * (salary_advances, payroll_bonuses, payroll_deductions, payroll_cycles, etc.).
+ */
+export const TENANT_PAYROLL_HR_READER_ROLES: ReadonlySet<string> = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "ADMIN",
+  "MANAGER",
+  "OWNER_ADMIN",
+  "ACCOUNTANT",
+  "HR_PAYROLL",
+  "AUDITOR",
+]);
+
+export function isTenantPayrollOrHrReaderRole(role?: string | null): boolean {
+  if (!role || typeof role !== "string") return false;
+  return TENANT_PAYROLL_HR_READER_ROLES.has(role.trim().toUpperCase());
+}
+
+/**
+ * Canonical client-side mirror of Firestore Rules `isTenantAdminOrManager(bizId)`.
+ * Single source of truth for gating tenant administration collections (e.g. invitations).
+ */
+export const TENANT_ADMIN_OR_MANAGER_ROLES: ReadonlySet<string> = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "OWNER_ADMIN",
+  "ADMIN",
+  "MANAGER",
+]);
+
+export function isTenantAdminOrManagerRole(role?: string | null): boolean {
+  if (!role || typeof role !== "string") return false;
+  return TENANT_ADMIN_OR_MANAGER_ROLES.has(role.trim().toUpperCase());
+}
+
+/**
+ * Canonical client-side mirror of Firestore Rules `match /employees/{empId}` tenant-wide list
+ * (`isSuperAdmin || isTenantPayrollOrHrReader || isAttendanceSupervisor`).
+ */
+export const TENANT_EMPLOYEE_DIRECTORY_READER_ROLES: ReadonlySet<string> = new Set([
+  ...TENANT_PAYROLL_HR_READER_ROLES,
+  "SUPERVISOR",
+]);
+
+export function isTenantEmployeeDirectoryReaderRole(role?: string | null): boolean {
+  if (!role || typeof role !== "string") return false;
+  return TENANT_EMPLOYEE_DIRECTORY_READER_ROLES.has(role.trim().toUpperCase());
+}
+
 export const DEFAULT_SYSTEM_ROLE_MODULE_MATRIX: Record<string, Record<string, boolean>> = {
   SUPER_ADMIN: {
     platform: true,
@@ -639,7 +691,7 @@ class PermissionServiceClass {
 
     // Reject unrecognized/malicious roles fail-closed (even if injected permission strings exist)
     const VALID_NON_SUPER_ROLES = new Set([
-      "OWNER", "ADMIN", "DIRECTOR", "MANAGER", "SUPERVISOR", "HR_MANAGER",
+      "OWNER", "OWNER_ADMIN", "ADMIN", "DIRECTOR", "MANAGER", "SUPERVISOR", "HR_MANAGER", "HR_PAYROLL",
       "ACCOUNTANT", "PAYROLL_MANAGER", "TEAM_LEADER", "CFO", "CONTROLLER",
       "MASTER_HEAD_TELLER", "HEAD_TELLER", "SENIOR_TELLER", "JUNIOR_TELLER", "TELLER",
       "AUDITOR", "EMPLOYEE", "GUEST"
@@ -1050,7 +1102,7 @@ class PermissionServiceClass {
           result =
             this.permissions.includes("view_ledger") ||
             this.permissions.includes("view_accounting") ||
-            ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT", "CONTROLLER", "AUDITOR"].includes(this.activeRole || "") ||
+            ["SUPER_ADMIN", "OWNER", "OWNER_ADMIN", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT", "CONTROLLER", "AUDITOR"].includes(this.activeRole || "") ||
             this.hasRoleModuleAccess(this.activeRole || undefined, "accounting") ||
             this.hasRoleModuleAccess(this.activeRole || undefined, "ledger");
           break;
@@ -1289,7 +1341,7 @@ class PermissionServiceClass {
     // 5. Business OWNER possesses sovereign access over enabled business modules
     // (after platform-only and ADV-17B-02 subscription/feature gates above).
     // A stale roleModuleMatrix entry cannot lock out OWNER from their enabled tenant modules.
-    if (effectiveRole === "OWNER") return true;
+    if (effectiveRole === "OWNER" || effectiveRole === "OWNER_ADMIN") return true;
 
     // 6. Explicit Admin-defined Matrix rule for delegated tenant roles
     if (this.roleModuleMatrix && this.roleModuleMatrix[effectiveRole]) {

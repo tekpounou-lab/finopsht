@@ -284,20 +284,24 @@ export default function BulkTransactionImportDialog({
         
         let activeEmployees = employees.length > 0 ? employees : activeEmployeesList;
         if (activeEmployees.length === 0) {
-          console.log(`[QuickBooks Import] Employee list is empty. Fetching directly from EmployeeRepository for businessId: "${current_business_id}"...`);
-          try {
-            const fetched = await EmployeeRepository.listAll(current_business_id);
-            console.log(`[QuickBooks Import] Employees fetched: ${fetched.length} employees`);
-            if (fetched && fetched.length > 0) {
-              activeEmployees = fetched;
-              setActiveEmployeesList(fetched);
-            } else {
-              console.warn("[QuickBooks Import] No employees found in system for businessId:", current_business_id);
-              toast.error("Aucun employé trouvé dans la base de données. La résolution se basera sur les créations automatiques.");
+          if (!EmployeeRepository.canListAll()) {
+            toast.error("Accès refusé : votre rôle ne permet pas de charger l'annuaire complet des employés.");
+          } else {
+            console.log(`[QuickBooks Import] Employee list is empty. Fetching directly from EmployeeRepository for businessId: "${current_business_id}"...`);
+            try {
+              const fetched = await EmployeeRepository.listAll(current_business_id);
+              console.log(`[QuickBooks Import] Employees fetched: ${fetched.length} employees`);
+              if (fetched && fetched.length > 0) {
+                activeEmployees = fetched;
+                setActiveEmployeesList(fetched);
+              } else {
+                console.warn("[QuickBooks Import] No employees found in system for businessId:", current_business_id);
+                toast.error("Aucun employé trouvé dans la base de données. La résolution se basera sur les créations automatiques.");
+              }
+            } catch (empErr: any) {
+              console.error("[QuickBooks Import] EmployeeRepository.listAll failed:", empErr);
+              toast.error("Impossible de charger la liste des employés depuis la base de données.");
             }
-          } catch (empErr: any) {
-            console.error("[QuickBooks Import] EmployeeRepository.listAll failed:", empErr);
-            toast.error("Impossible de charger la liste des employés depuis la base de données.");
           }
         } else {
           console.log(`[QuickBooks Import] Employees fetched: ${activeEmployees.length} employees available`);
@@ -368,7 +372,7 @@ export default function BulkTransactionImportDialog({
         const validRows: any[] = [];
         
         let activeEmployees = employees.length > 0 ? employees : activeEmployeesList;
-        if (activeEmployees.length === 0) {
+        if (activeEmployees.length === 0 && EmployeeRepository.canListAll()) {
           try {
             const fetched = await EmployeeRepository.listAll(current_business_id);
             if (fetched && fetched.length > 0) {
@@ -508,7 +512,7 @@ export default function BulkTransactionImportDialog({
     setLoading(true);
 
     let activeEmployees = employees.length > 0 ? employees : activeEmployeesList;
-    if (activeEmployees.length === 0) {
+    if (activeEmployees.length === 0 && EmployeeRepository.canListAll()) {
       try {
         const fetched = await EmployeeRepository.listAll(current_business_id);
         if (fetched && fetched.length > 0) {

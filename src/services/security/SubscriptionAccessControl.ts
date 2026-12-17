@@ -61,7 +61,7 @@ const COLLECTION_PERMISSIONS: Record<string, { capability: string; allowedRoles:
   payroll_records: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   emp_payroll_records: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   payroll_tax_brackets: { capability: "payroll.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
-  ledger_transactions: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
+  ledger_transactions: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "OWNER_ADMIN", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT", "AUDITOR"] },
   workspace_ledger_tx: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   emp_ledger_transactions: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },
   chart_of_accounts: { capability: "accounting.view", allowedRoles: ["SUPER_ADMIN", "OWNER", "ADMIN", "CFO", "DIRECTOR", "MANAGER", "ACCOUNTANT"] },

@@ -26,6 +26,10 @@ import {
 } from "../domains/rbac/operationalProfilePolicy";
 import { stripUndefinedFields } from "../domains/organization/services/orgResolutionShared";
 import {
+  PermissionService,
+  isTenantEmployeeDirectoryReaderRole,
+} from "../services/PermissionService";
+import {
   UserEmailSyncClient,
   ChangeUserEmailClientResult,
   ChangeUserIdentityRoleClientResult
@@ -598,15 +602,30 @@ export class EmployeeRepository {
     return { employee: updatedEmp, emailSyncResult, identitySyncResult };
   }
 
-  static async listAll(businessId?: string): Promise<Employee[]> {
+  static canListAll(actorRole?: string | null): boolean {
+    const resolvedRole = actorRole !== undefined ? actorRole : PermissionService.getRole();
+    return isTenantEmployeeDirectoryReaderRole(resolvedRole);
+  }
+
+  static async listAll(businessId?: string, actorRole?: string | null): Promise<Employee[]> {
+    const cleanBusinessId = typeof businessId === "string" ? businessId.trim() : "";
+    if (!cleanBusinessId) {
+      throw new Error("MISSING_BUSINESS_ID: businessId is required for EmployeeRepository.listAll");
+    }
+
+    const resolvedRole = actorRole !== undefined ? actorRole : PermissionService.getRole();
+    if (!EmployeeRepository.canListAll(resolvedRole)) {
+      throw new Error("PERMISSION_DENIED: Role is not authorized to list all tenant employees.");
+    }
+
     try {
       const colRef = collection(db, "employees");
-      const q = businessId ? query(colRef, where("business_id", "==", businessId)) : query(colRef);
+      const q = query(colRef, where("business_id", "==", cleanBusinessId));
       const snap = await getDocs(q);
       return snap.docs.map(doc => mapEmployee<Employee>({ id: doc.id, ...doc.data() }));
     } catch (err) {
       console.error("[EmployeeRepository.listAll] Error fetching employees:", err);
-      return [];
+      throw err;
     }
   }
 
