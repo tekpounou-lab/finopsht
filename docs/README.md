@@ -46,9 +46,19 @@ This directory is the architectural, security, operational, and audit knowledge 
 
 | Folder | Contents |
 |---|---|
-| [`architecture/`](./architecture/README.md) | Deep-dive module specs (`data-model.md`, `LEDGER_MODULE.md`, `PAYROLL_V3_ARCHITECTURE.md`, `IDENTITY_MAPPING_AND_TENANCY.md`, `INVITATION_MANAGEMENT.md`, `EVENT_DRIVEN_ARCHITECTURE.md`, etc.) |
-| [`audits/`](./audits/README.md) | Classified forensic audits, remediation reports, verification matrices, and patch diffs (`attendance/`, `business-intelligence/`, `p0-infrastructure/`, `rbac/`, plus phase reports) |
+| [`architecture/`](./architecture/README.md) | Deep-dive module specs (`data-model.md`, `LEDGER_MODULE.md`, `PAYROLL_V3_ARCHITECTURE.md`, `IDENTITY_MAPPING_AND_TENANCY.md`, `INVITATION_MANAGEMENT.md`, `EVENT_DRIVEN_ARCHITECTURE.md`, etc.) + 13 module implementation & FINAYITI fusion reports |
+| [`security/`](./security/) | RBAC, Firestore Rules, Emulator security, KYC storage, governance export, and identity/invitation security reports (14 documents) |
+| [`deployment/`](./deployment/) | Firebase, Vercel, WIF/CJS runtime, release readiness, production checklists, and Git sync reports (16 documents) |
+| [`guides/`](./guides/) | Validation environment setup & documentation procedures (2 documents) |
+| [`audits/`](./audits/README.md) | Classified forensic audits, remediation reports, verification matrices, patch diffs, and 18 module audit/runtime validation reports |
+| [`gates/`](./gates/) | Full chronological Gate 1 through Gate 18B certification, remediation, reconciliation, and release reports (96 documents) |
 | [`audit-archive/`](./audit-archive/) | Archived historical BI & implementation-phase audit bundles (`business-intelligence/`, `implementation-phases/`) |
 | [`engineering/`](./engineering/) | Engineering audit reports & manual validation checklists (`FINOPS_ENG_01_*`, `FINOPS_ENG_05_*`, `FINOPS_POST_ENG_05_*`) |
 | [`performance/`](./performance/optimizations.md) | Performance engineering notes and optimization guides |
 | [`sre/`](./sre/DISASTER_RECOVERY.md) | Site Reliability Engineering & Disaster Recovery runbook |
+
+---
+
+## 4. Documentation Maintenance
+
+- [`REORGANIZATION_REPORT.md`](./REORGANIZATION_REPORT.md) — Root Markdown reorganization inventory (159 documents classified into `docs/`, 3 root files preserved)
