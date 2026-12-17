@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { useNotifications } from "../../hooks/useNotifications";
 import { NotificationRepository } from "../../repositories/NotificationRepository";
+import { isTenantAdminOrManagerRole } from "../../services/PermissionService";
 import { NotificationCard } from "./NotificationCard";
 import { NotificationToolbar } from "./NotificationToolbar";
 import { useI18n } from "../../i18n";
@@ -24,16 +25,19 @@ export interface NotificationCenterProps {
   onAddEvent?: (ev: ERPEvent) => void;
   readIds?: string[];
   setReadIds?: (updateFn: (prev: string[]) => string[]) => void;
+  onCloseDrawer?: () => void;
 }
 
 export const NotificationCenter: React.FC<NotificationCenterProps> = ({
-  currentRole = "OWNER",
+  currentRole = "UNASSIGNED" as Role,
   currentUser,
   current_business_id,
   events = [],
   readIds = [],
-  setReadIds
+  setReadIds,
+  onCloseDrawer
 }) => {
+  const canDeleteNotifications = isTenantAdminOrManagerRole(currentRole);
   const { language } = useI18n();
   const currentLang = (language === "fr" || language === "ht" || language === "en") ? language : "fr";
 
@@ -195,6 +199,37 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         currentLang={currentLang}
       />
 
+      {/* Explicit Error Banner with Retry (Gate 18B Lot F — never mask errors as empty state) */}
+      {error && (
+        <div
+          role="alert"
+          data-testid="notifications-error-banner"
+          className="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-xs font-semibold text-rose-200">
+                {error.category === "PERMISSION_DENIED"
+                  ? "Accès refusé aux notifications"
+                  : error.category === "NETWORK"
+                    ? "Connexion interrompue"
+                    : "Erreur de chargement des notifications"}
+              </p>
+              <p className="text-[11px] text-rose-300/90 mt-0.5">{error.message}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            id="btn-retry-notifications"
+            onClick={() => refresh()}
+            className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition cursor-pointer"
+          >
+            Réessayer
+          </button>
+        </div>
+      )}
+
       {/* Notification Stream / List */}
       <div className="flex flex-col gap-3" id="notifications-stream-container">
         {loading && displayNotifications.length === 0 ? (
@@ -208,11 +243,12 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
               key={notification.id}
               notification={notification}
               onMarkAsRead={handleMarkAsRead}
-              onDelete={deleteNotification}
+              onDelete={canDeleteNotifications ? deleteNotification : undefined}
+              onNavigate={onCloseDrawer}
               currentLang={currentLang}
             />
           ))
-        ) : (
+        ) : !error ? (
           <div className="flex flex-col items-center justify-center py-16 px-4 bg-slate-900/20 border border-slate-900 rounded-xl text-center">
             <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800 text-slate-600 mb-3">
               <Inbox className="w-8 h-8" />
@@ -238,7 +274,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
               </button>
             )}
           </div>
-        )}
+        ) : null}
       </div>
     </div>
   );

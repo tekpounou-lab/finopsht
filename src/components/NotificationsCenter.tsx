@@ -10,6 +10,7 @@ export interface NotificationsProps {
   onAddEvent?: (ev: ERPEvent) => void;
   readIds: string[];
   setReadIds: (updateFn: (prev: string[]) => string[]) => void;
+  onCloseDrawer?: () => void;
 }
 
 export default function NotificationsCenter(props: NotificationsProps) {

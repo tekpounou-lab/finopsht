@@ -890,10 +890,21 @@ service cloud.firestore {
     }
 
     // === USER PREFERENCES ===
+    function isValidUserPreferencesPayload(data) {
+      return !('readNotificationIds' in data) || (
+        data.readNotificationIds is list &&
+        data.readNotificationIds.size() <= 500
+      );
+    }
+
     match /user_preferences/{userId} {
       allow read: if isAuthenticated() && (request.auth.uid == userId || isSuperAdmin());
-      allow create: if isAuthenticated() && (request.auth.uid == userId || isSuperAdmin());
-      allow update: if isAuthenticated() && (request.auth.uid == userId || isSuperAdmin());
+      allow create: if isAuthenticated() &&
+        (request.auth.uid == userId || isSuperAdmin()) &&
+        isValidUserPreferencesPayload(request.resource.data);
+      allow update: if isAuthenticated() &&
+        (request.auth.uid == userId || isSuperAdmin()) &&
+        isValidUserPreferencesPayload(request.resource.data);
       allow delete: if isSuperAdmin();
     }
 
@@ -2490,30 +2501,98 @@ service cloud.firestore {
     }
 
     // === NOTIFICATIONS ===
+    function hasConsistentNotificationTargets(data) {
+      let targetUid = data.get('targetUserId', '');
+      let targetUidSnake = data.get('target_user_id', '');
+      let roles = data.get('targetRoles', []);
+      let rolesSnake = data.get('target_roles', []);
+      let isBroadcast = data.get('isBroadcast', false);
+      let uidConsistent = ('targetUserId' in data) &&
+        ('target_user_id' in data) &&
+        targetUid is string &&
+        targetUidSnake is string &&
+        targetUidSnake == targetUid;
+      let rolesConsistent = roles is list &&
+        rolesSnake is list &&
+        (rolesSnake.size() == 0 || rolesSnake == roles);
+      let broadcastConsistent = !(isBroadcast == true && (targetUid != '' || targetUidSnake != ''));
+      return uidConsistent && rolesConsistent && broadcastConsistent;
+    }
+
+    function isNotificationBroadcastDoc(data) {
+      return data.isBroadcast == true &&
+        data.targetUserId == '' &&
+        data.target_user_id == '';
+    }
+
+    function isNotificationTargetedToActor(data) {
+      let b = getBusinessId(data);
+      let roleUpper = getActorRoleLower().upper();
+      let isPersonalTarget = (
+        data.get('targetUserId', '') == request.auth.uid &&
+        data.get('target_user_id', '') in ['', request.auth.uid]
+      ) || (
+        data.get('targetUserId', '') == '' &&
+        data.get('target_user_id', '') == request.auth.uid
+      );
+      let isRoleTarget = data.targetUserId == '' &&
+        data.target_user_id == '' &&
+        roleUpper != '' && (
+          roleUpper in data.get('targetRoles', []) ||
+          roleUpper in data.get('target_roles', [])
+        );
+      return !(b in ['none', '', null]) &&
+        isTenantScoped(b) &&
+        (isPersonalTarget || isRoleTarget || isNotificationBroadcastDoc(data));
+    }
+
+    function isValidNotificationCreate(data) {
+      let b = getBusinessId(data);
+      let targetUid = data.get('targetUserId', '');
+      let targetRoles = data.get('targetRoles', []);
+      let hasTarget = (targetUid is string && targetUid != '') ||
+        (targetUid == '' && targetRoles is list && targetRoles.size() > 0) ||
+        isNotificationBroadcastDoc(data);
+      return !(b in ['none', '', null]) &&
+        hasConsistentTenantFields(data) &&
+        hasConsistentNotificationTargets(data) &&
+        hasTarget &&
+        data.get('title', '') is string &&
+        data.get('title', '').size() > 0 &&
+        data.get('title', '').size() <= 200 &&
+        data.get('message', '') is string &&
+        data.get('message', '').size() <= 2000 &&
+        data.get('type', 'INFO') in ['INFO', 'SUCCESS', 'WARNING', 'ERROR', 'ALERT', 'CRITICAL', 'FINANCE', 'PAYROLL', 'HR', 'ATTENDANCE', 'SECURITY', 'SYSTEM'] &&
+        data.get('severity', 'INFO') in ['LOW', 'INFO', 'MEDIUM', 'HIGH', 'WARNING', 'CRITICAL', 'ERROR'];
+    }
+
     match /notifications/{notificationId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && (
-          isTenantScoped(getBusinessId(resource.data)) ||
-          resource.data.get('targetUserId', '') == request.auth.uid ||
-          resource.data.get('target_user_id', '') == request.auth.uid
-        ))
+        (resource != null && isNotificationTargetedToActor(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
-        isTenantScoped(getBusinessId(resource.data)) ||
-        resource.data.get('targetUserId', '') == request.auth.uid ||
-        resource.data.get('target_user_id', '') == request.auth.uid
+        isNotificationTargetedToActor(resource.data)
       );
 
-      allow create: if isAuthenticated() && (
-        isSuperAdmin() ||
-        isTenantScoped(getBusinessId(request.resource.data))
-      );
+      allow create: if isAuthenticated() &&
+        isValidNotificationCreate(request.resource.data) && (
+          isSuperAdmin() ||
+          isTenantAdminOrManager(getBusinessId(request.resource.data))
+        );
 
       allow update: if isAuthenticated() && (
         isSuperAdmin() ||
-        isTenantScoped(getBusinessId(resource.data))
+        (
+          isNonAuditorTenantMember(getBusinessId(resource.data)) &&
+          (
+            resource.data.get('targetUserId', '') == request.auth.uid ||
+            resource.data.get('target_user_id', '') == request.auth.uid
+          ) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'read_at', 'updatedAt', 'updated_at']) &&
+          getBusinessId(request.resource.data) == getBusinessId(resource.data)
+        )
       );
 
       allow delete: if isAuthenticated() && (

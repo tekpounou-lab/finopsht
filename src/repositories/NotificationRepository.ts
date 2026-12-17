@@ -25,6 +25,83 @@ import {
 import { Role } from "../types";
 import { resilientGetDocs, resilientGetDoc } from "../utils/resilientFirestore";
 
+export const MAX_PERSISTED_READ_NOTIFICATION_IDS = 500;
+
+const ALLOWED_EXTERNAL_NOTIFICATION_HOSTS = new Set(["finopsht.vercel.app"]);
+
+/**
+ * Centralized, fail-closed validator/sanitizer for notification actionUrl (Gate 18B Lot E).
+ * Allows only internal FINOPS routes starting with a single `/` (not `//`)
+ * or HTTPS URLs on explicitly allowlisted FINOPS domains.
+ * Rejects javascript:, data:, vbscript:, file:, blob:, http:, protocol-relative //, and malformed URLs.
+ */
+export function sanitizeNotificationActionUrl(url?: string | null): string | null {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  // Reject ASCII control chars or embedded newlines/tabs used to smuggle schemes
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+
+  // Reject protocol-relative URLs (e.g. //evil.com)
+  if (trimmed.startsWith("//")) return null;
+
+  // Allow safe internal FINOPS paths starting with a single /
+  if (trimmed.startsWith("/")) {
+    // Reject backslashes that some browsers normalize to //
+    if (trimmed.includes("\\")) return null;
+    return trimmed;
+  }
+
+  // Strictly validate absolute URLs: HTTPS on allowlisted FINOPS hostnames only
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (!ALLOWED_EXTERNAL_NOTIFICATION_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Merges per-user read notification IDs with deduplication and a strict upper bound
+ * so user_preferences/{uid} never grows unboundedly (Gate 18B Lot B).
+ */
+export function mergeReadNotificationIds(
+  existingIds: string[],
+  targetIds: string[],
+  markAsRead: boolean,
+  maxItems = MAX_PERSISTED_READ_NOTIFICATION_IDS
+): string[] {
+  const cleanExisting = Array.isArray(existingIds)
+    ? existingIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    : [];
+  const targetSet = new Set(
+    (targetIds || []).filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+  );
+
+  if (markAsRead) {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const id of cleanExisting) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+    }
+    for (const id of targetSet) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+    }
+    return merged.length > maxItems ? merged.slice(merged.length - maxItems) : merged;
+  }
+
+  return cleanExisting.filter((id) => !targetSet.has(id));
+}
+
 export class NotificationRepository {
   private static readonly COLLECTION_NAME = "notifications";
 
@@ -74,6 +151,7 @@ export class NotificationRepository {
       ? rawRoles.filter((r): r is Role => typeof r === "string") 
       : [];
     const targetUserId = data.targetUserId ? String(data.targetUserId) : (data.target_user_id ? String(data.target_user_id) : undefined);
+    const isBroadcast = Boolean(data.isBroadcast === true);
     
     const rawCreatedAt = data.createdAt ?? data.created_at ?? data.timestamp;
     const createdAt = this.parseIsoDate(rawCreatedAt);
@@ -99,6 +177,7 @@ export class NotificationRepository {
       target_roles: targetRoles,
       targetUserId,
       target_user_id: targetUserId,
+      isBroadcast,
       type,
       severity,
       title,
@@ -143,9 +222,13 @@ export class NotificationRepository {
           (notif.targetRoles.includes(userContext.role) || (isOwner && notif.targetRoles.includes("OWNER")))
         );
 
-        const isBroadBroadcast = (!notif.targetUserId && (!notif.targetRoles || notif.targetRoles.length === 0));
+        const isExplicitBroadcast = Boolean(
+          notif.isBroadcast === true &&
+          !notif.targetUserId &&
+          (!notif.targetRoles || notif.targetRoles.length === 0)
+        );
 
-        if (!hasMatchingUserId && !hasMatchingRole && !isBroadBroadcast) {
+        if (!hasMatchingUserId && !hasMatchingRole && !isExplicitBroadcast) {
           return false;
         }
       }
@@ -293,7 +376,7 @@ export class NotificationRepository {
       return items;
     } catch (error) {
       console.error("[NotificationRepository] Error in list():", error);
-      return [];
+      throw error;
     }
   }
 
@@ -320,14 +403,22 @@ export class NotificationRepository {
 
     const now = dto.createdAt || new Date().toISOString();
     const docRef = doc(collection(db, this.COLLECTION_NAME));
+    const normalizedTargetUserId = dto.targetUserId ? String(dto.targetUserId).trim() : "";
+    const normalizedRoles = Array.isArray(dto.targetRoles) ? dto.targetRoles : [];
+    const isBroadcast = Boolean(
+      dto.isBroadcast === true ||
+      (!normalizedTargetUserId && normalizedRoles.length === 0)
+    );
+    const safeActionUrl = sanitizeNotificationActionUrl(dto.actionUrl) || undefined;
     const payload: Partial<AppNotification> = {
       id: docRef.id,
       businessId: dto.businessId,
       business_id: dto.businessId,
-      targetRoles: dto.targetRoles || [],
-      target_roles: dto.targetRoles || [],
-      targetUserId: dto.targetUserId || undefined,
-      target_user_id: dto.targetUserId || undefined,
+      targetRoles: normalizedRoles,
+      target_roles: normalizedRoles,
+      targetUserId: normalizedTargetUserId,
+      target_user_id: normalizedTargetUserId,
+      isBroadcast,
       type: dto.type || "INFO",
       severity: dto.severity || "INFO",
       title: dto.title,
@@ -336,7 +427,7 @@ export class NotificationRepository {
       created_at: now,
       read: dto.read || false,
       sourceId: dto.sourceId || undefined,
-      actionUrl: dto.actionUrl || undefined,
+      actionUrl: safeActionUrl,
       metadata: dto.metadata || {},
       updatedAt: now
     };

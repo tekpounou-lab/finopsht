@@ -1,7 +1,8 @@
-import React, { useState } from "react";
-import { Bell, Check, Filter, CheckCircle2, AlertCircle, Info, Calendar, DollarSign, Clock, ShieldAlert } from "lucide-react";
+import React from "react";
+import { Bell, Check, AlertCircle, Loader2, RefreshCw, Inbox } from "lucide-react";
 import { Employee, ERPEvent } from "../../../types";
-import { MockServiceManager } from "../../../services/mock";
+import { useNotifications } from "../../../hooks/useNotifications";
+import { NotificationCard } from "../../../components/notifications/NotificationCard";
 
 interface MyNotificationsSectionProps {
   employee: Employee;
@@ -11,74 +12,22 @@ interface MyNotificationsSectionProps {
 
 export const MyNotificationsSection: React.FC<MyNotificationsSectionProps> = ({
   employee,
-  events,
-  tw,
 }) => {
-  const [filterMode, setFilterMode] = useState<"ALL" | "UNREAD">("ALL");
-  const [readIds, setReadIds] = useState<Set<string>>(new Set());
+  const businessId = employee?.business_id || (employee as any)?.businessId || undefined;
+  const {
+    notifications,
+    allUserNotifications,
+    unreadCount,
+    loading,
+    error,
+    refresh,
+    markAsRead,
+    markAllAsRead,
+    filterRead,
+    setFilterRead,
+  } = useNotifications(businessId);
 
-  // Filter events related to employee
-  const myEvents = events.filter(e => e.employeeId === employee.id || (e.payload && e.payload.employeeId === employee.id) || e.desc?.includes(employee.id) || e.desc?.includes(employee.name));
-
-  // Synthesize notifications only if mock mode is explicitly enabled
-  const mockNotificationsList = MockServiceManager.isEnabled() ? [
-    {
-      id: "NOTIF-01",
-      title: "Bienvenue sur FINOPS ERP Employee Workspace",
-      desc: "Votre compte est actif et synchronisé avec le Single Source of Truth (SSOT).",
-      date: new Date().toISOString(),
-      type: "INFO",
-      read: false,
-    },
-    {
-      id: "NOTIF-02",
-      title: "Validation de Pointage",
-      desc: "Vos heures d'entrée et de sortie pour cette semaine ont été validées par le moteur de paie.",
-      date: new Date(Date.now() - 3600000 * 5).toISOString(),
-      type: "SUCCESS",
-      read: false,
-    },
-    {
-      id: "NOTIF-03",
-      title: "Mise à Jour de Planning",
-      desc: "Nouveau planning des shifts disponible pour votre département.",
-      date: new Date(Date.now() - 3600000 * 24).toISOString(),
-      type: "CALENDAR",
-      read: true,
-    },
-  ] : [];
-
-  const allNotifications = [
-    ...myEvents.map(e => ({
-      id: e.id,
-      title: e.title || e.type || "Événement Système",
-      desc: e.desc || e.errorMessage || "Notification système enregistrée.",
-      date: e.timestamp,
-      type: e.severity === "CRITICAL" ? "ALERT" : "INFO",
-      read: readIds.has(e.id),
-    })),
-    ...mockNotificationsList.map(n => ({
-      ...n,
-      read: readIds.has(n.id) || n.read,
-    })),
-  ];
-
-  const filteredNotifications = allNotifications.filter(n => {
-    if (filterMode === "UNREAD" && n.read) return false;
-    return true;
-  });
-
-  const handleMarkAllRead = () => {
-    const newSet = new Set(readIds);
-    allNotifications.forEach(n => newSet.add(n.id));
-    setReadIds(newSet);
-  };
-
-  const handleMarkAsRead = (id: string) => {
-    const newSet = new Set(readIds);
-    newSet.add(id);
-    setReadIds(newSet);
-  };
+  const isUnreadOnly = filterRead === "UNREAD";
 
   return (
     <div className="space-y-6" id="view-notifications-section">
@@ -89,83 +38,114 @@ export const MyNotificationsSection: React.FC<MyNotificationsSectionProps> = ({
             Centre de Notifications Personnelles
           </h2>
           <p className="text-xs text-slate-400 font-mono mt-1">
-            Flux d'alertes en temps réel généré par l'EventBus de FINOPS.
+            Flux temps réel sécurisé de vos alertes personnelles et annonces d'équipe.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <div className="bg-slate-950 border border-slate-800 rounded-xl p-1 flex items-center text-xs font-mono">
             <button
-              onClick={() => setFilterMode("ALL")}
-              className={`px-3 py-1.5 rounded-lg transition ${
-                filterMode === "ALL" ? "bg-cyan-500/20 text-cyan-400 font-bold border border-cyan-500/30" : "text-slate-400 hover:text-slate-200"
+              type="button"
+              onClick={() => setFilterRead("ALL")}
+              className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                !isUnreadOnly
+                  ? "bg-cyan-500/20 text-cyan-400 font-bold border border-cyan-500/30"
+                  : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Toutes ({allNotifications.length})
+              Toutes ({allUserNotifications.length})
             </button>
             <button
-              onClick={() => setFilterMode("UNREAD")}
-              className={`px-3 py-1.5 rounded-lg transition ${
-                filterMode === "UNREAD" ? "bg-cyan-500/20 text-cyan-400 font-bold border border-cyan-500/30" : "text-slate-400 hover:text-slate-200"
+              type="button"
+              onClick={() => setFilterRead("UNREAD")}
+              className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                isUnreadOnly
+                  ? "bg-cyan-500/20 text-cyan-400 font-bold border border-cyan-500/30"
+                  : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Non Lues ({allNotifications.filter(n => !n.read).length})
+              Non Lues ({unreadCount})
             </button>
           </div>
 
           <button
-            onClick={handleMarkAllRead}
-            className="px-3 py-2 bg-slate-950 border border-slate-800 hover:border-cyan-500/40 text-cyan-400 text-xs font-mono font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            onClick={() => refresh()}
+            disabled={loading}
+            className="p-2 bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 rounded-xl transition cursor-pointer"
+            title="Rafraîchir"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-cyan-400" : ""}`} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => markAllAsRead()}
+            disabled={unreadCount === 0}
+            className="px-3 py-2 bg-slate-950 border border-slate-800 hover:border-cyan-500/40 disabled:opacity-40 text-cyan-400 text-xs font-mono font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer"
           >
             <Check className="w-3.5 h-3.5" /> Tout marquer comme lu
           </button>
         </div>
       </div>
 
+      {/* Explicit Error Banner with Retry */}
+      {error && (
+        <div
+          role="alert"
+          data-testid="employee-notifications-error-banner"
+          className="p-4 rounded-2xl border border-rose-500/40 bg-rose-950/30 text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-xs font-semibold">
+                {error.category === "PERMISSION_DENIED"
+                  ? "Accès refusé aux notifications"
+                  : error.category === "NETWORK"
+                    ? "Connexion interrompue"
+                    : "Erreur de chargement des notifications"}
+              </p>
+              <p className="text-[11px] text-rose-300/90 mt-0.5">{error.message}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => refresh()}
+            className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition cursor-pointer"
+          >
+            Réessayer
+          </button>
+        </div>
+      )}
+
       {/* NOTIFICATIONS LIST */}
       <div className="space-y-3">
-        {filteredNotifications.length > 0 ? (
-          filteredNotifications.map((notif, idx) => (
-            <div
-              key={idx}
-              onClick={() => handleMarkAsRead(notif.id)}
-              className={`p-4 rounded-2xl border transition cursor-pointer flex items-start gap-4 ${
-                notif.read
-                  ? "bg-slate-900/40 border-slate-800/80 opacity-75"
-                  : "bg-slate-900 border-cyan-500/30 shadow-lg shadow-cyan-500/5"
-              }`}
-            >
-              <div className={`p-2.5 rounded-xl border shrink-0 ${
-                notif.type === "ALERT"
-                  ? "bg-rose-500/10 text-rose-400 border-rose-500/30"
-                  : notif.type === "SUCCESS"
-                  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
-                  : "bg-cyan-500/10 text-cyan-400 border-cyan-500/30"
-              }`}>
-                <Bell className="w-4 h-4" />
-              </div>
-
-              <div className="flex-1 min-w-0 space-y-1">
-                <div className="flex justify-between items-center">
-                  <h4 className="text-xs font-bold text-slate-100 flex items-center gap-2">
-                    {notif.title}
-                    {!notif.read && (
-                      <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
-                    )}
-                  </h4>
-                  <span className="text-[10px] font-mono text-slate-500">
-                    {new Date(notif.date).toLocaleString("fr-FR")}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-300 font-sans">{notif.desc}</p>
-              </div>
-            </div>
-          ))
-        ) : (
-          <div className="glass p-8 rounded-2xl border border-slate-800 text-center font-mono text-xs text-slate-400">
-            Aucune notification à afficher.
+        {loading && notifications.length === 0 ? (
+          <div className="p-12 rounded-2xl border border-slate-800 bg-slate-900/40 flex flex-col items-center justify-center gap-3 text-slate-400">
+            <Loader2 className="w-6 h-6 text-cyan-400 animate-spin" />
+            <p className="text-xs font-mono">Chargement de vos notifications...</p>
           </div>
-        )}
+        ) : notifications.length > 0 ? (
+          notifications.map((notif) => (
+            <NotificationCard
+              key={notif.id}
+              notification={notif}
+              onMarkAsRead={markAsRead}
+              currentLang="fr"
+            />
+          ))
+        ) : !error ? (
+          <div className="p-12 rounded-2xl border border-slate-800 bg-slate-900/40 flex flex-col items-center justify-center text-center gap-2">
+            <Inbox className="w-8 h-8 text-slate-600" />
+            <p className="text-sm font-semibold text-slate-200">Aucune notification à afficher</p>
+            <p className="text-xs text-slate-500">
+              {isUnreadOnly
+                ? "Vous avez consulté toutes vos notifications."
+                : "Vos alertes personnelles apparaîtront ici en temps réel."}
+            </p>
+          </div>
+        ) : null}
       </div>
     </div>
   );

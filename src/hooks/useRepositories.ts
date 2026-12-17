@@ -363,7 +363,11 @@ export function useReadNotifications(userId: string | undefined) {
 
   const updateReadIds = (updateFn: string[] | ((prev: string[]) => string[])) => {
     setReadIds((prev) => {
-      const nextIds = typeof updateFn === "function" ? updateFn(prev) : updateFn;
+      const rawNext = typeof updateFn === "function" ? updateFn(prev) : updateFn;
+      const deduped = Array.from(
+        new Set((rawNext || []).filter((id): id is string => typeof id === "string" && id.trim().length > 0))
+      );
+      const nextIds = deduped.length > 500 ? deduped.slice(deduped.length - 500) : deduped;
       if (userId) {
         import("firebase/firestore").then(({ setDoc, doc }) => {
           setDoc(doc(db, "user_preferences", userId), { readNotificationIds: nextIds }, { merge: true }).catch(console.error);

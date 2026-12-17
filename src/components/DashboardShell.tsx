@@ -742,6 +742,7 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                   events={events}
                   readIds={[]}
                   setReadIds={() => {}}
+                  onCloseDrawer={() => setIsNotificationsOpen(false)}
                 />
               </Suspense>
             </div>

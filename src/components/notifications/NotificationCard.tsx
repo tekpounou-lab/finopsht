@@ -4,6 +4,7 @@ import {
   NotificationSeverity, 
   NotificationType 
 } from "../../types/notifications";
+import { sanitizeNotificationActionUrl } from "../../repositories/NotificationRepository";
 import { 
   Bell, 
   Flame, 
@@ -25,6 +26,7 @@ interface NotificationCardProps {
   notification: AppNotification;
   onMarkAsRead: (id: string, read?: boolean) => void;
   onDelete?: (id: string) => void;
+  onNavigate?: () => void;
   currentLang?: "fr" | "en" | "ht";
 }
 
@@ -32,8 +34,10 @@ export const NotificationCard: React.FC<NotificationCardProps> = ({
   notification,
   onMarkAsRead,
   onDelete,
+  onNavigate,
   currentLang = "fr"
 }) => {
+  const safeActionUrl = sanitizeNotificationActionUrl(notification.actionUrl);
   const getSeverityBadge = (severity: NotificationSeverity) => {
     switch (severity) {
       case "CRITICAL":
@@ -185,9 +189,16 @@ export const NotificationCard: React.FC<NotificationCardProps> = ({
               ))}
             </div>
           )}
-          {notification.actionUrl && (
+          {safeActionUrl && (
             <a
-              href={notification.actionUrl}
+              href={safeActionUrl}
+              rel={safeActionUrl.startsWith("https://") ? "noopener noreferrer" : undefined}
+              onClick={() => {
+                if (!notification.read) {
+                  onMarkAsRead(notification.id, true);
+                }
+                onNavigate?.();
+              }}
               className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 transition"
             >
               Voir détails

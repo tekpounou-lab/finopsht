@@ -22,6 +22,7 @@ export interface AppNotification {
   target_roles?: Role[];
   targetUserId?: string;
   target_user_id?: string;
+  isBroadcast?: boolean;
   type: NotificationType;
   severity: NotificationSeverity;
   title: string;
@@ -43,6 +44,7 @@ export interface CreateNotificationDTO {
   businessId: string;
   targetRoles?: Role[];
   targetUserId?: string;
+  isBroadcast?: boolean;
   type: NotificationType;
   severity?: NotificationSeverity;
   title: string;
