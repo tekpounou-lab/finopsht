@@ -299,7 +299,10 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
   const isInternalSdkAssertion =
     rawMsg.includes("INTERNAL ASSERTION FAILED") ||
-    rawMsg.includes("nullValue") ||
+    rawMsg.includes("ID: b815") ||
+    rawMsg.includes("nullValue");
+
+  const isTransientTransport =
     rawMsg.includes("ping timeout") ||
     rawMsg.includes("latency ping");
 
@@ -326,8 +329,13 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   }
 
   if (isInternalSdkAssertion) {
+    logger.error('Firestore Fatal SDK Assertion Captured:', errInfo);
+    throw new Error(`Erreur interne deterministe du client Firestore (INTERNAL ASSERTION FAILED): ${rawMsg}`);
+  }
+
+  if (isTransientTransport) {
     logger.warn('Firestore Transport Notice:', errInfo);
-    throw new Error(`Une interruption temporaire du réseau Firestore s'est produite. L'opération va être réessayée.`);
+    throw new Error(`Une interruption temporaire du réseau Firestore s'est produite.`);
   }
 
   logger.error('Firestore Error Captured:', errInfo);
@@ -348,7 +356,7 @@ export function getDbWriteBatch() {
 }
 
 // Resilient Firestore retry & backoff utilities
-export { withFirestoreRetry, isRetriableFirestoreError, calculateBackoffDelay } from "../services/firestore/firestoreRetry";
+export { withFirestoreRetry, isRetriableFirestoreError, isDeterministicFirestoreError, calculateBackoffDelay } from "../services/firestore/firestoreRetry";
 
 // Firebase Analytics (GA4) centralized integration utilities
 export { initAnalytics, sendEvent, setAnalyticsConsent, setAnalyticsUser, trackPageView } from "./analytics";

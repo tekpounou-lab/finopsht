@@ -107,9 +107,9 @@ class EnterpriseWorkflowEngine {
         initiatorId: event.payload.employeeId
       });
 
-      if (approvalInstanceId) {
+      if (approvalInstanceId && typeof event.payload?.id === "string" && event.payload.id.trim() && typeof event.businessId === "string" && event.businessId.trim()) {
         // Update workflow to waiting
-        const instances = await WorkflowRepository.findActiveByEntity(event.payload.id, event.businessId);
+        const instances = await WorkflowRepository.findActiveByEntity(event.payload.id.trim(), event.businessId.trim());
         const inst = instances.find(i => i.id === workflowInstanceId);
         if (inst) {
           await WorkflowRepository.saveInstance({
@@ -243,7 +243,10 @@ class EnterpriseWorkflowEngine {
       });
 
       // Complete the workflow instance
-      const instances = await WorkflowRepository.findActiveByEntity(entityId, event.businessId);
+      if (typeof entityId !== "string" || !entityId.trim() || typeof event.businessId !== "string" || !event.businessId.trim()) {
+        return;
+      }
+      const instances = await WorkflowRepository.findActiveByEntity(entityId.trim(), event.businessId.trim());
       const instance = instances.find(i => i.id === workflowInstanceId);
       if (instance) {
         await WorkflowRepository.saveInstance({
@@ -270,7 +273,10 @@ class EnterpriseWorkflowEngine {
         role: "SYSTEM" 
       });
 
-      const instances = await WorkflowRepository.findActiveByEntity(entityId, event.businessId);
+      if (typeof entityId !== "string" || !entityId.trim() || typeof event.businessId !== "string" || !event.businessId.trim()) {
+        return;
+      }
+      const instances = await WorkflowRepository.findActiveByEntity(entityId.trim(), event.businessId.trim());
       const instance = instances.find(i => i.id === workflowInstanceId);
       if (instance) {
         await WorkflowRepository.saveInstance({
@@ -388,10 +394,31 @@ class EnterpriseWorkflowEngine {
   }
 
   private async updateActiveWorkflows(event: any): Promise<void> {
-    const entityId = event.payload?.employeeId || event.payload?.id || event.payload?.leaveId;
-    if (!entityId || !event.businessId) return;
+    // Only query workflow_instances for events that actually drive workflow state transitions
+    const WORKFLOW_TRANSITION_EVENTS = new Set([
+      "InvitationAccepted",
+      "LeaveApproved",
+      "LeaveRejected",
+    ]);
+    if (!event || !WORKFLOW_TRANSITION_EVENTS.has(event.type)) {
+      return;
+    }
 
-    const activeWorkflows = await WorkflowRepository.findActiveByEntity(entityId, event.businessId);
+    const rawEntityId = event.payload?.employeeId ?? event.payload?.id ?? event.payload?.leaveId;
+    const rawBusinessId = event.businessId;
+    if (
+      typeof rawEntityId !== "string" ||
+      !rawEntityId.trim() ||
+      typeof rawBusinessId !== "string" ||
+      !rawBusinessId.trim()
+    ) {
+      return;
+    }
+
+    const activeWorkflows = await WorkflowRepository.findActiveByEntity(
+      rawEntityId.trim(),
+      rawBusinessId.trim()
+    );
 
     for (const workflow of activeWorkflows) {
       let shouldUpdate = false;

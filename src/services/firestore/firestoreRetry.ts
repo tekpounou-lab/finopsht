@@ -41,13 +41,50 @@ export function isQuotaExceededError(error: any): boolean {
 }
 
 /**
+ * Identifies deterministic / fatal Firestore errors that MUST NEVER be retried:
+ * - Firestore SDK internal assertions (e.g., ID: b815 / ca9 poisoned AsyncQueue)
+ * - Client-side TypeError / serialization errors (e.g., "Cannot use 'in' operator to search for 'nullValue' in null")
+ * - Authorization, schema, index, or invalid-argument errors
+ */
+export function isDeterministicFirestoreError(error: any): boolean {
+  if (!error) return false;
+  if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) {
+    return true;
+  }
+
+  const message = (typeof error === "string" ? error : error?.message || String(error)).toLowerCase();
+  const code = (error?.code || "").toLowerCase();
+  const name = (error?.name || "").toLowerCase();
+
+  return (
+    name === "typeerror" ||
+    message.includes("internal assertion failed") ||
+    message.includes("unexpected state") ||
+    message.includes("id: b815") ||
+    message.includes("id: ca9") ||
+    message.includes("cannot use 'in' operator") ||
+    message.includes("nullvalue") ||
+    code.includes("permission-denied") ||
+    code.includes("unauthenticated") ||
+    code.includes("invalid-argument") ||
+    code.includes("failed-precondition") ||
+    code.includes("not-found") ||
+    code.includes("already-exists") ||
+    code.includes("out-of-range") ||
+    code.includes("unimplemented") ||
+    code.includes("data-loss") ||
+    message.includes("missing or insufficient permissions")
+  );
+}
+
+/**
  * Determines whether a given Firestore error is transient and safe to retry.
  */
 export function isRetriableFirestoreError(error: any): boolean {
   if (!error) return false;
 
-  // Unrecoverable daily quota caps should NOT be retried immediately
-  if (isQuotaExceededError(error)) {
+  // Unrecoverable daily quota caps and deterministic/fatal SDK errors MUST NOT be retried
+  if (isQuotaExceededError(error) || isDeterministicFirestoreError(error)) {
     return false;
   }
 
@@ -66,7 +103,7 @@ export function isRetriableFirestoreError(error: any): boolean {
     return true;
   }
 
-  // Transient Transport / Availability / Deserialization checks
+  // Genuinely transient transport / availability checks
   if (
     message.includes("unavailable") ||
     message.includes("client is offline") ||
@@ -76,11 +113,6 @@ export function isRetriableFirestoreError(error: any): boolean {
     message.includes("aborted") ||
     message.includes("network error") ||
     message.includes("networkrequestfailed") ||
-    message.includes("nullvalue") ||
-    message.includes("cannot use 'in' operator") ||
-    message.includes("search for 'nullvalue'") ||
-    message.includes("interruption temporaire") ||
-    message.includes("internal assertion") ||
     message.includes("ping timeout") ||
     code.includes("unavailable") ||
     code.includes("deadline-exceeded") ||

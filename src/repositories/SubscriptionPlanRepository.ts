@@ -1,5 +1,5 @@
 import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
-import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { auth, db, handleFirestoreError, isDeterministicFirestoreError, OperationType } from "../lib/firebase";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 
 import {
@@ -70,7 +70,11 @@ export class SubscriptionPlanRepository {
 
       return plans;
     } catch (error) {
-      console.warn("[SubscriptionPlanRepository] Error fetching subscription_plans, fallback to defaults:", error);
+      if (isDeterministicFirestoreError(error)) {
+        console.error("[SubscriptionPlanRepository] Deterministic Firestore error fetching subscription_plans:", error);
+        throw error;
+      }
+      console.warn("[SubscriptionPlanRepository] Transient/offline error fetching subscription_plans, fallback to defaults:", error);
       return [...DEFAULT_SUBSCRIPTION_PLANS].sort((a, b) => a.priceUsd - b.priceUsd);
     }
   }
@@ -79,8 +83,12 @@ export class SubscriptionPlanRepository {
    * Fetches a single plan by code/id.
    */
   static async getPlanById(planId: string): Promise<SubscriptionPlanDocument | null> {
+    if (typeof planId !== "string" || !planId.trim()) {
+      throw new TypeError(`[SubscriptionPlanRepository.getPlanById] Invalid "planId": expected non-empty string, received ${planId === null ? "null" : typeof planId}.`);
+    }
+    const safePlanId = planId.trim();
     try {
-      const docSnap = await getDoc(doc(db, this.collectionName, planId));
+      const docSnap = await getDoc(doc(db, this.collectionName, safePlanId));
       if (docSnap.exists()) {
         const data = docSnap.data() as SubscriptionPlanDocument;
         return {
@@ -91,10 +99,14 @@ export class SubscriptionPlanRepository {
           userLimit: data.userLimit ?? 10
         };
       }
-      return DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === planId) || null;
+      return DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === safePlanId) || null;
     } catch (error) {
-      console.warn(`[SubscriptionPlanRepository] Error fetching plan ${planId}:`, error);
-      return DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === planId) || null;
+      if (isDeterministicFirestoreError(error)) {
+        console.error(`[SubscriptionPlanRepository] Deterministic Firestore error fetching plan ${safePlanId}:`, error);
+        throw error;
+      }
+      console.warn(`[SubscriptionPlanRepository] Transient/offline error fetching plan ${safePlanId}:`, error);
+      return DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === safePlanId) || null;
     }
   }
 
@@ -158,8 +170,12 @@ export class SubscriptionPlanRepository {
     planId: string,
     actor?: { uid: string; email: string; name: string }
   ): Promise<void> {
+    if (typeof planId !== "string" || !planId.trim()) {
+      throw new TypeError(`[SubscriptionPlanRepository.deletePlan] Invalid "planId": expected non-empty string, received ${planId === null ? "null" : typeof planId}.`);
+    }
+    const safePlanId = planId.trim();
     try {
-      const docRef = doc(db, this.collectionName, planId);
+      const docRef = doc(db, this.collectionName, safePlanId);
       await deleteDoc(docRef);
 
       if (actor) {

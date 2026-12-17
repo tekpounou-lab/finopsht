@@ -15,6 +15,23 @@ import {
 import { WorkflowInstance, WorkflowDefinition, WorkflowStatus } from "./types";
 import { CacheInvalidationService } from "../../services/performance/CacheInvalidationService";
 
+const ACTIVE_WORKFLOW_STATUSES: readonly WorkflowStatus[] = [
+  "PENDING",
+  "RUNNING",
+  "WAITING_APPROVAL",
+];
+
+function requireValidStringParam(value: unknown, fieldName: string, methodName: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`[WorkflowRepository.${methodName}] Invalid "${fieldName}": expected non-empty string, received ${value === null ? "null" : typeof value}.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new TypeError(`[WorkflowRepository.${methodName}] Invalid "${fieldName}": must be a non-empty string.`);
+  }
+  return trimmed;
+}
+
 export class WorkflowRepository {
   private static INSTANCE_COLLECTION = "workflow_instances";
   private static DEFINITION_COLLECTION = "workflow_definitions";
@@ -29,30 +46,35 @@ export class WorkflowRepository {
     if (!auth.currentUser || !instance?.id || !instance?.businessId) {
       return;
     }
-    const path = `${this.INSTANCE_COLLECTION}/${instance.id}`;
+    const safeId = requireValidStringParam(instance.id, "instance.id", "saveInstance");
+    const safeBusinessId = requireValidStringParam(
+      instance.businessId || (instance as any).business_id,
+      "instance.businessId",
+      "saveInstance"
+    );
+    const path = `${this.INSTANCE_COLLECTION}/${safeId}`;
     const payload = {
       ...instance,
-      business_id: instance.businessId || (instance as any).business_id,
-      businessId: instance.businessId || (instance as any).business_id,
+      id: safeId,
+      business_id: safeBusinessId,
+      businessId: safeBusinessId,
       updatedAt: new Date().toISOString()
     };
     try {
       await withFirestoreRetry(
-        () => setDoc(doc(db, this.INSTANCE_COLLECTION, instance.id), payload),
+        () => setDoc(doc(db, this.INSTANCE_COLLECTION, safeId), payload),
         { tag: "WorkflowRepository.saveInstance" }
       );
       this.invalidateCache();
-      CacheInvalidationService.sweepLocal(instance.businessId);
+      CacheInvalidationService.sweepLocal(safeBusinessId);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   }
 
   static async getInstance(id: string): Promise<WorkflowInstance | null> {
-    if (!id) {
-      return null;
-    }
-    const cacheKey = `inst_${id}`;
+    const safeId = requireValidStringParam(id, "id", "getInstance");
+    const cacheKey = `inst_${safeId}`;
     const cached = this.cache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < this.CACHE_TTL_MS) {
       return cached.data;
@@ -60,7 +82,7 @@ export class WorkflowRepository {
 
     try {
       const snap = await withFirestoreRetry(
-        () => getDoc(doc(db, this.INSTANCE_COLLECTION, id)),
+        () => getDoc(doc(db, this.INSTANCE_COLLECTION, safeId)),
         { tag: "WorkflowRepository.getInstance" }
       );
       if (!snap.exists()) return null;
@@ -68,18 +90,20 @@ export class WorkflowRepository {
       this.cache.set(cacheKey, { data, timestamp: Date.now() });
       return data;
     } catch (error) {
-      logFirestoreError(error, OperationType.GET, `${this.INSTANCE_COLLECTION}/${id}`);
-      return null;
+      logFirestoreError(error, OperationType.GET, `${this.INSTANCE_COLLECTION}/${safeId}`);
+      throw error;
     }
   }
 
   static async updateInstanceStatus(id: string, status: WorkflowStatus, historyEntry?: any): Promise<void> {
-    if (!auth.currentUser || !id) {
+    if (!auth.currentUser) {
       return;
     }
-    const path = `${this.INSTANCE_COLLECTION}/${id}`;
+    const safeId = requireValidStringParam(id, "id", "updateInstanceStatus");
+    const safeStatus = requireValidStringParam(status, "status", "updateInstanceStatus") as WorkflowStatus;
+    const path = `${this.INSTANCE_COLLECTION}/${safeId}`;
     try {
-      const ref = doc(db, this.INSTANCE_COLLECTION, id);
+      const ref = doc(db, this.INSTANCE_COLLECTION, safeId);
       const snap = await withFirestoreRetry(
         () => getDoc(ref),
         { tag: "WorkflowRepository.updateInstanceStatus:get" }
@@ -90,7 +114,7 @@ export class WorkflowRepository {
       const newHistory = historyEntry ? [...(current.history || []), historyEntry] : current.history;
       await withFirestoreRetry(
         () => updateDoc(ref, {
-          status,
+          status: safeStatus,
           updatedAt: new Date().toISOString(),
           history: newHistory
         }),
@@ -104,15 +128,14 @@ export class WorkflowRepository {
   }
 
   static async findActiveByEntity(entityId: string, businessId: string): Promise<WorkflowInstance[]> {
-    if (!businessId || !entityId) {
-      return [];
-    }
+    const safeEntityId = requireValidStringParam(entityId, "entityId", "findActiveByEntity");
+    const safeBusinessId = requireValidStringParam(businessId, "businessId", "findActiveByEntity");
     try {
       const q = query(
         collection(db, this.INSTANCE_COLLECTION),
-        where("businessId", "==", businessId),
-        where("entityId", "==", entityId),
-        where("status", "in", ["PENDING", "RUNNING", "WAITING_APPROVAL"])
+        where("businessId", "==", safeBusinessId),
+        where("entityId", "==", safeEntityId),
+        where("status", "in", [...ACTIVE_WORKFLOW_STATUSES])
       );
       const snap = await withFirestoreRetry(
         () => getDocs(q),
@@ -121,19 +144,17 @@ export class WorkflowRepository {
       return snap.docs.map(d => d.data() as WorkflowInstance);
     } catch (error) {
       logFirestoreError(error, OperationType.GET, this.INSTANCE_COLLECTION);
-      return [];
+      throw error;
     }
   }
 
   static async findAllActive(businessId: string): Promise<WorkflowInstance[]> {
-    if (!businessId) {
-      return [];
-    }
+    const safeBusinessId = requireValidStringParam(businessId, "businessId", "findAllActive");
     try {
       const q = query(
         collection(db, this.INSTANCE_COLLECTION),
-        where("businessId", "==", businessId),
-        where("status", "in", ["PENDING", "RUNNING", "WAITING_APPROVAL"])
+        where("businessId", "==", safeBusinessId),
+        where("status", "in", [...ACTIVE_WORKFLOW_STATUSES])
       );
       const snap = await withFirestoreRetry(
         () => getDocs(q),
@@ -142,30 +163,34 @@ export class WorkflowRepository {
       return snap.docs.map(d => d.data() as WorkflowInstance);
     } catch (error) {
       logFirestoreError(error, OperationType.GET, this.INSTANCE_COLLECTION);
-      return [];
+      throw error;
     }
   }
 
   static async listInstances(businessId: string, filterStatus?: string, limitTo: number = 50): Promise<WorkflowInstance[]> {
-    if (!businessId) {
-      return [];
-    }
+    const safeBusinessId = requireValidStringParam(businessId, "businessId", "listInstances");
+    const safeLimit = Number.isInteger(limitTo) && limitTo > 0 ? limitTo : 50;
+    const hasSpecificFilter =
+      filterStatus !== undefined &&
+      filterStatus !== null &&
+      filterStatus !== "ALL";
+    const safeFilterStatus = hasSpecificFilter
+      ? requireValidStringParam(filterStatus, "filterStatus", "listInstances")
+      : undefined;
+
     try {
-      let q;
-      if (filterStatus && filterStatus !== "ALL") {
-        q = query(
-          collection(db, this.INSTANCE_COLLECTION),
-          where("businessId", "==", businessId),
-          where("status", "==", filterStatus),
-          limit(limitTo)
-        );
-      } else {
-        q = query(
-          collection(db, this.INSTANCE_COLLECTION),
-          where("businessId", "==", businessId),
-          limit(limitTo)
-        );
-      }
+      const q = safeFilterStatus
+        ? query(
+            collection(db, this.INSTANCE_COLLECTION),
+            where("businessId", "==", safeBusinessId),
+            where("status", "==", safeFilterStatus),
+            limit(safeLimit)
+          )
+        : query(
+            collection(db, this.INSTANCE_COLLECTION),
+            where("businessId", "==", safeBusinessId),
+            limit(safeLimit)
+          );
       const snap = await withFirestoreRetry(
         () => getDocs(q),
         { tag: "WorkflowRepository.listInstances" }
@@ -173,7 +198,7 @@ export class WorkflowRepository {
       return snap.docs.map(d => d.data() as WorkflowInstance);
     } catch (error) {
       logFirestoreError(error, OperationType.GET, this.INSTANCE_COLLECTION);
-      return [];
+      throw error;
     }
   }
 
@@ -195,29 +220,25 @@ export class WorkflowRepository {
   }
 
   static async getDefinition(id: string): Promise<WorkflowDefinition | null> {
-    if (!id) {
-      return null;
-    }
+    const safeId = requireValidStringParam(id, "id", "getDefinition");
     try {
       const snap = await withFirestoreRetry(
-        () => getDoc(doc(db, this.DEFINITION_COLLECTION, id)),
+        () => getDoc(doc(db, this.DEFINITION_COLLECTION, safeId)),
         { tag: "WorkflowRepository.getDefinition" }
       );
       return snap.exists() ? (snap.data() as WorkflowDefinition) : null;
     } catch (error) {
-      logFirestoreError(error, OperationType.GET, `${this.DEFINITION_COLLECTION}/${id}`);
-      return null;
+      logFirestoreError(error, OperationType.GET, `${this.DEFINITION_COLLECTION}/${safeId}`);
+      throw error;
     }
   }
 
   static async listDefinitions(businessId: string): Promise<WorkflowDefinition[]> {
-    if (!businessId) {
-      return [];
-    }
+    const safeBusinessId = requireValidStringParam(businessId, "businessId", "listDefinitions");
     try {
       const q = query(
         collection(db, this.DEFINITION_COLLECTION),
-        where("businessId", "==", businessId)
+        where("businessId", "==", safeBusinessId)
       );
       const snap = await withFirestoreRetry(
         () => getDocs(q),
@@ -226,7 +247,7 @@ export class WorkflowRepository {
       return snap.docs.map(d => d.data() as WorkflowDefinition);
     } catch (error) {
       logFirestoreError(error, OperationType.GET, this.DEFINITION_COLLECTION);
-      return [];
+      throw error;
     }
   }
 
