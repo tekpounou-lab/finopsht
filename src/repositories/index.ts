@@ -443,6 +443,21 @@ const inMemoryFeaturesStore = new Map<string, FeatureMatrix>();
  * SubscriptionRepository checks and keeps track of business tenant plans
  */
 export const SubscriptionRepository = {
+  /**
+   * Read-only authoritative lookup of `subscriptions/{business_id}` without synthesizing a fallback plan.
+   */
+  async getAuthoritativeSubscription(business_id: string): Promise<Record<string, any> | null> {
+    if (!business_id || !auth.currentUser) return null;
+    try {
+      const snap = await getDoc(doc(db, "subscriptions", business_id));
+      if (!snap.exists()) return null;
+      return { id: snap.id, ...snap.data() };
+    } catch (error: any) {
+      console.warn("[SubscriptionRepository] Authoritative subscription read failed:", error?.message || error);
+      return null;
+    }
+  },
+
   async getWorkspaceSubscription(business_id: string): Promise<SubscriptionData> {
     if (inMemorySubscriptionStore.has(business_id)) {
       return inMemorySubscriptionStore.get(business_id)!;

@@ -1,8 +1,11 @@
 import { useState, useEffect } from "react";
-import { db } from "../../../lib/firebase";
+import { auth, db } from "../../../lib/firebase";
+import { onAuthStateChanged } from "firebase/auth";
 import { collection, query, limit, orderBy, onSnapshot } from "firebase/firestore";
 import { ForensicLog } from "../../../types";
 import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../../utils/resilientFirestore";
+import { isAuthorizedSuperAdminSession } from "./useTenantManagement";
+import { useIdentity } from "../../../modules/identity/IdentityContext";
 
 export interface SystemMetrics {
   cpuUsage: number;
@@ -14,6 +17,8 @@ export interface SystemMetrics {
 }
 
 export function useSystemHealth() {
+  const { identity, loading: identityLoading } = useIdentity();
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [metrics, setMetrics] = useState<SystemMetrics>({
     cpuUsage: 18,
     memoryUsage: 42,
@@ -25,6 +30,20 @@ export function useSystemHealth() {
 
   const [auditLogs, setAuditLogs] = useState<ForensicLog[]>([]);
   const [loadingAudit, setLoadingAudit] = useState(true);
+
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      setAuthUid(fbUser?.uid || null);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  const canQueryGlobalForensics = isAuthorizedSuperAdminSession(
+    authUid,
+    identity?.role || null,
+    identity?.user_uid || null,
+    identityLoading
+  );
 
   // Pulse metrics to simulate live server telemetry
   useEffect(() => {
@@ -41,9 +60,10 @@ export function useSystemHealth() {
     return () => clearInterval(interval);
   }, []);
 
-  // Listen to recent forensic logs (bounded & quota-guarded)
+  // Listen to recent forensic logs (bounded, quota-guarded, and strictly gated on SUPER_ADMIN)
   useEffect(() => {
-    if (isFirestoreQuotaExhausted()) {
+    if (!canQueryGlobalForensics || isFirestoreQuotaExhausted()) {
+      setAuditLogs([]);
       setLoadingAudit(false);
       return;
     }
@@ -70,7 +90,7 @@ export function useSystemHealth() {
     } catch (e) {
       setLoadingAudit(false);
     }
-  }, []);
+  }, [canQueryGlobalForensics]);
 
   return {
     metrics,

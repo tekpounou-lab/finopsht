@@ -27,9 +27,12 @@ import { lazyWithRetry } from "../utils/lazyWithRetry";
 import { SubscriptionPlanRepository, SubscriptionPlanDocument, SubscriptionRepository } from "../repositories";
 import { SubscriptionService } from "../services/billing/SubscriptionService";
 import { auth, db } from "../lib/firebase";
+import { onAuthStateChanged } from "firebase/auth";
 import { collection, onSnapshot, getDocs, query, limit } from "firebase/firestore";
 import { toast } from "sonner";
 import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
+import { isAuthorizedSuperAdminSession } from "./superadmin/hooks/useTenantManagement";
+import { useIdentity } from "../modules/identity/IdentityContext";
 
 // Lazy-load heavyweight sub-modules for performance & resilient dynamic loading
 const SuperAdminPlanManager = lazyWithRetry(() => 
@@ -98,7 +101,9 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
     createTenant,
   } = useTenantManagement();
 
-  // SSOT Listeners for Global Infrastructure Components
+  // SSOT Listeners for Global Infrastructure Components (strictly gated on coherent authenticated SUPER_ADMIN)
+  const { identity, loading: identityLoading } = useIdentity();
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [events, setEvents] = useState<any[]>([]);
   const [departments, setDepartments] = useState<any[]>([]);
   const [branches, setBranches] = useState<any[]>([]);
@@ -107,7 +112,30 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
   const [employeeBadges, setEmployeeBadges] = useState<any[]>([]);
 
   useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      setAuthUid(fbUser?.uid || null);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  const canQueryPlatformCollections = isAuthorizedSuperAdminSession(
+    authUid,
+    identity?.role || null,
+    identity?.user_uid || null,
+    identityLoading
+  );
+
+  useEffect(() => {
     let active = true;
+    if (!canQueryPlatformCollections) {
+      setEvents([]);
+      setDepartments([]);
+      setBranches([]);
+      setInvitations([]);
+      setEmployeeContracts([]);
+      setEmployeeBadges([]);
+      return;
+    }
     if (isFirestoreQuotaExhausted()) return;
 
     const unsubEvents = onSnapshot(
@@ -149,7 +177,7 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
       active = false;
       unsubEvents();
     };
-  }, []);
+  }, [canQueryPlatformCollections]);
 
   // 2. System Health & Telemetry Hook
   const { metrics, auditLogs, loadingAudit } = useSystemHealth();
@@ -486,7 +514,7 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
         <TenantDetailsDrawer
           tenant={selectedTenant}
           onClose={() => setSelectedTenant(null)}
-          onUpdatePlan={updateTenantPlan}
+          onUpdatePlan={handleAssignTenantPlan}
           onApproveTenant={approveTenant}
           onRejectTenant={rejectTenant}
         />

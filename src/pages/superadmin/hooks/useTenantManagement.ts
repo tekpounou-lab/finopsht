@@ -1,9 +1,11 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
-import { db } from "../../../lib/firebase";
+import { auth, db } from "../../../lib/firebase";
+import { onAuthStateChanged } from "firebase/auth";
 import { collection, query, limit, onSnapshot, doc, updateDoc, setDoc, deleteDoc, addDoc, serverTimestamp } from "firebase/firestore";
 import { Business } from "../../../types";
 import { toast } from "sonner";
 import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../../../utils/resilientFirestore";
+import { useIdentity } from "../../../modules/identity/IdentityContext";
 
 export interface TenantWithStats extends Business {
   plan?: string;
@@ -14,6 +16,55 @@ export interface TenantWithStats extends Business {
   databaseUsageBytes?: number;
   businessStatus?: string;
   business_status?: string;
+  /** Authoritative subscription document from `subscriptions/{businessId}` when available */
+  subscriptionRecord?: Record<string, any> | null;
+  subscription?: Record<string, any> | null;
+}
+
+/**
+ * Pure guard ensuring global SUPER_ADMIN Firestore listeners are mounted ONLY
+ * when Firebase Auth has an active user, IdentityContext has finished resolving
+ * that exact same UID (`identityUid === authUid`), and the resolved role is strictly SUPER_ADMIN.
+ * Prevents cross-tab auth-switch races where a stale role from a previous session is still in memory.
+ */
+export function isAuthorizedSuperAdminSession(
+  authUid: string | null | undefined,
+  resolvedRole: string | null | undefined,
+  identityUid: string | null | undefined,
+  identityLoading: boolean
+): boolean {
+  if (identityLoading) {
+    return false;
+  }
+  if (!authUid || typeof authUid !== "string" || authUid.trim() === "") {
+    return false;
+  }
+  if (!identityUid || typeof identityUid !== "string" || identityUid.trim() === "") {
+    return false;
+  }
+  if (authUid.trim() !== identityUid.trim()) {
+    return false;
+  }
+  return String(resolvedRole || "").trim().toUpperCase() === "SUPER_ADMIN";
+}
+
+/**
+ * Pure merge helper combining `businesses/{id}` with authoritative `subscriptions/{id}`
+ * without overwriting the active plan when a paid plan change is `PENDING_PAYMENT`.
+ */
+export function mergeTenantSubscriptionData(
+  tenant: TenantWithStats,
+  subscriptionRecord?: Record<string, any> | null
+): TenantWithStats {
+  if (!subscriptionRecord) return tenant;
+  return {
+    ...tenant,
+    subscriptionRecord,
+    subscription: {
+      ...((tenant as any).subscription || {}),
+      ...subscriptionRecord,
+    },
+  };
 }
 
 export function checkIsPending(t: any): boolean {
@@ -72,6 +123,8 @@ export function checkIsActive(t: any): boolean {
 }
 
 export function useTenantManagement() {
+  const { identity, loading: identityLoading } = useIdentity();
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [tenants, setTenants] = useState<TenantWithStats[]>([]);
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [allEmployees, setAllEmployees] = useState<any[]>([]);
@@ -83,10 +136,54 @@ export function useTenantManagement() {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
   useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      setAuthUid(fbUser?.uid || null);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  const resolvedRole = identity?.role || null;
+  const resolvedIdentityUid = identity?.user_uid || null;
+  const canQueryGlobalCollections = isAuthorizedSuperAdminSession(
+    authUid,
+    resolvedRole,
+    resolvedIdentityUid,
+    identityLoading
+  );
+
+  useEffect(() => {
+    // Wait while auth/identity is hydrating or mismatched; never fire unguarded global listeners
+    if (!canQueryGlobalCollections) {
+      setTenants([]);
+      setAllUsers([]);
+      setAllEmployees([]);
+      setSelectedTenant(null);
+      const isIdentitySyncedForCurrentUser =
+        Boolean(authUid) &&
+        Boolean(resolvedIdentityUid) &&
+        authUid === resolvedIdentityUid;
+
+      if (identityLoading || (authUid && !isIdentitySyncedForCurrentUser)) {
+        setLoading(true);
+        setError(null);
+      } else {
+        setLoading(false);
+        if (isIdentitySyncedForCurrentUser && resolvedRole && String(resolvedRole).toUpperCase() !== "SUPER_ADMIN") {
+          setError(
+            `Session active non autorisée pour la console Super Admin (rôle détecté : ${String(resolvedRole).toUpperCase()}). Reconnectez-vous en SUPER_ADMIN.`
+          );
+        } else {
+          setError(null);
+        }
+      }
+      return;
+    }
+
     let bizTenants: TenantWithStats[] = [];
     let userPendingTenants: TenantWithStats[] = [];
     let currentUsers: any[] = [];
     let currentEmployees: any[] = [];
+    const subscriptionsByBizId = new Map<string, Record<string, any>>();
 
     const mergeTenants = (bizList: TenantWithStats[], userList: TenantWithStats[]) => {
       const bizMap = new Map<string, TenantWithStats>();
@@ -107,8 +204,9 @@ export function useTenantManagement() {
       const combined = Array.from(bizMap.values()).map(t => {
         const uCount = currentUsers.filter(u => (u.business_id || u.businessId || u.companyId) === t.id).length;
         const eCount = currentEmployees.filter(e => (e.business_id || e.businessId) === t.id).length;
+        const merged = mergeTenantSubscriptionData(t, subscriptionsByBizId.get(t.id) || null);
         return {
-          ...t,
+          ...merged,
           userCount: uCount > 0 ? uCount : 1,
           employeeCount: eCount,
         };
@@ -135,6 +233,7 @@ export function useTenantManagement() {
     const unsubBiz = onSnapshot(
       query(collection(db, "businesses"), limit(200)),
       (snapshot) => {
+        setError(null);
         bizTenants = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
           ...docSnap.data(),
@@ -147,6 +246,21 @@ export function useTenantManagement() {
         setError(error.message || String(error));
         toast.error("Erreur de chargement des organisations.");
         setLoading(false);
+      }
+    );
+
+    const unsubSubscriptions = onSnapshot(
+      query(collection(db, "subscriptions"), limit(200)),
+      (snapshot) => {
+        subscriptionsByBizId.clear();
+        snapshot.docs.forEach((docSnap) => {
+          subscriptionsByBizId.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+        });
+        mergeTenants(bizTenants, userPendingTenants);
+      },
+      (error) => {
+        if (isQuotaExceededError(error)) markFirestoreQuotaExceeded();
+        console.warn("[useTenantManagement] Subscriptions snapshot listener warning:", error);
       }
     );
 
@@ -200,10 +314,11 @@ export function useTenantManagement() {
 
     return () => {
       unsubBiz();
+      unsubSubscriptions();
       unsubUsers();
       unsubEmployees();
     };
-  }, []);
+  }, [canQueryGlobalCollections, authUid, resolvedRole, resolvedIdentityUid, identityLoading]);
 
   const filteredTenants = useMemo(() => {
     return tenants.filter((t) => {

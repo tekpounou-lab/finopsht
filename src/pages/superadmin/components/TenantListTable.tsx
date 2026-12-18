@@ -1,5 +1,6 @@
 import React from "react";
 import { TenantWithStats, checkIsPending, checkIsSuspended } from "../hooks/useTenantManagement";
+import { resolveSubscriptionViewModel } from "../../../services/billing/subscriptionViewModel";
 import { 
   Building2, 
   Search, 
@@ -102,6 +103,14 @@ export const TenantListTable: React.FC<TenantListTableProps> = ({
                   const isPending = checkIsPending(t);
                   const isSuspended = checkIsSuspended(t);
                   const isRejected = t.status === "REJECTED" || t.businessStatus === "REJECTED";
+                  const subView = resolveSubscriptionViewModel({
+                    subscriptionDoc: t.subscriptionRecord || null,
+                    businessDoc: t as any,
+                  });
+                  const activePlanDisplay = subView.activePlan?.code || (t.plan ? String(t.plan).toUpperCase() : "NON DÉFINI");
+                  const hasPendingSubscription =
+                    Boolean(subView.pendingPlan) &&
+                    (subView.status === "PENDING_PAYMENT" || subView.status === "PENDING_APPROVAL");
 
                   return (
                     <tr key={t.id} className="hover:bg-slate-800/40 transition-colors">
@@ -113,9 +122,18 @@ export const TenantListTable: React.FC<TenantListTableProps> = ({
                         <span className="text-[10px] text-slate-500 font-mono">{t.id}</span>
                       </td>
                       <td className="py-3 px-4">
-                        <span className="px-2.5 py-1 rounded-md bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-semibold text-[11px]">
-                          {t.plan || "ENTERPRISE"}
-                        </span>
+                        <div className="flex flex-col items-start gap-1">
+                          <span className="px-2.5 py-1 rounded-md bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-semibold text-[11px]">
+                            {subView.activePlan ? activePlanDisplay : hasPendingSubscription ? "Aucun plan actif" : activePlanDisplay}
+                          </span>
+                          {hasPendingSubscription && subView.pendingPlan && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                              <Clock className="w-3 h-3 text-amber-400" />
+                              {subView.pendingPlan.code} — {subView.status === "PENDING_PAYMENT" ? "PENDING_PAYMENT" : "PENDING_APPROVAL"}
+                              {subView.pendingPlan.priceUsd !== null ? ` ($${subView.pendingPlan.priceUsd})` : ""}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 font-mono">{t.currency || "HTG"}</td>
                       <td className="py-3 px-4 text-center">

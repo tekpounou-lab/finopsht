@@ -1,9 +1,16 @@
-import React, { useState, useEffect } from "react";
-import { CreditCard, Zap, Package, Check, ShieldCheck, ArrowUpRight, Activity, Users, AlertTriangle, Sparkles, X, RefreshCw } from "lucide-react";
+import React, { useState, useEffect, useMemo } from "react";
+import { CreditCard, Zap, Package, Check, ShieldCheck, ArrowUpRight, Activity, Users, AlertTriangle, Sparkles, X, RefreshCw, Clock } from "lucide-react";
 import { useBusinessContext } from "../../../../contexts/BusinessContext";
 import { useBusinessAdmin } from "../../../../hooks/useBusinessAdmin";
 import { SubscriptionPlanRepository, SubscriptionPlanDocument } from "../../../../repositories/SubscriptionPlanRepository";
+import { SubscriptionRepository } from "../../../../repositories";
 import { SubscriptionService } from "../../../../services/billing/SubscriptionService";
+import {
+  resolveSubscriptionViewModel,
+  isModuleIncludedInSubscription,
+  normalizePlanCode,
+  normalizeFeatureKey,
+} from "../../../../services/billing/subscriptionViewModel";
 import { PermissionService } from "../../../../services/PermissionService";
 import { toast } from "sonner";
 
@@ -22,6 +29,7 @@ export default function FeatureSubscriptionSection() {
 
   const [plans, setPlans] = useState<SubscriptionPlanDocument[]>([]);
   const [loadingPlans, setLoadingPlans] = useState(true);
+  const [subscriptionDoc, setSubscriptionDoc] = useState<Record<string, any> | null>(null);
   const [selectedPlanForUpgrade, setSelectedPlanForUpgrade] = useState<SubscriptionPlanDocument | null>(null);
   const [isUpgrading, setIsUpgrading] = useState(false);
   const [showPlansModal, setShowPlansModal] = useState(false);
@@ -31,28 +39,25 @@ export default function FeatureSubscriptionSection() {
   const isSuperAdmin = userRole === "SUPER_ADMIN";
   const canUpgrade = userRole === "OWNER" || isSuperAdmin;
 
-  // Active Plan determination
-  const activePlanCode = (
-    (currentBusiness as any)?.plan || 
-    (currentBusiness as any)?.subscription?.plan || 
-    businessSettings?.subscription?.plan || 
-    "STARTER"
-  ).toUpperCase();
-  const activeSubscriptionStatus = String(
-    (currentBusiness as any)?.subscription?.status ||
-    businessSettings?.subscription?.status ||
-    "ACTIVE"
-  ).toUpperCase();
-  const pendingPlanId = (
-    (currentBusiness as any)?.subscription?.pendingPlanId ||
-    businessSettings?.subscription?.pendingPlanId ||
-    null
-  );
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const [selectionIdempotencyKey, setSelectionIdempotencyKey] = useState<string>("");
 
   const enabledFeatures = businessSettings?.featureFlags || {};
   const activeEmployeesCount = (employees || []).filter((e: any) => e.status !== "TERMINATED" && e.isActive !== false).length;
+
+  useEffect(() => {
+    let isMounted = true;
+    async function loadAuthoritativeSubscription() {
+      if (!businessId) {
+        if (isMounted) setSubscriptionDoc(null);
+        return;
+      }
+      const docData = await SubscriptionRepository.getAuthoritativeSubscription(businessId);
+      if (isMounted) setSubscriptionDoc(docData);
+    }
+    loadAuthoritativeSubscription();
+    return () => { isMounted = false; };
+  }, [businessId]);
 
   useEffect(() => {
     let isMounted = true;
@@ -69,27 +74,39 @@ export default function FeatureSubscriptionSection() {
     }
     loadPlans();
     return () => { isMounted = false; };
-  }, [activePlanCode]);
+  }, [businessId]);
 
-  // Current active plan object
-  const currentPlanObj = plans.find(p => p.id.toUpperCase() === activePlanCode) || {
-    id: activePlanCode,
-    name: `${activePlanCode} Plan`,
-    priceUsd: 49,
-    priceHtg: 6400,
-    userLimit: 10
-  };
+  const subView = useMemo(
+    () =>
+      resolveSubscriptionViewModel({
+        subscriptionDoc,
+        businessDoc: currentBusiness as any,
+        businessSettings,
+        plans,
+      }),
+    [subscriptionDoc, currentBusiness, businessSettings, plans]
+  );
 
-  const currentSeatLimit = currentPlanObj.userLimit || 10;
-  const seatUsagePercentage = Math.min(100, Math.round((activeEmployeesCount / currentSeatLimit) * 100));
-  const isSeatExceeded = activeEmployeesCount > currentSeatLimit;
+  const activePlanCode = subView.activePlan?.code || "";
+  const activeSubscriptionStatus = subView.status;
+  const pendingPlanId = subView.pendingPlan?.code || null;
+
+  const currentSeatLimit = subView.effectiveSeatLimit;
+  const seatUsagePercentage =
+    currentSeatLimit && currentSeatLimit > 0
+      ? Math.min(100, Math.round((activeEmployeesCount / currentSeatLimit) * 100))
+      : 0;
+  const isSeatExceeded =
+    currentSeatLimit !== null && currentSeatLimit > 0 && activeEmployeesCount > currentSeatLimit;
 
   const handleToggleFeature = async (id: string) => {
     if (!isSuperAdmin) {
       toast.error("L'activation des modules est réservée au Super Admin ou déterminée automatiquement par votre forfait d'abonnement.");
       return;
     }
-    const newFeatures = { ...enabledFeatures, [id]: !enabledFeatures[id] };
+    const canonicalKey = normalizeFeatureKey(id);
+    const currentlyIncluded = isModuleIncludedInSubscription(subView, id);
+    const newFeatures = { ...enabledFeatures, [canonicalKey]: !currentlyIncluded };
     await updateFeatures(newFeatures);
     toast.success("Surcharge du module mise à jour par le Super Admin.");
   };
@@ -164,25 +181,27 @@ export default function FeatureSubscriptionSection() {
         </div>
         <div className="flex items-center gap-3">
           <div className={`flex items-center gap-2 px-4 py-2 rounded-xl border ${
-            activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
+            !subView.isConsistent || activeSubscriptionStatus === "SUSPENDED" || activeSubscriptionStatus === "EXPIRED"
+              ? "bg-red-500/10 border-red-500/30"
+              : activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
               ? "bg-amber-500/10 border-amber-500/30"
               : "bg-emerald-500/10 border-emerald-500/20"
           }`}>
             <ShieldCheck className={`w-4 h-4 ${
-              activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
+              !subView.isConsistent || activeSubscriptionStatus === "SUSPENDED" || activeSubscriptionStatus === "EXPIRED"
+                ? "text-red-400"
+                : activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
                 ? "text-amber-400"
                 : "text-emerald-400"
             }`} />
             <span className={`text-xs font-bold uppercase tracking-wider ${
-              activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
+              !subView.isConsistent || activeSubscriptionStatus === "SUSPENDED" || activeSubscriptionStatus === "EXPIRED"
+                ? "text-red-300"
+                : activeSubscriptionStatus === "PENDING_PAYMENT" || activeSubscriptionStatus === "PENDING_APPROVAL"
                 ? "text-amber-300"
                 : "text-emerald-400"
             }`}>
-              {activeSubscriptionStatus === "PENDING_PAYMENT"
-                ? `Plan ${pendingPlanId || activePlanCode} — En attente de paiement`
-                : activeSubscriptionStatus === "PENDING_APPROVAL"
-                ? `Plan ${pendingPlanId || activePlanCode} — En attente d'approbation`
-                : `Plan ${activePlanCode} (${activeSubscriptionStatus})`}
+              {subView.statusBadgeLabel}
             </span>
           </div>
           {canUpgrade && (
@@ -197,8 +216,23 @@ export default function FeatureSubscriptionSection() {
         </div>
       </div>
 
+      {/* Fail-Closed Warning Banner on Missing or Inconsistent Subscription Data */}
+      {!subView.isConsistent && (
+        <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-2xl flex items-start gap-3">
+          <div className="p-2 bg-red-500/20 text-red-400 rounded-lg">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="text-xs font-bold text-red-300 uppercase tracking-wider">État d'Abonnement Non Synchronisé (Fail-Closed)</p>
+            <p className="text-xs text-red-200/80 mt-1 leading-relaxed">
+              {subView.inconsistencyReason || "Les données d'abonnement sont incomplètes ou contradictoires. Aucun module payant n'est accordé tant que l'état n'est pas confirmé."}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Seat Exceeded Warning Banner */}
-      {isSeatExceeded && (
+      {isSeatExceeded && subView.activePlan && (
         <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-2xl flex items-start justify-between gap-4 animate-fadeIn">
           <div className="flex items-start gap-3">
             <div className="p-2 bg-amber-500/20 text-amber-400 rounded-lg">
@@ -207,7 +241,7 @@ export default function FeatureSubscriptionSection() {
             <div>
               <p className="text-xs font-bold text-amber-300 uppercase tracking-wider">Capacité Collaborateurs Dépassée</p>
               <p className="text-xs text-amber-200/80 mt-1 leading-relaxed">
-                Votre entreprise compte actuellement <span className="font-bold text-white">{activeEmployeesCount}</span> collaborateurs pour une limite autorisée de <span className="font-bold text-white">{currentSeatLimit}</span> sur le plan {activePlanCode}.
+                Votre entreprise compte actuellement <span className="font-bold text-white">{activeEmployeesCount}</span> collaborateurs pour une limite autorisée de <span className="font-bold text-white">{currentSeatLimit}</span> sur le plan {subView.activePlan.name}.
               </p>
             </div>
           </div>
@@ -233,7 +267,9 @@ export default function FeatureSubscriptionSection() {
                 Catalogue des Modules Métier
               </h4>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Modules régis par votre forfait ({activePlanCode}) et administrés par le Super Admin de la plateforme.
+                {subView.activePlan
+                  ? `Modules régis par votre forfait actif (${subView.activePlan.name}) et administrés par le Super Admin de la plateforme.`
+                  : "Aucun forfait payant actif : les modules restent verrouillés jusqu'à confirmation de paiement ou activation."}
               </p>
             </div>
             {isSuperAdmin && (
@@ -245,8 +281,8 @@ export default function FeatureSubscriptionSection() {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {FEATURES_CATALOG.map(feature => {
-              const enabled = enabledFeatures[feature.id];
-              const isLocked = activePlanCode === "STARTER" && (feature.tier === "PROFESSIONAL" || feature.tier === "ENTERPRISE");
+              const enabled = isModuleIncludedInSubscription(subView, feature.id);
+              const isPendingOnlyLock = !subView.hasActiveEntitlement && activeSubscriptionStatus === "PENDING_PAYMENT";
 
               return (
                 <div
@@ -274,15 +310,7 @@ export default function FeatureSubscriptionSection() {
                   </div>
 
                   <div className="mt-4 pt-4 border-t border-slate-900 flex items-center justify-between">
-                    {isLocked ? (
-                      <button
-                        onClick={() => setShowPlansModal(true)}
-                        className="flex items-center gap-1.5 text-amber-400 hover:text-amber-300 transition-colors"
-                      >
-                        <ArrowUpRight className="w-3.5 h-3.5" />
-                        <span className="text-[10px] font-bold uppercase tracking-wider">UPGRADE REQUIS</span>
-                      </button>
-                    ) : isSuperAdmin ? (
+                    {isSuperAdmin ? (
                       <button
                         onClick={() => handleToggleFeature(feature.id)}
                         disabled={adminLoading}
@@ -294,6 +322,11 @@ export default function FeatureSubscriptionSection() {
                       <div className="flex items-center gap-1.5 text-emerald-400 font-bold text-[10px]">
                         <Check className="w-3.5 h-3.5" />
                         <span className="uppercase tracking-wider">Inclus dans le Forfait</span>
+                      </div>
+                    ) : isPendingOnlyLock ? (
+                      <div className="flex items-center gap-1.5 text-amber-400 font-bold text-[10px]">
+                        <Clock className="w-3.5 h-3.5" />
+                        <span className="uppercase tracking-wider">En attente de paiement</span>
                       </div>
                     ) : (
                       <button
@@ -321,17 +354,72 @@ export default function FeatureSubscriptionSection() {
 
             <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-cyan-400" />
-              Abonnement Actif
+              {subView.cardHeading}
             </h4>
 
             <div className="space-y-4">
-              <div className="p-4 bg-slate-950/60 border border-slate-800/80 rounded-xl">
-                <p className="text-[10px] text-slate-500 uppercase font-bold mb-1">Forfait {activePlanCode}</p>
-                <div className="flex items-baseline gap-2">
-                  <span className="text-2xl font-black text-slate-100">${currentPlanObj.priceUsd || 49}</span>
-                  <span className="text-xs text-slate-500">/ mois ({currentPlanObj.priceHtg || 6400} HTG)</span>
+              {/* Active Plan Summary (only when an active entitlement genuinely exists) */}
+              {subView.activePlan ? (
+                <div className="p-4 bg-slate-950/60 border border-slate-800/80 rounded-xl space-y-1">
+                  <p className="text-[10px] text-emerald-400 uppercase font-bold">
+                    Forfait actuellement actif — {subView.activePlan.code}
+                  </p>
+                  <p className="text-xs font-semibold text-slate-200">{subView.activePlan.name}</p>
+                  <div className="flex items-baseline gap-2 pt-1">
+                    {subView.activePlan.priceUsd === null ? (
+                      <span className="text-sm font-bold text-slate-400">Tarif non renseigné</span>
+                    ) : subView.activePlan.isFree ? (
+                      <span className="text-2xl font-black text-emerald-400">Gratuit ($0)</span>
+                    ) : (
+                      <>
+                        <span className="text-2xl font-black text-slate-100">${subView.activePlan.priceUsd}</span>
+                        <span className="text-xs text-slate-500">
+                          {subView.activePlan.currency} / mois
+                          {subView.activePlan.priceHtg !== null ? ` (${subView.activePlan.priceHtg} HTG)` : ""}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="p-4 bg-slate-950/60 border border-slate-800/80 rounded-xl">
+                  <p className="text-[10px] text-slate-400 uppercase font-bold mb-1">Forfait actuellement actif</p>
+                  <p className="text-xs text-slate-300">
+                    {subView.isConsistent
+                      ? "Aucun forfait actif tant que le paiement ou l'activation n'est pas confirmé."
+                      : "Indisponible (données d'abonnement non synchronisées)."}
+                  </p>
+                </div>
+              )}
+
+              {/* Pending Requested Plan Box (clearly separated from Active Plan) */}
+              {subView.pendingPlan && (
+                <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl space-y-1">
+                  <p className="text-[10px] text-amber-300 uppercase font-bold flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-400" />
+                    Demande en attente ({activeSubscriptionStatus})
+                  </p>
+                  <p className="text-xs font-bold text-white">
+                    {subView.pendingPlan.name} ({subView.pendingPlan.code})
+                  </p>
+                  <div className="flex items-baseline gap-2 pt-0.5">
+                    {subView.pendingPlan.priceUsd !== null ? (
+                      <>
+                        <span className="text-lg font-black text-amber-200">${subView.pendingPlan.priceUsd}</span>
+                        <span className="text-[11px] text-amber-200/80">
+                          {subView.pendingPlan.currency} / mois
+                          {subView.pendingPlan.priceHtg !== null ? ` (${subView.pendingPlan.priceHtg} HTG)` : ""}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-xs text-amber-200/80">Tarif en attente de confirmation</span>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-amber-200/70 pt-1">
+                    Les fonctionnalités de ce forfait ne seront activées qu'après confirmation du paiement.
+                  </p>
+                </div>
+              )}
 
               {/* Sièges Utilisés */}
               <div className="space-y-2">
@@ -341,7 +429,7 @@ export default function FeatureSubscriptionSection() {
                     Sièges Collaborateurs
                   </span>
                   <span className="font-mono font-bold text-slate-200">
-                    {activeEmployeesCount} / {currentSeatLimit}
+                    {activeEmployeesCount} / {currentSeatLimit !== null ? currentSeatLimit : "—"}
                   </span>
                 </div>
                 <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
@@ -410,7 +498,9 @@ export default function FeatureSubscriptionSection() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {plans.map((plan) => {
-                  const isCurrent = plan.id.toUpperCase() === activePlanCode;
+                  const planCodeNorm = normalizePlanCode(plan.id);
+                  const isCurrent = Boolean(activePlanCode) && planCodeNorm === activePlanCode;
+                  const isPendingPlan = Boolean(pendingPlanId) && planCodeNorm === pendingPlanId;
                   const isSelected = selectedPlanForUpgrade?.id === plan.id;
 
                   return (
@@ -419,6 +509,8 @@ export default function FeatureSubscriptionSection() {
                       className={`p-5 rounded-2xl border transition-all flex flex-col justify-between relative ${
                         isCurrent
                           ? "bg-emerald-500/5 border-emerald-500/40 ring-1 ring-emerald-500/30"
+                          : isPendingPlan
+                          ? "bg-amber-500/5 border-amber-500/40 ring-1 ring-amber-500/30"
                           : isSelected
                           ? "bg-cyan-500/10 border-cyan-500 ring-2 ring-cyan-500/50"
                           : "bg-slate-950 border-slate-800 hover:border-slate-700"
@@ -457,7 +549,12 @@ export default function FeatureSubscriptionSection() {
                         {isCurrent ? (
                           <div className="w-full py-2.5 bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-xs font-bold rounded-xl flex items-center justify-center gap-2">
                             <Check className="w-4 h-4" />
-                            PLAN ACTUEL
+                            PLAN ACTIF
+                          </div>
+                        ) : isPendingPlan ? (
+                          <div className="w-full py-2.5 bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold rounded-xl flex items-center justify-center gap-2">
+                            <Clock className="w-4 h-4" />
+                            EN ATTENTE DE PAIEMENT
                           </div>
                         ) : (
                           <button
