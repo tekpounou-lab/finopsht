@@ -13,8 +13,6 @@ import {
 import {
   initializeFirestore,
   connectFirestoreEmulator,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   memoryLocalCache,
   doc,
   collection,
@@ -174,19 +172,9 @@ if (typeof window !== "undefined") {
   setPersistence(auth, browserSessionPersistence).catch(() => {});
 }
 
-// Initialize Firestore explicitly specifying the custom databaseId and persistent cache
-let cacheStrategy;
-try {
-  if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.setItem('__storage_test__', 'test');
-    window.localStorage.removeItem('__storage_test__');
-    cacheStrategy = persistentLocalCache({ tabManager: persistentMultipleTabManager() });
-  } else {
-    cacheStrategy = memoryLocalCache();
-  }
-} catch (e) {
-  cacheStrategy = memoryLocalCache();
-}
+// Initialize Firestore explicitly specifying the custom databaseId with per-tab memory cache
+// to preserve strict per-tab Auth isolation alongside browserSessionPersistence (Gate 3J/3K).
+const cacheStrategy = memoryLocalCache();
 
 export const db = initializeFirestore(
   app,
