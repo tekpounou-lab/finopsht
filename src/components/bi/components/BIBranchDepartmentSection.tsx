@@ -79,7 +79,7 @@ export const BIBranchDepartmentSection: React.FC<BIBranchDepartmentSectionProps>
                 <div className="flex flex-col">
                   <span className="text-xs font-bold text-slate-100">{bm.branchName}</span>
                   <span className="text-[9px] text-slate-400 font-mono mt-0.5">
-                    {bm.employeeCount} {tbi.activeStaff.toLowerCase()} | {bm.attendanceRate !== null && bm.attendanceRate !== undefined ? `${bm.attendanceRate}%` : "N/D"} {tbi.attendanceRate.toLowerCase()}
+                    {bm.employeeCount} effectif actif | {bm.attendanceRate !== null && bm.attendanceRate !== undefined ? `${bm.attendanceRate}%` : "N/D"} {tbi.attendanceRate.toLowerCase()}
                   </span>
                 </div>
                 <div className="text-right">
@@ -218,7 +218,7 @@ export const BIBranchDepartmentSection: React.FC<BIBranchDepartmentSectionProps>
                   <div className="flex justify-between items-center bg-slate-900/50 p-1.5 rounded border border-slate-800">
                     <div className="flex flex-col">
                       <span className="font-bold text-slate-100">{dm.departmentName}</span>
-                      <span className="text-[9px] text-slate-500 font-mono">Effectif: {dm.employeeCount} membres | {dm.averageHours} hrs/moyenne</span>
+                      <span className="text-[9px] text-slate-500 font-mono">Effectif actif: {dm.employeeCount} membres | {dm.averageHours} hrs/moyenne</span>
                     </div>
                     <div className="text-right font-mono text-[10px]">
                       <span className="text-cyan-400 block font-semibold">{dm.attendanceRate !== null && dm.attendanceRate !== undefined ? `${dm.attendanceRate}%` : "N/D"}</span>

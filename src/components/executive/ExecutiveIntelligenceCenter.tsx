@@ -17,28 +17,36 @@ import { AreaChart, Area, CartesianGrid, XAxis, YAxis, Tooltip, Legend } from "r
 import { SafeChartContainer } from "../ui/SafeChartContainer";
 import { RefreshCw } from "lucide-react";
 import { TaxPolicyEngine } from "../../services/payroll/TaxPolicyEngine";
-import { NormalizedAmountResolver } from "../../domains/analytics/utils/NormalizedAmountResolver";
 import { AnalyticsSnapshot } from "../../domains/analytics/types";
 import { Employee } from "../../types";
+import {
+  resolveDashboardCurrencyState,
+  convertHtgToDisplay,
+  resolveCanonicalExecutiveFinancialKpis,
+} from "../../domains/analytics/utils/dashboardFinancialIntegrity";
 
 export interface ExecutiveIntelligenceCenterProps {
-  usdToHtgRate?: number;
+  usdToHtgRate?: number | null;
+  isExchangeRateFallback?: boolean;
   snapshotOverride?: AnalyticsSnapshot | null;
   employeesOverride?: Employee[];
   accountingBasisOverride?: "CASH" | "ACCRUAL";
   cashSnapshot?: any;
   accrualSnapshot?: any;
   isLoadingOverride?: boolean;
+  hideDuplicateFinancialKpis?: boolean;
 }
 
 export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterProps> = ({
-  usdToHtgRate,
+  usdToHtgRate = null,
+  isExchangeRateFallback = false,
   snapshotOverride,
   employeesOverride,
   accountingBasisOverride,
   cashSnapshot,
   accrualSnapshot,
   isLoadingOverride,
+  hideDuplicateFinancialKpis = false,
 }) => {
   const analyticsCtx = useOptionalAnalytics();
   const { filters } = useExecutiveFilters();
@@ -52,20 +60,20 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
   const employees = employeesOverride !== undefined ? employeesOverride : (analyticsCtx?.employees ?? []);
   const loading = isLoadingOverride !== undefined ? isLoadingOverride : (analyticsCtx?.loading ?? false);
 
-  const requestedCurrency = filters.currency || "HTG";
-  const canConvertUsd =
-    requestedCurrency === "USD" &&
-    typeof usdToHtgRate === "number" &&
-    Number.isFinite(usdToHtgRate) &&
-    usdToHtgRate > 0;
-  const activeCurrency = canConvertUsd ? "USD" : "HTG";
+  const currencyState = resolveDashboardCurrencyState(
+    filters.currency,
+    usdToHtgRate,
+    isExchangeRateFallback
+  );
+  const canConvertUsd = currencyState.effectiveCurrency === "USD" && currencyState.canConvertToUsd;
+  const activeCurrency = currencyState.effectiveCurrency;
   const accountingBasis: "CASH" | "ACCRUAL" =
     accountingBasisOverride || filters.accountingBasis || filters.accountingMode || "CASH";
   const isCashBasis = accountingBasis === "CASH";
 
   const toDisplay = (val: number | null | undefined): number | null | undefined => {
     if (val === null || val === undefined) return val;
-    return canConvertUsd ? NormalizedAmountResolver.convertFromHTG(val, "USD", usdToHtgRate!) : val;
+    return convertHtgToDisplay(val, currencyState);
   };
 
   const convertKpi = (kpi?: any) => {
@@ -223,29 +231,28 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
     };
   };
 
+  const canonicalKpis = useMemo(
+    () =>
+      resolveCanonicalExecutiveFinancialKpis({
+        accountingBasis,
+        cashSnapshot,
+        accrualSnapshot,
+        biSnapshot: snapshot,
+      }),
+    [accountingBasis, cashSnapshot, accrualSnapshot, snapshot]
+  );
+
   const revenueCard = useMemo(() => {
-    const canonicalRaw = isCashBasis
-      ? cashSnapshot?.cashIn?.total
-      : accrualSnapshot?.revenueRecognized;
-    return resolveCanonicalCard(canonicalRaw, activeSnapshot?.revenue);
-  }, [isCashBasis, cashSnapshot?.cashIn?.total, accrualSnapshot?.revenueRecognized, activeSnapshot?.revenue, canConvertUsd, usdToHtgRate]);
+    return resolveCanonicalCard(canonicalKpis.inflowsHtg, activeSnapshot?.revenue);
+  }, [canonicalKpis.inflowsHtg, activeSnapshot?.revenue, currencyState]);
 
   const expensesCard = useMemo(() => {
-    const canonicalRaw = isCashBasis
-      ? cashSnapshot?.cashOut?.total
-      : accrualSnapshot?.expensesAccrued !== undefined
-        ? (accrualSnapshot.expensesAccrued || 0) + (accrualSnapshot.payrollAccrued?.total || 0)
-        : undefined;
-    return resolveCanonicalCard(canonicalRaw, expensesMetric);
-  }, [isCashBasis, cashSnapshot?.cashOut?.total, accrualSnapshot?.expensesAccrued, accrualSnapshot?.payrollAccrued?.total, expensesMetric, canConvertUsd, usdToHtgRate]);
+    return resolveCanonicalCard(canonicalKpis.outflowsHtg, expensesMetric);
+  }, [canonicalKpis.outflowsHtg, expensesMetric, currencyState]);
 
   const netResultCard = useMemo(() => {
-    // DEF-9B-02: In Cash basis, "Résultat de Trésorerie" strictly binds to canonical netCashFlow (never profit)
-    const canonicalRaw = isCashBasis
-      ? cashSnapshot?.netCashFlow
-      : accrualSnapshot?.netIncome;
-    return resolveCanonicalCard(canonicalRaw, netResultMetric);
-  }, [isCashBasis, cashSnapshot?.netCashFlow, accrualSnapshot?.netIncome, netResultMetric, canConvertUsd, usdToHtgRate]);
+    return resolveCanonicalCard(canonicalKpis.netResultHtg, netResultMetric);
+  }, [canonicalKpis.netResultHtg, netResultMetric, currencyState]);
 
   const effectiveRevenue = revenueCard.currentValue;
   const effectiveExpenses = expensesCard.currentValue;
@@ -309,8 +316,8 @@ export const ExecutiveIntelligenceCenter: React.FC<ExecutiveIntelligenceCenterPr
 
   return (
     <div className="space-y-6 bg-slate-950/40 p-6 rounded-2xl border border-slate-800/80 shadow-2xl backdrop-blur-sm" id="executive-intelligence-center">
-      {/* HEADER KPI GRID */}
-      {activeSnapshot && (
+      {/* HEADER KPI GRID (hidden when already rendered by unified BIExecutiveKpis above) */}
+      {activeSnapshot && !hideDuplicateFinancialKpis && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <SmartKPICard
             title={isCashBasis ? "Encaissements (Cash)" : "Chiffre d'Affaires Brut"}

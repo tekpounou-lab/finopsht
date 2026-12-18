@@ -24,6 +24,7 @@ import { AnalyticsHealth, ExecutiveIntelligenceCenter } from "../domains/analyti
 import { PredictiveIntelligenceCenter } from "../domains/analytics/components/PredictiveIntelligenceCenter";
 import { WorkforceIntelligenceFramework } from "../domains/analytics/components/WorkforceIntelligenceFramework";
 import { useExecutiveFilters } from "../domains/analytics/context/ExecutiveFilterContext";
+import { convertHtgToDisplay } from "../domains/analytics/utils/dashboardFinancialIntegrity";
 
 import { useCashBasisSnapshot } from "../hooks/useCashBasisSnapshot";
 import { useAccrualBasisSnapshot } from "../hooks/useAccrualBasisSnapshot";
@@ -99,7 +100,7 @@ export default function BusinessIntelligence({
     currentRole,
   });
 
-  const { filters: execFilters, setFilters: setExecutiveFilters } = useExecutiveFilters();
+  const { filters: execFilters, setFilters: setExecutiveFilters, setCurrency: setExecCurrency } = useExecutiveFilters();
 
   // Synchronize local BI UI filters to ExecutiveFilterContext to align all sub-components (SSOT)
   useEffect(() => {
@@ -335,6 +336,11 @@ export default function BusinessIntelligence({
         allBranchesLabel={tbi.allBranches}
         allDepartmentsLabel={tbi.allDepartments}
         transactionTypeLabel={tbi.transactionType}
+        displayCurrency={dataAgg.currencyState.effectiveCurrency}
+        requestedCurrency={dataAgg.currencyState.requestedCurrency}
+        onDisplayCurrencyChange={setExecCurrency}
+        rateUnavailableWarning={dataAgg.currencyState.rateUnavailableWarning}
+        usdToHtgRate={dataAgg.usdToHtgRate}
       />
 
       {/* Observability Panel powered by Sprint BI Core v4 */}
@@ -405,17 +411,21 @@ export default function BusinessIntelligence({
             cashSnapshot={cashSnapshot}
             accrualSnapshot={accrualSnapshot}
             usdToHtgRate={dataAgg.usdToHtgRate}
+            isExchangeRateFallback={dataAgg.isExchangeRateFallback}
+            headcountBreakdown={dataAgg.headcountBreakdown}
           />
 
           <div className="mb-8 mt-8">
             <ExecutiveIntelligenceCenter
               usdToHtgRate={dataAgg.usdToHtgRate}
+              isExchangeRateFallback={dataAgg.isExchangeRateFallback}
               snapshotOverride={dataAgg.biSnapshot}
               employeesOverride={dataAgg.filteredEmployees}
               accountingBasisOverride={uiState.accountingBasis}
               cashSnapshot={cashSnapshot}
               accrualSnapshot={accrualSnapshot}
               isLoadingOverride={isLoading}
+              hideDuplicateFinancialKpis={true}
             />
           </div>
 
@@ -423,8 +433,9 @@ export default function BusinessIntelligence({
             <div className="mt-8">
               <ReconciliationBridge
                 snapshot={accrualSnapshot}
-                currency={execFilters.currency || "HTG"}
+                currency={dataAgg.currencyState.requestedCurrency}
                 usdToHtgRate={dataAgg.usdToHtgRate}
+                isExchangeRateFallback={dataAgg.isExchangeRateFallback}
               />
             </div>
           )}
@@ -451,6 +462,7 @@ export default function BusinessIntelligence({
           <WorkforceIntelligenceFramework
             snapshotOverride={dataAgg.biSnapshot}
             usdToHtgRate={dataAgg.usdToHtgRate}
+            isExchangeRateFallback={dataAgg.isExchangeRateFallback}
           />
         </React.Fragment>
       )}
@@ -487,11 +499,7 @@ export default function BusinessIntelligence({
             tbi={tbi}
             cashflowTimeline={dataAgg.cashflowTimeline}
             expenseCategoryChartData={dataAgg.expenseCategoryChartData}
-            totalExpenses={
-              dataAgg.selectedCurrency === "USD" && dataAgg.usdToHtgRate > 0
-                ? Number((dataAgg.totalExpenses / dataAgg.usdToHtgRate).toFixed(2))
-                : dataAgg.totalExpenses
-            }
+            totalExpenses={convertHtgToDisplay(dataAgg.totalExpenses, dataAgg.currencyState) ?? 0}
             selectedCurrency={dataAgg.selectedCurrency}
           />
         </React.Fragment>
@@ -520,7 +528,10 @@ export default function BusinessIntelligence({
       {uiState.activeBiTab === "predictive" && (
         <React.Fragment>
           <div className="mb-8 mt-2">
-            <PredictiveIntelligenceCenter />
+            <PredictiveIntelligenceCenter
+              usdToHtgRate={dataAgg.usdToHtgRate}
+              isExchangeRateFallback={dataAgg.isExchangeRateFallback}
+            />
           </div>
         </React.Fragment>
       )}
@@ -531,10 +542,15 @@ export default function BusinessIntelligence({
         onClose={() => setSelectedDeptForExpenseModal(null)}
         employees={employees}
         ledgerTransactions={ledgerTransactions}
+        payrollRecords={payrollRecords}
         currentBusiness={currentBusiness}
         selectedBranchId={uiState.selectedBranchId}
         startDate={uiState.startDate}
         endDate={uiState.endDate}
+        accountingBasis={uiState.accountingBasis}
+        currencyState={dataAgg.currencyState}
+        normalizationContext={dataAgg.normalizationContext}
+        isSocialTaxEnabled={dataAgg.isSocialTaxEnabled}
       />
 
       {/* Owner-Only Telemetry Panel */}

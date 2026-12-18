@@ -10,6 +10,15 @@ import {
 import { useBusinessContext } from "../../../contexts/BusinessContext";
 import { CurrencyRateRepository } from "../../../repositories/CurrencyRateRepository";
 import { useAnalytics } from "../../../domains/analytics/context/AnalyticsContext";
+import { useExecutiveFilters } from "../../../domains/analytics/context/ExecutiveFilterContext";
+import {
+  resolveTenantDisplayCurrency,
+  resolveDashboardCurrencyState,
+  convertHtgToDisplay,
+  formatDashboardMoney,
+  formatAlreadyConvertedMoney,
+  resolveHeadcountBreakdown,
+} from "../../../domains/analytics/utils/dashboardFinancialIntegrity";
 import { AnalyticsEngine, isTreasuryAccount, resolveEmployeeContractualHours } from "../../../domains/analytics/services/AnalyticsEngine";
 import { RankMetricType, resolveScopedBranchId } from "./useBIUIState";
 import { EnrichedDepartmentMetric, EnrichedBranchMetric, EmployeeScorecard, PayrollAggregates } from "../types";
@@ -83,10 +92,23 @@ export function useBIDataAggregation({
   const effectiveAccountingBasis: "CASH" | "ACCRUAL" = accountingBasis || (isSimplifiedMode ? "CASH" : "ACCRUAL");
   const isCashBasis = effectiveAccountingBasis === "CASH";
   const { snapshot, loading, status, contracts: ctxContracts } = useAnalytics();
-  const { selectedCurrency, businessSettings, attendanceRules, employeeContracts, payrollCycles, departmentActivities, invoices } = useBusinessContext() as any;
-  const [usdToHtgRate, setUsdToHtgRate] = useState<number>(135.0);
+  const { filters: execFilters, syncTenantCurrency } = useExecutiveFilters();
+  const { businessSettings, attendanceRules, employeeContracts, payrollCycles, departmentActivities, invoices } = useBusinessContext() as any;
+  const [usdToHtgRate, setUsdToHtgRate] = useState<number | null>(null);
   const [isExchangeRateFallback, setIsExchangeRateFallback] = useState<boolean>(true);
   const [normalizationContext, setNormalizationContext] = useState<NormalizationContext>({});
+
+  // Sync default display currency from tenant configuration once per tenant (without mutating tenant data)
+  useEffect(() => {
+    if (!currentBusiness?.id) return;
+    syncTenantCurrency(currentBusiness.id, resolveTenantDisplayCurrency(currentBusiness));
+  }, [currentBusiness?.id, currentBusiness?.currency, currentBusiness?.settings?.currency, syncTenantCurrency]);
+
+  const currencyState = useMemo(
+    () => resolveDashboardCurrencyState(execFilters.currency, usdToHtgRate, isExchangeRateFallback),
+    [execFilters.currency, usdToHtgRate, isExchangeRateFallback]
+  );
+  const selectedCurrency = currencyState.effectiveCurrency;
 
   const normalizationStartDate = useMemo(() => {
     if (!startDate) return "";
@@ -110,10 +132,14 @@ export function useBIDataAggregation({
           setUsdToHtgRate(rate);
           setIsExchangeRateFallback(false);
         } else if (active) {
+          setUsdToHtgRate(null);
           setIsExchangeRateFallback(true);
         }
       } catch (err) {
-        if (active) setIsExchangeRateFallback(true);
+        if (active) {
+          setUsdToHtgRate(null);
+          setIsExchangeRateFallback(true);
+        }
         console.warn("Failed to fetch latest exchange rate:", err);
       }
     };
@@ -535,20 +561,15 @@ export function useBIDataAggregation({
     selectedPaymentModel,
   ]);
 
-  const formatCurrencyValue = (valInHtg: number) => {
-    if (selectedCurrency === "USD") {
-      const converted = valInHtg / usdToHtgRate;
-      return `${converted.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
-    }
-    return `${Math.round(valInHtg).toLocaleString()} HTG`;
-  };
+  const formatCurrencyValue = useCallback(
+    (valInHtg: number) => formatDashboardMoney(valInHtg, currencyState),
+    [currencyState]
+  );
 
-  const formatValueDirectly = (val: number) => {
-    if (selectedCurrency === "USD") {
-      return `${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
-    }
-    return `${Math.round(val).toLocaleString()} HTG`;
-  };
+  const formatValueDirectly = useCallback(
+    (val: number) => formatAlreadyConvertedMoney(val, currencyState.effectiveCurrency),
+    [currencyState.effectiveCurrency]
+  );
 
   // Centralized Snapshot Data with dynamic filter evaluation
   const biSnapshot = snapshot;
@@ -769,12 +790,26 @@ export function useBIDataAggregation({
     return null;
   }, [effectiveSnapshot?.advanceExposure?.currentValue]);
 
-  const activeEmployeesCount = useMemo(() => {
-    if (effectiveSnapshot?.activeStaff?.currentValue !== undefined) {
-      return effectiveSnapshot.activeStaff.currentValue;
-    }
-    return null;
-  }, [effectiveSnapshot?.activeStaff?.currentValue]);
+  const headcountBreakdown = useMemo(
+    () =>
+      resolveHeadcountBreakdown(employees, {
+        branchId: selectedBranchId,
+        departmentId: selectedDeptId,
+        employeeId: selectedEmployeeId,
+        paymentModel: selectedPaymentModel,
+        attendanceEligibleOverride: effectiveSnapshot?.activeStaff?.currentValue ?? null,
+      }),
+    [
+      employees,
+      selectedBranchId,
+      selectedDeptId,
+      selectedEmployeeId,
+      selectedPaymentModel,
+      effectiveSnapshot?.activeStaff?.currentValue,
+    ]
+  );
+
+  const activeEmployeesCount = headcountBreakdown.totalActiveCount;
 
   const attendanceAggregates = useMemo(() => {
     const realOverridesCount = (filteredAttendance || []).filter((a: any) =>
@@ -886,21 +921,13 @@ export function useBIDataAggregation({
   }, [effectiveSnapshot?.branchPerformance, branches, currentBusiness?.id, filteredEmployees, filteredTx, filteredAttendance, filteredPayrolls, employees]);
 
   const chartBranchData = useMemo(() => {
-    return branchMetrics.map((bm) => {
-      if (selectedCurrency === "USD") {
-        return {
-          ...bm,
-          revenue: bm.revenue / usdToHtgRate,
-          expenses: bm.expenses / usdToHtgRate,
-          netProfit: bm.profit / usdToHtgRate,
-        };
-      }
-      return {
-        ...bm,
-        netProfit: bm.profit,
-      };
-    });
-  }, [branchMetrics, selectedCurrency, usdToHtgRate]);
+    return branchMetrics.map((bm) => ({
+      ...bm,
+      revenue: convertHtgToDisplay(bm.revenue, currencyState) ?? 0,
+      expenses: convertHtgToDisplay(bm.expenses, currencyState) ?? 0,
+      netProfit: convertHtgToDisplay(bm.profit, currencyState) ?? 0,
+    }));
+  }, [branchMetrics, currencyState]);
 
   // Employee Scorecards with filter propagation
   const employeeScorecards: EmployeeScorecard[] = (effectiveSnapshot?.employeeScorecards || [])
@@ -1053,12 +1080,9 @@ export function useBIDataAggregation({
     });
   }, [employeeScorecards, effectiveRankMetric]);
 
-  // Cashflow Timeline (normalized to selectedCurrency for display in BICostCenterTab)
+  // Cashflow Timeline (normalized to effective display currency for BICostCenterTab)
   const cashflowTimeline = useMemo(() => {
-    const convertForChart = (valHtg: number) =>
-      selectedCurrency === "USD"
-        ? NormalizedAmountResolver.convertFromHTG(valHtg, "USD", usdToHtgRate)
-        : valHtg;
+    const convertForChart = (valHtg: number) => convertHtgToDisplay(valHtg, currencyState) ?? 0;
 
     let runningBalance = 0;
     if (effectiveSnapshot?.historicalTrends && effectiveSnapshot.historicalTrends.length > 0) {
@@ -1116,12 +1140,12 @@ export function useBIDataAggregation({
     return items;
   }, [effectiveSnapshot?.historicalTrends, filteredTx, isFiltered, selectedCurrency, usdToHtgRate]);
 
-  // Expense Categories (normalized to selectedCurrency for display in BICostCenterTab)
+  // Expense Categories (normalized to effective display currency for BICostCenterTab)
   const expenseCategoryChartData = useMemo(() => {
-    const convertForChart = (valHtg: number) =>
-      selectedCurrency === "USD"
-        ? NormalizedAmountResolver.convertFromHTG(valHtg, "USD", usdToHtgRate)
-        : Math.round(valHtg);
+    const convertForChart = (valHtg: number) => {
+      const converted = convertHtgToDisplay(valHtg, currencyState) ?? 0;
+      return currencyState.effectiveCurrency === "USD" ? converted : Math.round(converted);
+    };
 
     if (effectiveSnapshot?.expenseBreakdown && effectiveSnapshot.expenseBreakdown.length > 0) {
       return effectiveSnapshot.expenseBreakdown.map((item) => ({
@@ -1299,11 +1323,9 @@ export function useBIDataAggregation({
 
     const standardHours = businessSettings?.payrollPolicy?.standardHoursPerCycle ?? null;
     const businessTz = currentBusiness?.settings?.timezone || businessSettings?.timezone || "America/Port-au-Prince";
-    const targetCurr = (selectedCurrency as "HTG" | "USD") || "HTG";
+    const targetCurr = currencyState.effectiveCurrency;
     const historicalIncomeInTargetCurrency =
-      targetCurr === "USD" && usdToHtgRate > 0
-        ? NormalizedAmountResolver.convertFromHTG(totalRevenue, "USD", usdToHtgRate)
-        : totalRevenue;
+      convertHtgToDisplay(totalRevenue, currencyState) ?? 0;
 
     return Phase6DForecastingEngine.execute({
       businessId: currentBusiness?.id || "",
@@ -1380,8 +1402,11 @@ export function useBIDataAggregation({
     phase7Dataset,
     biSnapshot: effectiveSnapshot,
     snapshot: effectiveSnapshot,
-    usdToHtgRate,
-    isExchangeRateFallback,
+    usdToHtgRate: currencyState.usdToHtgRate,
+    isExchangeRateFallback: currencyState.isRateFallback,
+    currencyState,
+    normalizationContext,
+    headcountBreakdown,
     isSocialTaxEnabled,
     selectedCurrency,
     formatCurrencyValue,

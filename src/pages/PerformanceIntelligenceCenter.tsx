@@ -14,11 +14,13 @@ import { PICExpertView } from "../components/performance/PICExpertView";
 import { useBusinessContext } from "../contexts/BusinessContext";
 
 import { useExecutiveFilters } from "../domains/analytics/context/ExecutiveFilterContext";
+import { resolveTenantDisplayCurrency } from "../domains/analytics/utils/dashboardFinancialIntegrity";
 import { OperationalRiskAuditPanel } from "../components/performance/OperationalRiskAuditPanel";
 
 export const PerformanceIntelligenceCenter: React.FC = () => {
-  const { business, selectedCurrency } = useBusinessContext() as any;
+  const { business } = useBusinessContext() as any;
   const { filters: execFilters, setAccountingBasis, setPresentationMode } = useExecutiveFilters();
+  const unifiedDisplayCurrency = execFilters?.currency || resolveTenantDisplayCurrency(business);
 
   const isExpertMode = execFilters.presentationMode === "EXPERT";
   const accountingBasis = execFilters.accountingBasis || execFilters.accountingMode || "CASH";
@@ -191,7 +193,7 @@ export const PerformanceIntelligenceCenter: React.FC = () => {
               <PICExpertView
                 metrics={expertMetrics}
                 filters={filters}
-                currency={selectedCurrency || execFilters?.currency || "HTG"}
+                currency={unifiedDisplayCurrency}
                 loadError={error}
               />
             </div>

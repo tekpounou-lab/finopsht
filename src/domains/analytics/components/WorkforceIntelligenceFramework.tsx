@@ -67,16 +67,22 @@ import { WorkforceRepository } from "../../../repositories/WorkforceRepository";
 import { WorkforceProfitabilityDashboard } from "./WorkforceProfitabilityDashboard";
 import { AnalyticsSnapshot } from "../types";
 import { toast } from "sonner";
+import {
+  resolveDashboardCurrencyState,
+  convertHtgToDisplay,
+} from "../utils/dashboardFinancialIntegrity";
 
 export interface WorkforceIntelligenceFrameworkProps {
   snapshotOverride?: AnalyticsSnapshot | null;
-  usdToHtgRate?: number;
+  usdToHtgRate?: number | null;
+  isExchangeRateFallback?: boolean;
   initialSubTab?: "employee_perf" | "department_perf" | "analytics" | "compensation" | "policies" | "kpis" | "scoring" | "advisor";
 }
 
 export const WorkforceIntelligenceFramework: React.FC<WorkforceIntelligenceFrameworkProps> = ({
   snapshotOverride,
-  usdToHtgRate,
+  usdToHtgRate = null,
+  isExchangeRateFallback = false,
   initialSubTab = "employee_perf",
 }) => {
   const analyticsCtx = useOptionalAnalytics();
@@ -282,12 +288,15 @@ export const WorkforceIntelligenceFramework: React.FC<WorkforceIntelligenceFrame
   const [isAiLoading, setIsAiLoading] = useState<boolean>(false);
   const [aiAdvisorResponse, setAiAdvisorResponse] = useState<string | null>(null);
 
-  // Currency utility helper
-  const activeCurrency = filters.currency === "USD" ? "USD" : "HTG";
-  const effectiveUsdRate =
-    typeof usdToHtgRate === "number" && Number.isFinite(usdToHtgRate) && usdToHtgRate > 0 ? usdToHtgRate : 135;
+  // Currency utility helper (SSOT: never falls back silently to hardcoded 135)
+  const currencyState = resolveDashboardCurrencyState(
+    filters.currency,
+    usdToHtgRate,
+    isExchangeRateFallback
+  );
+  const activeCurrency = currencyState.effectiveCurrency;
   const convertAmount = (amountHtg: number) => {
-    return activeCurrency === "USD" ? amountHtg / effectiveUsdRate : amountHtg;
+    return convertHtgToDisplay(amountHtg, currencyState) ?? 0;
   };
   const currencySymbol = activeCurrency === "USD" ? "$" : "HTG";
   const formatCurrency = (amountHtg: number) => {
@@ -621,7 +630,7 @@ export const WorkforceIntelligenceFramework: React.FC<WorkforceIntelligenceFrame
             <WorkforceProfitabilityDashboard
               initialTab="employee"
               snapshotOverride={snapshot}
-              usdToHtgRate={effectiveUsdRate}
+              usdToHtgRate={currencyState.usdToHtgRate ?? undefined}
             />
           </motion.div>
         )}
@@ -632,7 +641,7 @@ export const WorkforceIntelligenceFramework: React.FC<WorkforceIntelligenceFrame
             <WorkforceProfitabilityDashboard
               initialTab="department"
               snapshotOverride={snapshot}
-              usdToHtgRate={effectiveUsdRate}
+              usdToHtgRate={currencyState.usdToHtgRate ?? undefined}
             />
           </motion.div>
         )}

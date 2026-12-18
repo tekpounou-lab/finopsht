@@ -4,7 +4,12 @@ import { TrendingUp, Clock, AlertTriangle, Download } from "lucide-react";
 import { PayrollAggregates } from "../types";
 import { useAnalyticsFilters } from "../../../contexts/AnalyticsFilterContext";
 import { useExecutiveFilters } from "../../../domains/analytics/context/ExecutiveFilterContext";
-import { NormalizedAmountResolver } from "../../../domains/analytics/utils/NormalizedAmountResolver";
+import {
+  resolveDashboardCurrencyState,
+  convertHtgToDisplay,
+  resolveCanonicalExecutiveFinancialKpis,
+  type HeadcountBreakdown,
+} from "../../../domains/analytics/utils/dashboardFinancialIntegrity";
 
 interface BIExecutiveKpisProps {
   tbi: Record<string, string>;
@@ -32,7 +37,9 @@ interface BIExecutiveKpisProps {
   accountingBasis?: "CASH" | "ACCRUAL";
   cashSnapshot?: any;
   accrualSnapshot?: any;
-  usdToHtgRate?: number;
+  usdToHtgRate?: number | null;
+  isExchangeRateFallback?: boolean;
+  headcountBreakdown?: HeadcountBreakdown;
 }
 
 export const BIExecutiveKpis: React.FC<BIExecutiveKpisProps> = ({
@@ -54,41 +61,49 @@ export const BIExecutiveKpis: React.FC<BIExecutiveKpisProps> = ({
   accountingBasis,
   cashSnapshot,
   accrualSnapshot,
-  usdToHtgRate,
+  usdToHtgRate = null,
+  isExchangeRateFallback = false,
+  headcountBreakdown,
 }) => {
   const { filters } = useAnalyticsFilters();
   const { filters: execFilters } = useExecutiveFilters();
   const selectedBranchId = selectedBranchIdProp !== undefined ? selectedBranchIdProp : (execFilters.branchId || filters.branchId);
-  const isCashBasis = accountingBasis ? accountingBasis === "CASH" : isSimplifiedMode;
+  const resolvedAccountingBasis: "CASH" | "ACCRUAL" = accountingBasis || (isSimplifiedMode ? "CASH" : "ACCRUAL");
+  const isCashBasis = resolvedAccountingBasis === "CASH";
 
   const requestedCurrency = execFilters.currency || (filters as any).currency || (filters as any).selectedCurrency || "HTG";
-  const canConvertUsd =
-    requestedCurrency === "USD" &&
-    typeof usdToHtgRate === "number" &&
-    Number.isFinite(usdToHtgRate) &&
-    usdToHtgRate > 0;
-  const activeCurrency = canConvertUsd ? "USD" : "HTG";
+  const currencyState = resolveDashboardCurrencyState(requestedCurrency, usdToHtgRate, isExchangeRateFallback);
+  const activeCurrency = currencyState.effectiveCurrency;
 
   const toDisplayAmount = (val: number | null | undefined): number | null | undefined => {
     if (val === null || val === undefined) return val;
-    return canConvertUsd ? NormalizedAmountResolver.convertFromHTG(val, "USD", usdToHtgRate!) : val;
+    return convertHtgToDisplay(val, currencyState);
   };
 
-  const rev = toDisplayAmount(totalRevenue);
-  const exp = toDisplayAmount(totalExpenses);
-  
-  // DEF-9B-02: Canonical Net Cash Flow vs Operating Result.
-  // In Cash basis, "Variation de trésorerie" MUST strictly bind to canonical net cash flow (inflows - outflows),
-  // NEVER falling back to Net Profit (Revenue - Expenses).
-  const cashVariation = cashSnapshot?.netCashFlow !== undefined ? cashSnapshot.netCashFlow : (biSnapshot?.netCashFlow?.currentValue !== undefined ? biSnapshot.netCashFlow.currentValue : null);
-  const operatingResult = netProfit;
-  const card3Value = toDisplayAmount(isCashBasis ? cashVariation : operatingResult);
-  const payroll = toDisplayAmount(
-    isCashBasis
-      ? (cashSnapshot?.cashOut?.payrollPaid !== undefined ? cashSnapshot.cashOut.payrollPaid : (payrollAggregates?.payrollPaid ?? null))
-      : (accrualSnapshot?.payrollAccrued?.total !== undefined ? accrualSnapshot.payrollAccrued.total : (payrollAggregates?.totalEmploymentCost ?? null))
-  );
+  // Gate 19B-1 (G19A-P1-02): Single canonical financial engine per accountingBasis
+  // (CashBasisEngine in CASH mode, AccrualBasisEngine in ACCRUAL mode)
+  const canonicalKpis = resolveCanonicalExecutiveFinancialKpis({
+    accountingBasis: resolvedAccountingBasis,
+    cashSnapshot,
+    accrualSnapshot,
+    biSnapshot,
+    fallbackRevenueHtg: totalRevenue,
+    fallbackExpensesHtg: totalExpenses,
+    fallbackNetResultHtg: netProfit,
+    fallbackPayrollHtg: isCashBasis
+      ? (payrollAggregates?.payrollPaid ?? null)
+      : (payrollAggregates?.totalEmploymentCost ?? null),
+  });
+
+  const rev = toDisplayAmount(canonicalKpis.inflowsHtg);
+  const exp = toDisplayAmount(canonicalKpis.outflowsHtg);
+  const card3Value = toDisplayAmount(canonicalKpis.netResultHtg);
+  const payroll = toDisplayAmount(canonicalKpis.payrollHtg);
+  const effectiveMarginPct = canonicalKpis.profitMarginPct ?? profitMarginPercentage;
   const advancesPendingDisplay = toDisplayAmount(totalAdvancesPending);
+  const displayedTotalActiveStaff =
+    headcountBreakdown ? headcountBreakdown.totalActiveCount : activeEmployeesCount;
+  const attendanceEligibleStaff = headcountBreakdown?.attendanceEligibleCount ?? null;
 
   const formatAmount = (val: number | null | undefined, prefix = "") => {
     if (val === null || val === undefined) {
@@ -218,7 +233,7 @@ export const BIExecutiveKpis: React.FC<BIExecutiveKpisProps> = ({
                 </>
               ) : (
                 <>
-                  <span className="font-semibold text-cyan-400">{profitMarginPercentage !== null && profitMarginPercentage !== undefined ? `${profitMarginPercentage}%` : "N/D"}</span>
+                  <span className="font-semibold text-cyan-400">{effectiveMarginPct !== null && effectiveMarginPct !== undefined ? `${effectiveMarginPct}%` : "N/D"}</span>
                   <span className="truncate" title={rev !== null && exp !== null ? `Formule SSOT: Recettes (${rev.toLocaleString()}) - Dépenses (${exp.toLocaleString()}) = ${card3Value !== null ? card3Value.toLocaleString() : 0} ${activeCurrency}` : ""}>
                     {tbi.profitMargin} {rev !== null && exp !== null ? `(Recettes - Dépenses)` : ""}
                   </span>
@@ -254,12 +269,18 @@ export const BIExecutiveKpis: React.FC<BIExecutiveKpisProps> = ({
             transition={{ type: "spring", stiffness: 400, damping: 25 }}
             className="glass p-4 rounded-xl border-l-2 border-l-teal-500 flex flex-col justify-between min-h-[6rem] shadow"
           >
-            <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider truncate">{tbi.activeStaff}</span>
+            <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider truncate">
+              Effectif actif total
+            </span>
             <div className="font-sans text-lg sm:text-base font-black text-teal-400 mt-1 truncate">
-              {formatCount(activeEmployeesCount)}
+              {formatCount(displayedTotalActiveStaff)}
             </div>
             <div className="text-[9.5px] text-slate-500 truncate">
-              {selectedBranchId === "ALL" ? tbi.allBranches : tbi.operationalStatus}
+              {attendanceEligibleStaff !== null
+                ? `${attendanceEligibleStaff} éligibles assiduité · ${selectedBranchId === "ALL" ? tbi.allBranches : tbi.operationalStatus}`
+                : selectedBranchId === "ALL"
+                  ? tbi.allBranches
+                  : tbi.operationalStatus}
             </div>
           </motion.div>
 

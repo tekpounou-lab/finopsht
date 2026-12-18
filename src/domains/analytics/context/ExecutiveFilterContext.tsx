@@ -27,6 +27,8 @@ export interface ExecutiveFilterContextState {
   updateFilter: <K extends keyof ExecutiveFilters>(key: K, value: ExecutiveFilters[K]) => void;
   setAccountingBasis: (basis: "CASH" | "ACCRUAL") => void;
   setPresentationMode: (mode: "SIMPLIFIED" | "EXPERT") => void;
+  setCurrency: (currency: "HTG" | "USD") => void;
+  syncTenantCurrency: (businessId: string, tenantCurrency: "HTG" | "USD") => void;
   
   // High-fidelity centralized filter utility executors to eliminate duplicate rendering logic
   filterEmployees: (employees: Employee[]) => Employee[];
@@ -189,6 +191,8 @@ export const ExecutiveFilterProvider: React.FC<{ children: React.ReactNode }> = 
   const [filterVersion, setFilterVersion] = useState(1);
   const [isFiltering, setIsFiltering] = useState(false);
   const [pendingFilter, setPendingFilter] = useState<ExecutiveFilters | null>(null);
+  const syncedBusinessIdRef = React.useRef<string | null>(null);
+  const userSelectedCurrencyRef = React.useRef<boolean>(false);
 
   React.useEffect(() => {
     console.debug("[ExecutiveFilterContext] Filters propagated to application:", {
@@ -267,6 +271,34 @@ export const ExecutiveFilterProvider: React.FC<{ children: React.ReactNode }> = 
       return { ...prev, accountingBasis: basis, accountingMode: basis };
     });
     setPendingFilter(null);
+  }, []);
+
+  const setCurrency = useCallback((currency: "HTG" | "USD") => {
+    const normalized: "HTG" | "USD" = currency === "USD" ? "USD" : "HTG";
+    userSelectedCurrencyRef.current = true;
+    setFilters((prev) => {
+      if (prev.currency === normalized) return prev;
+      setFilterVersion((v) => v + 1);
+      return { ...prev, currency: normalized };
+    });
+    setPendingFilter(null);
+  }, []);
+
+  const syncTenantCurrency = useCallback((businessId: string, tenantCurrency: "HTG" | "USD") => {
+    if (!businessId) return;
+    if (syncedBusinessIdRef.current === businessId) return;
+    const isTenantSwitch = syncedBusinessIdRef.current !== null && syncedBusinessIdRef.current !== businessId;
+    syncedBusinessIdRef.current = businessId;
+    if (isTenantSwitch) {
+      userSelectedCurrencyRef.current = false;
+    }
+    if (userSelectedCurrencyRef.current) return;
+    const normalized: "HTG" | "USD" = tenantCurrency === "USD" ? "USD" : "HTG";
+    setFilters((prev) => {
+      if (prev.currency === normalized) return prev;
+      setFilterVersion((v) => v + 1);
+      return { ...prev, currency: normalized };
+    });
   }, []);
 
   const setPresentationMode = useCallback((mode: "SIMPLIFIED" | "EXPERT") => {
@@ -396,6 +428,8 @@ export const ExecutiveFilterProvider: React.FC<{ children: React.ReactNode }> = 
     updateFilter,
     setAccountingBasis,
     setPresentationMode,
+    setCurrency,
+    syncTenantCurrency,
     filterEmployees,
     filterTransactions,
     filterAttendance,
@@ -413,6 +447,8 @@ export const ExecutiveFilterProvider: React.FC<{ children: React.ReactNode }> = 
     updateFilter,
     setAccountingBasis,
     setPresentationMode,
+    setCurrency,
+    syncTenantCurrency,
     filterEmployees,
     filterTransactions,
     filterAttendance,

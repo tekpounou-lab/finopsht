@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Activity, Sparkles, Database, Building, Layers, DollarSign, Info, X, CheckCircle2, ShieldCheck } from "lucide-react";
+import { Activity, Sparkles, Database, Building, Layers, DollarSign, Info, X, CheckCircle2, ShieldCheck, AlertTriangle } from "lucide-react";
 import { Branch, Department, Role, Business } from "../../../types";
 
 interface BIFiltersHeaderProps {
@@ -29,6 +29,11 @@ interface BIFiltersHeaderProps {
   allBranchesLabel: string;
   allDepartmentsLabel: string;
   transactionTypeLabel: string;
+  displayCurrency?: "HTG" | "USD";
+  requestedCurrency?: "HTG" | "USD";
+  onDisplayCurrencyChange?: (currency: "HTG" | "USD") => void;
+  rateUnavailableWarning?: string | null;
+  usdToHtgRate?: number | null;
 }
 
 export const BIFiltersHeader: React.FC<BIFiltersHeaderProps> = ({
@@ -58,6 +63,11 @@ export const BIFiltersHeader: React.FC<BIFiltersHeaderProps> = ({
   allBranchesLabel,
   allDepartmentsLabel,
   transactionTypeLabel,
+  displayCurrency = "HTG",
+  requestedCurrency,
+  onDisplayCurrencyChange,
+  rateUnavailableWarning,
+  usdToHtgRate,
 }) => {
   const [showInfoModal, setShowInfoModal] = useState(false);
 
@@ -115,6 +125,38 @@ export const BIFiltersHeader: React.FC<BIFiltersHeaderProps> = ({
           </button>
         </div>
 
+        {/* Display Currency Selector (HTG / USD) — Single Source of Truth */}
+        {onDisplayCurrencyChange && (
+          <div
+            className="flex items-center bg-slate-950/80 border border-slate-800/80 p-1 rounded-xl shadow-lg shrink-0"
+            id="bi-currency-toggle"
+            title={
+              usdToHtgRate && usdToHtgRate > 0
+                ? `Devise d'affichage (1 USD = ${usdToHtgRate.toFixed(2)} HTG)`
+                : "Devise d'affichage du tableau de bord (sans modification de la devise comptable)"
+            }
+          >
+            {(["HTG", "USD"] as const).map((curr) => {
+              const isSelected = (requestedCurrency || displayCurrency) === curr;
+              return (
+                <button
+                  key={curr}
+                  type="button"
+                  id={`bi-currency-btn-${curr.toLowerCase()}`}
+                  onClick={() => onDisplayCurrencyChange(curr)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
+                    isSelected
+                      ? "bg-amber-500/15 text-amber-300 border border-amber-500/40 shadow-md"
+                      : "text-slate-500 hover:text-slate-300 border border-transparent"
+                  }`}
+                >
+                  {curr}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Presentation Mode Toggle Switch */}
         <div className="flex items-center bg-slate-950/80 border border-slate-800/80 p-1 rounded-xl shadow-lg shrink-0" id="bi-mode-toggle">
           <button
@@ -148,7 +190,17 @@ export const BIFiltersHeader: React.FC<BIFiltersHeaderProps> = ({
           </button>
         </div>
 
-        {/* Global Structural Filters Panel */}
+      {/* Global Structural Filters Panel */}
+      {rateUnavailableWarning && (
+        <div
+          id="bi-fx-unavailable-warning"
+          role="status"
+          className="w-full flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-medium"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+          <span>{rateUnavailableWarning}</span>
+        </div>
+      )}
         <div className="flex flex-wrap items-center gap-3 bg-slate-900/50 border border-slate-800/90 hover:border-cyan-500/30 p-3 rounded-xl shadow-lg backdrop-blur-sm transition-all" id="bi-filter-panel">
           {/* Branch Select */}
           <div className="flex items-center gap-1.5" id="branch-select-box">

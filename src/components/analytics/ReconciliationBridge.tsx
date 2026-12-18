@@ -1,32 +1,32 @@
 import React from "react";
 import { AccrualBasisSnapshot } from "../../types/accrual-basis";
-import { Scale, ArrowUpRight, CheckCircle2, AlertCircle } from "lucide-react";
-import { NormalizedAmountResolver } from "../../domains/analytics/utils/NormalizedAmountResolver";
+import { Scale, ArrowUpRight, CheckCircle2, AlertCircle, AlertTriangle } from "lucide-react";
+import {
+  resolveDashboardCurrencyState,
+  convertHtgToDisplay,
+} from "../../domains/analytics/utils/dashboardFinancialIntegrity";
 
 interface ReconciliationBridgeProps {
   snapshot: AccrualBasisSnapshot | null;
   currency?: string;
-  usdToHtgRate?: number;
+  usdToHtgRate?: number | null;
+  isExchangeRateFallback?: boolean;
 }
 
 export const ReconciliationBridge: React.FC<ReconciliationBridgeProps> = ({
   snapshot,
   currency = "HTG",
   usdToHtgRate,
+  isExchangeRateFallback = false,
 }) => {
   if (!snapshot) return null;
   const { reconciliation, workingCapital } = snapshot;
 
-  const requestedCurrency = currency || "HTG";
-  const canConvertUsd =
-    requestedCurrency === "USD" &&
-    typeof usdToHtgRate === "number" &&
-    Number.isFinite(usdToHtgRate) &&
-    usdToHtgRate > 0;
-  const displayCurrency = requestedCurrency === "USD" ? "USD" : "HTG";
+  const currencyState = resolveDashboardCurrencyState(currency, usdToHtgRate, isExchangeRateFallback);
+  const displayCurrency = currencyState.effectiveCurrency;
 
   const toDisplay = (val: number): number => {
-    return canConvertUsd ? NormalizedAmountResolver.convertFromHTG(val, "USD", usdToHtgRate!) : val;
+    return convertHtgToDisplay(val, currencyState) ?? val;
   };
 
   const isReconciled =
@@ -59,6 +59,16 @@ export const ReconciliationBridge: React.FC<ReconciliationBridgeProps> = ({
 
   return (
     <div className="bg-slate-900/80 border border-slate-800/80 backdrop-blur-md rounded-2xl shadow-xl p-6 mb-8">
+      {currencyState.rateUnavailableWarning && (
+        <div
+          id="reconciliation-fx-warning"
+          role="status"
+          className="mb-4 flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+          <span>{currencyState.rateUnavailableWarning}</span>
+        </div>
+      )}
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center space-x-3">
           <div className="p-2.5 bg-indigo-500/10 text-indigo-400 rounded-xl border border-indigo-500/20">

@@ -50,6 +50,10 @@ import {
   buildRealHistoricalAndForecastSeries,
   computeActualExpenditureByCategory,
 } from "../utils/predictiveForecastUtils";
+import {
+  resolveDashboardCurrencyState,
+  convertHtgToDisplay,
+} from "../utils/dashboardFinancialIntegrity";
 
 interface BudgetConfig {
   id: string;
@@ -68,7 +72,15 @@ interface SimulatedAnomaly {
   date: string;
 }
 
-export const PredictiveIntelligenceCenter: React.FC = () => {
+export interface PredictiveIntelligenceCenterProps {
+  usdToHtgRate?: number | null;
+  isExchangeRateFallback?: boolean;
+}
+
+export const PredictiveIntelligenceCenter: React.FC<PredictiveIntelligenceCenterProps> = ({
+  usdToHtgRate = null,
+  isExchangeRateFallback = false,
+}) => {
   const { snapshot, transactions, employees, contracts } = useAnalytics();
   const { filters } = useExecutiveFilters();
   const { language } = useI18n();
@@ -101,10 +113,15 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
   const [isAiLoading, setIsAiLoading] = useState<boolean>(false);
   const [aiCfoResponse, setAiCfoResponse] = useState<string | null>(null);
 
-  // Dynamic system-level currency helper
-  const activeCurrency = filters.currency || "HTG";
+  // Dynamic system-level currency helper (SSOT: never uses hardcoded 135 fallback)
+  const currencyState = resolveDashboardCurrencyState(
+    filters.currency,
+    usdToHtgRate,
+    isExchangeRateFallback
+  );
+  const activeCurrency = currencyState.effectiveCurrency;
   const convertAmount = (amountHtg: number) => {
-    return activeCurrency === "USD" ? amountHtg / 135 : amountHtg;
+    return convertHtgToDisplay(amountHtg, currencyState) ?? 0;
   };
 
   const currencySymbol = activeCurrency === "USD" ? "$" : "HTG";
@@ -170,9 +187,9 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
     return computeActualExpenditureByCategory(
       transactions,
       snapshot?.payrollCost?.currentValue || 0,
-      135
+      currencyState.usdToHtgRate ?? 0
     );
-  }, [transactions, snapshot]);
+  }, [transactions, snapshot, currencyState.usdToHtgRate]);
 
   // Compare budgets with actuals
   const budgetComparisonReport = useMemo(() => {
@@ -335,10 +352,19 @@ export const PredictiveIntelligenceCenter: React.FC = () => {
     if (!isNaN(val) && val >= 0) {
       setBudgets(prev => prev.map(b => {
         if (b.id === id) {
+          const verifiedRate = currencyState.usdToHtgRate;
           if (activeCurrency === "USD") {
-            return { ...b, limitUSD: val, limitHTG: Math.round(val * 135) };
+            return {
+              ...b,
+              limitUSD: val,
+              limitHTG: verifiedRate ? Math.round(val * verifiedRate) : b.limitHTG,
+            };
           } else {
-            return { ...b, limitHTG: val, limitUSD: Math.round(val / 135) };
+            return {
+              ...b,
+              limitHTG: val,
+              limitUSD: verifiedRate ? Math.round(val / verifiedRate) : b.limitUSD,
+            };
           }
         }
         return b;
