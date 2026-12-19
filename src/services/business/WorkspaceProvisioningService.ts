@@ -3,6 +3,21 @@ import { finopsEventOrchestrator } from "../finopsEventOrchestrator";
 import { db } from "../../lib/firebase";
 import { doc, writeBatch, serverTimestamp, collection, query, where, getDocs } from "firebase/firestore";
 import { ForensicLogRepository } from "../../repositories/ForensicLogRepository";
+import {
+  DEFAULT_BUSINESS_CURRENCY,
+  DEFAULT_BUSINESS_TIMEZONE,
+  resolveBusinessSettingsDefaults,
+  isNonRetryableProvisioningStatus,
+  buildProvisioningErrorFromResponse,
+} from "./provisioningDefaults";
+
+export {
+  DEFAULT_BUSINESS_CURRENCY,
+  DEFAULT_BUSINESS_TIMEZONE,
+  resolveBusinessSettingsDefaults,
+  isNonRetryableProvisioningStatus,
+  buildProvisioningErrorFromResponse,
+};
 
 export interface ProvisioningResult {
   businessId: string;
@@ -19,6 +34,8 @@ export interface ProvisioningOptions {
   employeeId?: string;
   selectedPlan?: string;
   plan?: string;
+  currency?: string;
+  timezone?: string;
 }
 
 export function resolveAndValidateSubscriptionPlan(rawPlan?: string): string {
@@ -55,8 +72,9 @@ export class WorkspaceProvisioningService {
     const businessId = options.businessId || `biz_${founder.uid}`;
     const employeeId = options.employeeId || `emp_${founder.uid}`;
     const targetPlan = resolveAndValidateSubscriptionPlan(options.plan || options.selectedPlan);
+    const resolvedSettings = resolveBusinessSettingsDefaults(options);
     
-    console.log(`[Provisioning] Initiating orchestration for ${businessName} (Business ID: ${businessId}, Plan: ${targetPlan}, Correlation: ${correlationId})`);
+    console.log(`[Provisioning] Initiating orchestration for ${businessName} (Business ID: ${businessId}, Plan: ${targetPlan}, Currency: ${resolvedSettings.currency}, Timezone: ${resolvedSettings.timezone}, Correlation: ${correlationId})`);
 
     // 2. Pre-flight Idempotency Check
     try {
@@ -106,21 +124,43 @@ export class WorkspaceProvisioningService {
         body: JSON.stringify({
           founder,
           businessName,
-          options: { ...options, businessId, employeeId, correlationId, plan: targetPlan, selectedPlan: targetPlan }
+          options: {
+            ...options,
+            businessId,
+            employeeId,
+            correlationId,
+            plan: targetPlan,
+            selectedPlan: targetPlan,
+            currency: resolvedSettings.currency,
+            timezone: resolvedSettings.timezone,
+          }
         })
       });
 
       if (resp.ok) {
-        const data = await resp.json();
-        if (data.success) {
+        const data = await resp.json().catch(() => null);
+        if (data?.success) {
           console.log(`[Provisioning] Server-side provisioning confirmed for ${businessId}`);
           provisioningCompleted = true;
+        } else {
+          throw buildProvisioningErrorFromResponse(
+            resp.status,
+            JSON.stringify(data || { error: "MALFORMED_API_RESPONSE", message: "Réponse serveur invalide lors de la création de l'entreprise." })
+          );
         }
       } else {
         const errText = await resp.text().catch(() => "");
-        console.warn(`[Provisioning] Server endpoint returned status ${resp.status}: ${errText}. Falling back to client-side batch write.`);
+        if (isNonRetryableProvisioningStatus(resp.status) || resp.status !== 503) {
+          console.error(`[Provisioning] Server endpoint rejected provisioning (HTTP ${resp.status}). Client-side fallback blocked.`);
+          throw buildProvisioningErrorFromResponse(resp.status, errText);
+        }
+        console.warn(`[Provisioning] Server endpoint returned 503 (service unavailable): ${errText}. Falling back to authenticated client-side batch write.`);
       }
-    } catch (serverErr) {
+    } catch (serverErr: any) {
+      // Never swallow explicit server refusals (4xx) or non-503 HTTP responses
+      if (typeof serverErr?.status === "number") {
+        throw serverErr;
+      }
       console.warn("[Provisioning] Server endpoint unreachable, falling back to direct client batch write:", serverErr);
     }
 
@@ -139,6 +179,8 @@ export class WorkspaceProvisioningService {
         status: "PENDING",
         ownerId: founder.uid,
         ownerEmployeeId: employeeId,
+        currency: resolvedSettings.currency,
+        timezone: resolvedSettings.timezone,
         createdAt: now,
         updatedAt: now,
         nif: options.nif || "",
@@ -146,11 +188,11 @@ export class WorkspaceProvisioningService {
         industry: options.domain || "SME"
       });
 
-      // Settings
+      // Settings (canonical Haiti defaults unless explicitly overridden)
       batch.set(doc(db, "business_settings", businessId), {
         businessId: businessId,
-        currency: "USD",
-        timezone: "UTC",
+        currency: resolvedSettings.currency,
+        timezone: resolvedSettings.timezone,
         dateFormat: "DD/MM/YYYY",
         fiscalYearStart: "01-01",
         updatedAt: now

@@ -2,6 +2,7 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { getAdminFirestore, getAdminAuth } from "../../lib/firebaseAdmin";
 import { isInvalidTenantId } from "../../modules/workflow/approval/serverAuthMiddleware";
+import { resolveBusinessSettingsDefaults } from "./provisioningDefaults";
 import firebaseConfig from "../../../firebase-applet-config.json";
 
 export interface ProvisioningResult {
@@ -178,12 +179,16 @@ export class ServerProvisioningService {
         }
 
         // 2. Prepare documents (Phase 1: Minimum Viable Identity)
+        const resolvedSettings = resolveBusinessSettingsDefaults(options);
+
         const businessData = {
           id: businessId,
           name: businessName,
           status: "PENDING", // Start in PENDING state for Superadmin approval
           ownerId: founder.uid,
           ownerEmployeeId: employeeId,
+          currency: resolvedSettings.currency,
+          timezone: resolvedSettings.timezone,
           createdAt: now,
           updatedAt: now,
           nif: options.nif || "",
@@ -193,8 +198,8 @@ export class ServerProvisioningService {
 
         const settings = {
           businessId: businessId,
-          currency: "USD",
-          timezone: "UTC",
+          currency: resolvedSettings.currency,
+          timezone: resolvedSettings.timezone,
           dateFormat: "DD/MM/YYYY",
           fiscalYearStart: "01-01",
           updatedAt: now

@@ -721,7 +721,7 @@ export class EnterpriseIdentityOrchestrator {
               "Content-Type": "application/json",
               "Authorization": `Bearer ${idToken}`
             },
-            body: JSON.stringify({ uid: user.uid }),
+            body: JSON.stringify({ targetUid: user.uid, uid: user.uid }),
             signal: controller.signal
           });
           const recPayload = typeof (recRes as any)?.json === "function"
