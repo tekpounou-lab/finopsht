@@ -14,6 +14,7 @@ import { AnalyticsEngine } from "../../analytics/services/AnalyticsEngine";
 import {
   toDateOnly,
   matchesDateFilter,
+  isValidIsoDateStr,
   resolveAnalyticsTxDate,
   resolveAnalyticsAttendanceDate,
   resolveAnalyticsPayrollDate,
@@ -21,6 +22,10 @@ import {
 import { CashBasisEngine } from "../../cash/engine/CashBasisEngine";
 import { isEffectiveCashMovement } from "../../cash/types/NormalizedCashMovement";
 import { NormalizedAmountResolver } from "../../analytics/utils/NormalizedAmountResolver";
+import {
+  computePreviousPeriodRange,
+  type PreviousPeriodRange,
+} from "../utils/performanceFilterUtils";
 
 /**
  * Normalizes filter string for case-insensitive matching
@@ -172,6 +177,10 @@ export function selectFilteredDataSet(
 
   // 4. Filter Attendance Records
   const filteredAttendance = (raw.attendanceRecords || []).filter((att) => {
+    if (filterBusinessId) {
+      const attBiz = att.business_id || (att as any).businessId;
+      if (attBiz && attBiz !== filterBusinessId) return false;
+    }
     // Fail-closed Branch Filter (Gate 17B G17A2-P1-04)
     if (branchId && branchId !== "ALL") {
       const attBranch = att.branchId || att.branch_id;
@@ -237,14 +246,22 @@ export function selectSimplifiedMetrics(
     return true;
   });
 
-  // Generate SSOT snapshot via AnalyticsEngine
+  // Org-scoped dataset (NOT date-truncated) so AnalyticsEngine can compute genuine N-1 comparisons
+  const orgScoped = selectFilteredDataSet(raw, {
+    ...filters,
+    period: "all",
+    startDate: "",
+    endDate: "",
+  });
+
+  // Generate SSOT snapshot via AnalyticsEngine with full org-scoped collections for N and N-1
   const snap = AnalyticsEngine.generateSnapshot({
     period: "CUSTOM",
     customRange: { startDate: filters.startDate, endDate: filters.endDate },
     employees,
-    transactions,
-    attendanceLogs: attendanceRecords,
-    payrollRecords,
+    transactions: orgScoped.transactions,
+    attendanceLogs: orgScoped.attendanceRecords,
+    payrollRecords: orgScoped.payrollRecords,
     payrollCycles: raw.payrollCycles || [],
     invoices: scopedInvoices,
     contracts: raw.contracts || [],
@@ -276,8 +293,23 @@ export function selectSimplifiedMetrics(
     overtimeHoursTotal += (p.overtimeHours150 || 0) + (p.overtimeHours200 || 0);
   });
 
+  const isCashBasis = (filters.accountingBasis || (filters as any).accountingMode || "CASH") === "CASH";
+  const hasPeriodBound = Boolean(filters.startDate || filters.endDate);
+
+  const periodInvoices = scopedInvoices.filter((inv: any) => {
+    if (!hasPeriodBound) return true;
+    const rawInvDate = isCashBasis
+      ? inv.paidAt || inv.paid_at || inv.paymentDate || inv.payment_date || inv.date || inv.issueDate || inv.issue_date || inv.issuedAt || inv.issued_at || inv.createdAt
+      : inv.issueDate || inv.issue_date || inv.issuedAt || inv.issued_at || inv.invoiceDate || inv.invoice_date || inv.date || inv.createdAt;
+    const invDate = normalizeDateStr(rawInvDate);
+    if (!invDate || !isValidIsoDateStr(invDate)) return false;
+    if (filters.startDate && invDate < filters.startDate) return false;
+    if (filters.endDate && invDate > filters.endDate) return false;
+    return true;
+  });
+
   const activityRecordsCount =
-    transactions.length + payrollRecords.length + attendanceRecords.length + scopedInvoices.length;
+    transactions.length + payrollRecords.length + attendanceRecords.length + periodInvoices.length;
   const totalRecordsCount = employees.length + activityRecordsCount;
   const isDataAvailable = activityRecordsCount > 0;
 
@@ -339,14 +371,22 @@ export function selectExpertMetrics(
     return true;
   });
 
+  // Org-scoped dataset (NOT date-truncated) so AnalyticsEngine computes authentic N-1 comparisons
+  const orgScoped = selectFilteredDataSet(raw, {
+    ...filters,
+    period: "all",
+    startDate: "",
+    endDate: "",
+  });
+
   // Single SSOT snapshot via AnalyticsEngine (eliminates duplicate snapshot computation — G17A2-P2-07)
   const snap = AnalyticsEngine.generateSnapshot({
     period: "CUSTOM",
     customRange: { startDate: filters.startDate, endDate: filters.endDate },
     employees,
-    transactions,
-    attendanceLogs: attendanceRecords,
-    payrollRecords,
+    transactions: orgScoped.transactions,
+    attendanceLogs: orgScoped.attendanceRecords,
+    payrollRecords: orgScoped.payrollRecords,
     payrollCycles: raw.payrollCycles || [],
     invoices: scopedInvoices,
     branches: allBranches,
@@ -578,11 +618,11 @@ export function selectCashBasisExpertMetrics(
     }
     if (filters.branchId && filters.branchId !== "ALL") {
       const iBranch = inv.branchId || inv.branch_id || inv.cost_center_id;
-      if (iBranch && iBranch !== filters.branchId) return false;
+      if (!iBranch || iBranch !== filters.branchId) return false;
     }
     if (filters.departmentId && filters.departmentId !== "ALL") {
       const iDept = inv.departmentId || inv.department_id;
-      if (iDept && iDept !== filters.departmentId) return false;
+      if (!iDept || iDept !== filters.departmentId) return false;
     }
     if (filters.metricType && filters.metricType !== "all" && filters.metricType !== "revenue") return false;
     return true;
@@ -796,5 +836,121 @@ export function selectCashBasisExpertMetrics(
     employeeRankings,
     crossTableMatrix,
     isDataAvailable,
+  };
+}
+
+export interface PeriodComparisonDelta {
+  current: number;
+  previous: number | null;
+  difference: number | null;
+  percentage: number | null;
+  hasPreviousData: boolean;
+}
+
+export interface PICPeriodComparison {
+  currentRange: { startDate: string; endDate: string };
+  previousRange: PreviousPeriodRange | null;
+  hasCurrentData: boolean;
+  hasPreviousData: boolean;
+  accountingBasis: "CASH" | "ACCRUAL";
+  revenue: PeriodComparisonDelta;
+  expenses: PeriodComparisonDelta;
+  netProfit: PeriodComparisonDelta;
+  payroll: PeriodComparisonDelta;
+}
+
+function buildComparisonDelta(
+  current: number,
+  previous: number | null,
+  hasPreviousData: boolean
+): PeriodComparisonDelta {
+  if (!hasPreviousData || previous === null) {
+    return {
+      current,
+      previous: null,
+      difference: null,
+      percentage: null,
+      hasPreviousData: false,
+    };
+  }
+  const difference = Number((current - previous).toFixed(2));
+  const percentage =
+    previous !== 0
+      ? Number((((current - previous) / Math.abs(previous)) * 100).toFixed(1))
+      : current === 0
+        ? 0
+        : null;
+  return {
+    current,
+    previous,
+    difference,
+    percentage,
+    hasPreviousData: true,
+  };
+}
+
+/**
+ * Independent N vs N-1 comparative selector for PIC (Gate 19B-2 Lot B / G19A-P1-04).
+ * Computes period N and period N-1 independently under identical organizational scope,
+ * accountingBasis, and FX normalizationContext. Never fabricates deltas when N-1 is absent.
+ */
+export function selectPeriodComparisonMetrics(
+  raw: RawPerformanceDataSet,
+  filters: PICFilters,
+  normalizationContext?: any
+): PICPeriodComparison {
+  const accountingBasis = (filters.accountingBasis || (filters as any).accountingMode || "CASH") as "CASH" | "ACCRUAL";
+  const currentMetrics = selectSimplifiedMetrics(raw, filters, normalizationContext);
+  const previousRange = computePreviousPeriodRange(filters.period, filters.startDate, filters.endDate);
+
+  if (!previousRange) {
+    return {
+      currentRange: { startDate: filters.startDate, endDate: filters.endDate },
+      previousRange: null,
+      hasCurrentData: currentMetrics.isDataAvailable,
+      hasPreviousData: false,
+      accountingBasis,
+      revenue: buildComparisonDelta(currentMetrics.totalRevenue, null, false),
+      expenses: buildComparisonDelta(currentMetrics.totalExpenses, null, false),
+      netProfit: buildComparisonDelta(currentMetrics.netProfit, null, false),
+      payroll: buildComparisonDelta(currentMetrics.totalPayroll, null, false),
+    };
+  }
+
+  const prevFilters: PICFilters = {
+    ...filters,
+    period: "custom",
+    startDate: previousRange.startDate,
+    endDate: previousRange.endDate,
+  };
+  const previousMetrics = selectSimplifiedMetrics(raw, prevFilters, normalizationContext);
+  const hasPreviousData = previousMetrics.isDataAvailable;
+
+  return {
+    currentRange: { startDate: filters.startDate, endDate: filters.endDate },
+    previousRange,
+    hasCurrentData: currentMetrics.isDataAvailable,
+    hasPreviousData,
+    accountingBasis,
+    revenue: buildComparisonDelta(
+      currentMetrics.totalRevenue,
+      hasPreviousData ? previousMetrics.totalRevenue : null,
+      hasPreviousData
+    ),
+    expenses: buildComparisonDelta(
+      currentMetrics.totalExpenses,
+      hasPreviousData ? previousMetrics.totalExpenses : null,
+      hasPreviousData
+    ),
+    netProfit: buildComparisonDelta(
+      currentMetrics.netProfit,
+      hasPreviousData ? previousMetrics.netProfit : null,
+      hasPreviousData
+    ),
+    payroll: buildComparisonDelta(
+      currentMetrics.totalPayroll,
+      hasPreviousData ? previousMetrics.totalPayroll : null,
+      hasPreviousData
+    ),
   };
 }

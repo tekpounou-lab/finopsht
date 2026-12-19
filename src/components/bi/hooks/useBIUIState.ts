@@ -1,6 +1,13 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Branch, Role } from "../../../types";
 import { useExecutiveFilters } from "../../../domains/analytics/context/ExecutiveFilterContext";
+import {
+  resolveScopedBranchIdStrict,
+  isBranchRestrictedRole,
+  parseAndValidateAnalyticsUrlParams,
+  buildSyncedAnalyticsUrlSearch,
+  VALID_BI_TABS,
+} from "../../../domains/performance/utils/performanceFilterUtils";
 
 export type RankMetricType = "hours" | "commissions" | "attendance" | "productivity";
 export type ReportType = "payroll" | "attendance" | "profitability" | "employee" | "audit";
@@ -17,24 +24,18 @@ export function resolveScopedBranchId(
   currentRole?: Role,
   currentBranch?: Branch | null
 ): string {
-  if (currentRole === "MANAGER" && currentBranch?.id) {
-    return currentBranch.id;
-  }
-  return requestedBranchId;
+  return resolveScopedBranchIdStrict(requestedBranchId, currentRole, currentBranch);
 }
 
 export function useBIUIState(params?: UseBIUIStateParams) {
   const { filters, updateFilter, setAccountingBasis: setExecAccountingBasis, setPresentationMode: setExecPresentationMode } = useExecutiveFilters();
 
-  // Enforce branch scope lock for MANAGER role with an assigned branch
-  const isBranchLocked = params?.currentRole === "MANAGER" && Boolean(params?.currentBranch?.id);
+  // Enforce fail-closed branch scope lock for MANAGER and SUPERVISOR roles
+  const isBranchLocked = isBranchRestrictedRole(params?.currentRole);
   const selectedBranchId = resolveScopedBranchId(filters.branchId, params?.currentRole, params?.currentBranch);
   const setSelectedBranchId = (id: string) => {
-    if (isBranchLocked && params?.currentBranch?.id) {
-      updateFilter("branchId", params.currentBranch.id);
-      return;
-    }
-    updateFilter("branchId", id);
+    const enforced = resolveScopedBranchId(id, params?.currentRole, params?.currentBranch);
+    updateFilter("branchId", enforced);
   };
 
   const selectedDeptId = filters.departmentId;
@@ -74,9 +75,45 @@ export function useBIUIState(params?: UseBIUIStateParams) {
   const [aiReport, setAiReport] = useState<any | null>(null);
   const [aiLoading, setAiLoading] = useState<boolean>(false);
 
-  // BI Tabs & Modals State
+  // BI Tabs & Modals State (URL-synchronized across all 6 sub-tabs)
   const [reportType, setReportType] = useState<ReportType>("profitability");
-  const [activeBiTab, setActiveBiTab] = useState<BITabType>("executive");
+  const [activeBiTab, setActiveBiTabState] = useState<BITabType>(() => {
+    if (typeof window !== "undefined") {
+      const parsed = parseAndValidateAnalyticsUrlParams(window.location.search);
+      if (parsed.biTab && VALID_BI_TABS.has(parsed.biTab)) {
+        return parsed.biTab as BITabType;
+      }
+    }
+    return "executive";
+  });
+
+  const setActiveBiTab = (tab: BITabType) => {
+    setActiveBiTabState(tab);
+    if (typeof window !== "undefined") {
+      try {
+        const nextSearch = buildSyncedAnalyticsUrlSearch(window.location.search, {
+          startDate: filters.startDate,
+          endDate: filters.endDate,
+          branchId: selectedBranchId,
+          departmentId: filters.departmentId,
+          accountingBasis,
+          presentationMode,
+          currency: filters.currency,
+          biTab: tab,
+        });
+        const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash || ""}`;
+        window.history.replaceState(window.history.state, "", nextUrl);
+      } catch {
+        // Ignore history restrictions in non-browser/sandboxed environments
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (isBranchLocked && filters.branchId !== selectedBranchId) {
+      updateFilter("branchId", selectedBranchId);
+    }
+  }, [isBranchLocked, filters.branchId, selectedBranchId, updateFilter]);
   const [selectedDeptForExpenseModal, setSelectedDeptForExpenseModal] = useState<any | null>(null);
   const [radarActiveMetric, setRadarActiveMetric] = useState<RadarMetricType>("ALL");
 

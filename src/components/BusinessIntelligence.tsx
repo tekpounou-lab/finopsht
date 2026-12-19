@@ -100,7 +100,23 @@ export default function BusinessIntelligence({
     currentRole,
   });
 
-  const { filters: execFilters, setFilters: setExecutiveFilters, setCurrency: setExecCurrency } = useExecutiveFilters();
+  const {
+    filters: execFilters,
+    setFilters: setExecutiveFilters,
+    setCurrency: setExecCurrency,
+    syncScopeContext,
+  } = useExecutiveFilters();
+
+  // Bind tenant/user localStorage isolation, URL restoration, and fail-closed branch scope
+  useEffect(() => {
+    if (!currentBusiness?.id) return;
+    syncScopeContext({
+      businessId: currentBusiness.id,
+      userId: authUser?.uid || null,
+      role: currentRole,
+      branch: currentBranch,
+    });
+  }, [currentBusiness?.id, authUser?.uid, currentRole, currentBranch?.id, syncScopeContext]);
 
   // Synchronize local BI UI filters to ExecutiveFilterContext to align all sub-components (SSOT)
   useEffect(() => {

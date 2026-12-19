@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Activity, Sparkles, Database, Building, Layers, DollarSign, Info, X, CheckCircle2, ShieldCheck, AlertTriangle } from "lucide-react";
 import { Branch, Department, Role, Business } from "../../../types";
+import { isBranchRestrictedRole } from "../../../domains/performance/utils/performanceFilterUtils";
 
 interface BIFiltersHeaderProps {
   title: string;
@@ -209,7 +210,7 @@ export const BIFiltersHeader: React.FC<BIFiltersHeaderProps> = ({
               id="bi-branch-selector"
               value={selectedBranchId}
               onChange={(e) => setSelectedBranchId(e.target.value)}
-              disabled={currentRole === "MANAGER"}
+              disabled={isBranchRestrictedRole(currentRole)}
               aria-label={allBranchesLabel}
               className="bg-slate-950 border border-slate-800 focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500/30 rounded-lg px-2.5 py-1 text-[11px] text-slate-200 font-medium outline-none transition cursor-pointer"
             >

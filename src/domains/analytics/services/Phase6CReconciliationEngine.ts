@@ -48,6 +48,8 @@ export interface Phase6CCalculationParams {
   departments: Department[];
   startDate: string;
   endDate: string;
+  branchId?: string;
+  departmentId?: string;
   currency?: string;
   accountingMode?: "ACCRUAL" | "CASH";
 }
@@ -241,22 +243,73 @@ export class Phase6CReconciliationEngine {
   public static calculate(params: Phase6CCalculationParams): Phase6CKPIDataset {
     const {
       businessId,
-      shifts = [],
-      attendanceRecords = [],
-      payrollRecords = [],
-      ledgerTransactions = [],
-      employees = [],
+      shifts: rawShifts = [],
+      attendanceRecords: rawAttendanceRecords = [],
+      payrollRecords: rawPayrollRecords = [],
+      ledgerTransactions: rawLedgerTransactions = [],
+      employees: rawEmployees = [],
       branches = [],
       departments = [],
       startDate,
       endDate,
+      branchId = "ALL",
+      departmentId = "ALL",
       currency = "HTG",
       accountingMode = "ACCRUAL",
     } = params;
 
-    // 1. Employee Organizational Map (Canonical HR Resolution)
+    // 1. Employee Organizational Map (Canonical HR Resolution with fail-closed tenant/branch/dept scoping)
+    const rawEmpMap = new Map<string, Employee>();
+    (rawEmployees || []).forEach((emp) => {
+      if (emp?.id) rawEmpMap.set(emp.id, emp);
+    });
+
+    const matchesOrgScope = (item: any, empFallback?: Employee): boolean => {
+      if (!item) return false;
+      const itemBiz = item.business_id || item.businessId || empFallback?.business_id;
+      if (businessId && itemBiz && itemBiz !== businessId) return false;
+
+      if (branchId && branchId !== "ALL") {
+        const itemBranch =
+          item.branchId ||
+          item.branch_id ||
+          empFallback?.branchId ||
+          (empFallback as any)?.branch_id;
+        if (!itemBranch || itemBranch !== branchId) return false;
+      }
+
+      if (departmentId && departmentId !== "ALL") {
+        const itemDept =
+          item.departmentId ||
+          item.department_id ||
+          empFallback?.departmentId ||
+          (empFallback as any)?.department_id;
+        if (!itemDept || itemDept !== departmentId) return false;
+      }
+
+      return true;
+    };
+
+    const employees = (rawEmployees || []).filter((emp) => matchesOrgScope(emp, emp));
+    const shifts = (rawShifts || []).filter((s: any) => {
+      const empId = s?.employeeId || s?.employee_id;
+      return matchesOrgScope(s, empId ? rawEmpMap.get(empId) : undefined);
+    });
+    const attendanceRecords = (rawAttendanceRecords || []).filter((a: any) => {
+      const empId = a?.employeeId || a?.employee_id;
+      return matchesOrgScope(a, empId ? rawEmpMap.get(empId) : undefined);
+    });
+    const payrollRecords = (rawPayrollRecords || []).filter((p: any) => {
+      const empId = p?.employeeId || p?.employee_id;
+      return matchesOrgScope(p, empId ? rawEmpMap.get(empId) : undefined);
+    });
+    const ledgerTransactions = (rawLedgerTransactions || []).filter((tx: any) => {
+      const empId = tx?.employeeId || tx?.employee_id;
+      return matchesOrgScope(tx, empId ? rawEmpMap.get(empId) : undefined);
+    });
+
     const empMap = new Map<string, Employee>();
-    (employees || []).forEach((emp) => {
+    employees.forEach((emp) => {
       if (emp.id) empMap.set(emp.id, emp);
     });
 

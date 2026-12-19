@@ -13,52 +13,25 @@ import {
   selectSimplifiedMetrics,
   selectExpertMetrics,
   selectCashBasisExpertMetrics,
+  selectPeriodComparisonMetrics,
 } from "../domains/performance/selectors";
 import { useBusinessContext } from "../contexts/BusinessContext";
 import { useExecutiveFilters } from "../domains/analytics/context/ExecutiveFilterContext";
 import { useOptionalAuth } from "./useAuth";
 import { resolveScopedBranchId } from "../components/bi/hooks/useBIUIState";
+import {
+  calculateLocalDateRangeForPeriod,
+  resolveScopedBranchIdStrict,
+} from "../domains/performance/utils/performanceFilterUtils";
 
 /**
- * Calculates start and end dates from a standard period preset
+ * Calculates start and end dates from a standard period preset using local calendar dates (no UTC drift).
  */
-export function calculateDateRangeForPeriod(period: PICPeriod): { startDate: string; endDate: string } {
-  const today = new Date();
-  const endIso = today.toISOString().split("T")[0];
-  const start = new Date(today);
-
-  switch (period) {
-    case "all":
-      return { startDate: "", endDate: "" };
-    case "7d":
-      start.setDate(today.getDate() - 7);
-      return { startDate: start.toISOString().split("T")[0], endDate: endIso };
-    case "30d":
-      start.setDate(today.getDate() - 30);
-      return { startDate: start.toISOString().split("T")[0], endDate: endIso };
-    case "this_month": {
-      const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
-      const endOfMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-      return { startDate: startOfMonth.toISOString().split("T")[0], endDate: endOfMonth.toISOString().split("T")[0] };
-    }
-    case "last_month": {
-      const firstOfLastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-      const lastOfLastMonth = new Date(today.getFullYear(), today.getMonth(), 0);
-      return {
-        startDate: firstOfLastMonth.toISOString().split("T")[0],
-        endDate: lastOfLastMonth.toISOString().split("T")[0],
-      };
-    }
-    case "quarter":
-      start.setDate(today.getDate() - 90);
-      return { startDate: start.toISOString().split("T")[0], endDate: endIso };
-    case "year":
-      start.setDate(today.getDate() - 365);
-      return { startDate: start.toISOString().split("T")[0], endDate: endIso };
-    case "custom":
-    default:
-      return { startDate: "", endDate: "" };
-  }
+export function calculateDateRangeForPeriod(
+  period: PICPeriod,
+  refDate?: Date
+): { startDate: string; endDate: string } {
+  return calculateLocalDateRangeForPeriod(period, refDate);
 }
 
 export function usePerformanceData(businessIdProp?: string) {
@@ -224,18 +197,19 @@ export function usePerformanceData(businessIdProp?: string) {
   }, []);
 
   const resetFilters = useCallback(() => {
-    console.info(`[PIC] [usePerformanceData] Resetting all filters to defaults`);
+    console.info(`[PIC] [usePerformanceData] Resetting all filters to authorized defaults`);
     const initialDates = calculateDateRangeForPeriod("30d");
+    const authorizedBranchId = resolveScopedBranchIdStrict("ALL", currentRole, effectiveCurrentBranch);
     setFilters({
       period: "30d",
       startDate: initialDates.startDate,
       endDate: initialDates.endDate,
-      branchId: "ALL",
+      branchId: authorizedBranchId,
       departmentId: "ALL",
       metricType: "all",
       searchQuery: "",
     });
-  }, []);
+  }, [currentRole, effectiveCurrentBranch]);
 
   const refresh = useCallback(() => {
     setRefreshIndex((prev) => prev + 1);
@@ -283,7 +257,23 @@ export function usePerformanceData(businessIdProp?: string) {
       setError(null);
 
       try {
-        const fetchedData = await PerformanceRepository.getPerformanceData(businessId);
+        const enforcedBranchId = resolveScopedBranchIdStrict(
+          filters.branchId,
+          currentRole,
+          effectiveCurrentBranch
+        );
+        const fetchedData = await PerformanceRepository.getPerformanceData(
+          businessId,
+          {
+            period: filters.period,
+            startDate: filters.startDate,
+            endDate: filters.endDate,
+            branchId: enforcedBranchId,
+            departmentId: filters.departmentId,
+            metricType: filters.metricType,
+          },
+          { includePreviousPeriod: true }
+        );
         
         if (isMounted) {
           const merged: RawPerformanceDataSet = {
@@ -328,7 +318,7 @@ export function usePerformanceData(businessIdProp?: string) {
     return () => {
       isMounted = false;
     };
-  }, [businessId, refreshIndex]);
+  }, [businessId, filters.period, filters.startDate, filters.endDate, refreshIndex]);
 
   // Synchronize live updates from BusinessContext into rawDataSet WITHOUT re-querying Firestore
   useEffect(() => {
@@ -386,6 +376,10 @@ export function usePerformanceData(businessIdProp?: string) {
     return selectCashBasisExpertMetrics(rawDataSet, effectiveFilters, normalizationContext);
   }, [rawDataSet, effectiveFilters, normalizationContext]);
 
+  const periodComparison = useMemo(() => {
+    return selectPeriodComparisonMetrics(rawDataSet, effectiveFilters, normalizationContext);
+  }, [rawDataSet, effectiveFilters, normalizationContext]);
+
   const branches = useMemo(() => {
     const list = [...(rawDataSet.branches.length > 0 ? rawDataSet.branches : (ctxBranches || []))];
     const existingIds = new Set(list.map((b) => b.id));
@@ -438,6 +432,7 @@ export function usePerformanceData(businessIdProp?: string) {
     simplifiedMetrics,
     expertMetrics,
     cashBasisMetrics,
+    periodComparison,
     branches,
     departments,
   };

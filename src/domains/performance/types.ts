@@ -128,4 +128,6 @@ export interface RawPerformanceDataSet {
   invoices?: any[];
   payrollCycles?: any[];
   contracts?: any[];
+  isTruncated?: boolean;
+  truncatedCollections?: string[];
 }

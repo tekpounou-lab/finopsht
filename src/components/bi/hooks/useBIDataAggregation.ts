@@ -1236,11 +1236,22 @@ export function useBIDataAggregation({
     return list.slice(-10);
   }, [ledgerTransactions, filteredTx, isFiltered, currentBusiness?.id, language]);
 
-  // Phase 6C Attendance Costing, Reconciliation & Capacity Dataset
+  // Phase 6C Attendance Costing, Reconciliation & Capacity Dataset (fail-closed tenant/branch/dept scoping)
   const phase6cDataset: Phase6CKPIDataset = useMemo(() => {
+    const scopedShifts = (shifts || []).filter((s: any) => {
+      const sBiz = s?.business_id || s?.businessId;
+      if (currentBusiness?.id && sBiz && sBiz !== currentBusiness.id) return false;
+      const empId = s?.employeeId || s?.employee_id;
+      const sBranch = s?.branchId || s?.branch_id || (empId ? empBranchMap.get(empId) : undefined);
+      const sDept = s?.departmentId || s?.department_id || (empId ? empDeptMap.get(empId) : undefined);
+      if (selectedBranchId !== "ALL" && (!sBranch || sBranch !== selectedBranchId)) return false;
+      if (selectedDeptId !== "ALL" && (!sDept || sDept !== selectedDeptId)) return false;
+      return true;
+    });
+
     return Phase6CReconciliationEngine.calculate({
       businessId: currentBusiness?.id || "",
-      shifts: shifts || [],
+      shifts: scopedShifts,
       attendanceRecords: filteredAttendance || [],
       payrollRecords: filteredPayrolls || [],
       ledgerTransactions: filteredTx || [],
@@ -1249,6 +1260,8 @@ export function useBIDataAggregation({
       departments: departments || [],
       startDate,
       endDate,
+      branchId: selectedBranchId,
+      departmentId: selectedDeptId,
       currency: selectedCurrency || "HTG",
       accountingMode: effectiveAccountingBasis,
     });
@@ -1263,6 +1276,10 @@ export function useBIDataAggregation({
     departments,
     startDate,
     endDate,
+    selectedBranchId,
+    selectedDeptId,
+    empBranchMap,
+    empDeptMap,
     selectedCurrency,
     effectiveAccountingBasis,
   ]);
