@@ -240,6 +240,24 @@ export interface TillStatement {
 export type TransferSourceType = "TILL" | "SAFE" | "BANK" | "EQUITY_INJECTION";
 export type TransferDestinationType = "TILL" | "SAFE" | "BANK";
 
+export type InternalTransferReceiptStatus =
+  | "NOT_REQUIRED"
+  | "PENDING_RECEIPT"
+  | "CONFIRMED"
+  | "REFUSED"
+  | "RESOLVED";
+
+export interface InternalTransferReceiptEvent {
+  event_type: "EXECUTED_AWAITING_RECEIPT" | "RECEIPT_CONFIRMED" | "RECEIPT_REFUSED" | "REFUSAL_RESOLVED";
+  actor_id: string;
+  actor_name: string;
+  actor_role?: string;
+  timestamp: string;
+  reason?: string;
+  resolution_action?: "REVERSAL_TRANSFER_CREATED" | "RECONCILED_WITH_SUPERVISOR";
+  resolution_reference?: string;
+}
+
 export interface InternalTransfer {
   id: string; // e.g. trf_20261016_001
   business_id: string;
@@ -252,17 +270,37 @@ export interface InternalTransfer {
   destination_name: string;
   amount_cents: number;
   currency: CurrencyCode;
+  /** Accounting lifecycle status (strictly separated from physical receipt_status). */
   status: "PENDING_APPROVAL" | "APPROVED" | "EXECUTED" | "REJECTED";
   initiator_id: string;
   initiator_name: string;
   initiator_role?: string;
   approver_id?: string;
   approver_name?: string;
+  executed_by_id?: string;
+  executed_by_name?: string;
   rejection_reason?: string;
   description: string;
   created_at: string;
   approved_at?: string;
   executed_at?: string;
+  // Physical receipt workflow (specifically for SAFE -> TILL after accounting execution)
+  receipt_status?: InternalTransferReceiptStatus;
+  receipt_confirmed_by_id?: string;
+  receipt_confirmed_by_name?: string;
+  receipt_confirmed_at?: string;
+  receipt_notes?: string;
+  receipt_refused_by_id?: string;
+  receipt_refused_by_name?: string;
+  receipt_refused_at?: string;
+  receipt_refusal_reason?: string;
+  receipt_resolved_by_id?: string;
+  receipt_resolved_by_name?: string;
+  receipt_resolved_at?: string;
+  receipt_resolution_action?: "REVERSAL_TRANSFER_CREATED" | "RECONCILED_WITH_SUPERVISOR";
+  receipt_resolution_notes?: string;
+  receipt_resolution_reference?: string;
+  receipt_history?: InternalTransferReceiptEvent[];
   // Direct link with Chart of Accounts (Plan Comptable) & General Ledger (GL)
   debit_account_code?: string;
   debit_account_name?: string;

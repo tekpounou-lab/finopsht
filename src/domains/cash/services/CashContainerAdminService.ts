@@ -2283,6 +2283,272 @@ export class CashContainerAdminService {
   }
 
   /**
+   * Authoritative server-side verification that an actor is the real assigned teller for a till.
+   * Supports direct UID assignment, employee doc IDs via firebase_uid / uid / userId / user_id,
+   * users/{uid}.employee_id binding, and strictly verified email (emailVerified === true)
+   * within the same tenant when the employee record is not already bound to another UID.
+   * Never grants access on an unverified email or inactive/cross-tenant employee record.
+   */
+  public static async verifyActorAssignedToTill(params: {
+    adminDb: any;
+    actor: {
+      uid: string;
+      email?: string;
+      emailVerified?: boolean;
+      business_id?: string;
+    };
+    till: Pick<CashTill, "id" | "business_id" | "assigned_teller_id">;
+  }): Promise<boolean> {
+    const actorUid = String(params.actor?.uid || "").trim();
+    const assignedId = String(params.till?.assigned_teller_id || "").trim();
+    const tillBizId = String(params.till?.business_id || "").trim();
+
+    if (!actorUid || !assignedId) {
+      return false;
+    }
+
+    // 1. Direct UID match
+    if (assignedId === actorUid) {
+      return true;
+    }
+
+    const inactiveStatuses = new Set([
+      "INACTIVE",
+      "SUSPENDED",
+      "TERMINATED",
+      "DISABLED",
+      "REVOKED",
+      "ARCHIVED"
+    ]);
+
+    const readDocSafe = async (collPath: string, docId: string): Promise<Record<string, any> | null> => {
+      if (!params.adminDb || !docId) return null;
+      const col = typeof params.adminDb.collection === "function" ? params.adminDb.collection(collPath) : null;
+      if (!col || typeof col.doc !== "function") return null;
+      try {
+        const snap = await col.doc(docId).get();
+        if (!snap?.exists) return null;
+        return typeof snap.data === "function" ? snap.data() || {} : snap.data || {};
+      } catch (err: any) {
+        throw this.mapCashInfrastructureError(
+          err,
+          "TILL_AUTHORIZATION_UNAVAILABLE",
+          `Impossible de vérifier l'affectation du guichetier (${collPath}) auprès de Firestore : ${err?.message || "service indisponible"}`
+        );
+      }
+    };
+
+    const isEmployeeActiveAndSameTenant = (emp: Record<string, any>): boolean => {
+      const empBiz = String(emp.business_id || emp.businessId || "").trim();
+      if (empBiz && tillBizId && empBiz !== tillBizId) return false;
+      const empStatus = String(emp.status || emp.employmentStatus || "ACTIVE").trim().toUpperCase();
+      if (
+        inactiveStatuses.has(empStatus) ||
+        emp.isActive === false ||
+        emp.is_active === false ||
+        emp.disabled === true ||
+        emp.suspendedAt != null
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const extractEmployeeBoundUids = (emp: Record<string, any>): string[] =>
+      [emp.firebase_uid, emp.uid, emp.userId, emp.user_id]
+        .map((v) => String(v || "").trim())
+        .filter(Boolean);
+
+    // 2. Lookup employees/{assignedId} (and tenant subcollection fallback)
+    let emp = await readDocSafe("employees", assignedId);
+    if (!emp && tillBizId) {
+      emp = await readDocSafe(`businesses/${tillBizId}/employees`, assignedId);
+    }
+
+    if (emp) {
+      if (!isEmployeeActiveAndSameTenant(emp)) {
+        return false;
+      }
+
+      const boundUids = extractEmployeeBoundUids(emp);
+      if (boundUids.includes(actorUid)) {
+        return true;
+      }
+
+      // If the employee document is explicitly bound to another UID, never allow email fallback
+      if (boundUids.length > 0) {
+        return false;
+      }
+
+      // Strictly verified email fallback ONLY when emailVerified === true AND same tenant
+      const actorEmail = String(params.actor?.email || "").trim().toLowerCase();
+      const empEmail = String(emp.email || emp.normalizedEmail || "").trim().toLowerCase();
+      const empBiz = String(emp.business_id || emp.businessId || "").trim();
+      if (
+        params.actor?.emailVerified === true &&
+        actorEmail &&
+        empEmail &&
+        actorEmail === empEmail &&
+        (!tillBizId || empBiz === tillBizId)
+      ) {
+        return true;
+      }
+
+      return false;
+    }
+
+    // 3. Fallback: check users/{actorUid}.employee_id / employeeId matches assignedId
+    const userDoc = await readDocSafe("users", actorUid);
+    if (userDoc) {
+      const userBiz = String(userDoc.business_id || userDoc.businessId || "").trim();
+      const userEmpId = String(userDoc.employee_id || userDoc.employeeId || "").trim();
+      if (userEmpId && userEmpId === assignedId && (!userBiz || !tillBizId || userBiz === tillBizId)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Resolves the authoritative branch_id for an actor from server-side Firestore records
+   * when not already attached to the verified auth token/user context.
+   * Never trusts client-provided branch headers/body and fails closed on conflicting branches.
+   */
+  private static async resolveAuthoritativeActorBranch(params: {
+    adminDb: any;
+    actor: AuthenticatedUser | null | undefined;
+    businessId: string;
+  }): Promise<string> {
+    const directBranch = String(params.actor?.branch_id || params.actor?.branchId || "").trim();
+    if (directBranch) {
+      return directBranch;
+    }
+
+    const actorUid = String(params.actor?.uid || "").trim();
+    const businessId = String(params.businessId || "").trim();
+    if (!actorUid || !params.adminDb || typeof params.adminDb.collection !== "function") {
+      return "";
+    }
+
+    const matched: Record<string, any>[] = [];
+    const seenIds = new Set<string>();
+    const addMatch = (id: string, data: Record<string, any> | undefined) => {
+      if (!data || seenIds.has(id)) return;
+      const empBiz = String(data.business_id || data.businessId || "").trim();
+      if (businessId && empBiz && empBiz !== businessId) return;
+      seenIds.add(id);
+      matched.push(data);
+    };
+
+    try {
+      const empCol = params.adminDb.collection("employees");
+      if (empCol && typeof empCol.doc === "function") {
+        const directSnap = await empCol.doc(actorUid).get();
+        if (directSnap?.exists) {
+          addMatch(directSnap.id || actorUid, typeof directSnap.data === "function" ? directSnap.data() : directSnap.data);
+        }
+      }
+
+      if (matched.length === 0 && typeof params.adminDb.collection === "function") {
+        const usersCol = params.adminDb.collection("users");
+        if (usersCol && typeof usersCol.doc === "function") {
+          const userSnap = await usersCol.doc(actorUid).get();
+          if (userSnap?.exists) {
+            const uData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
+            const uBranchSnake = typeof uData.branch_id === "string" ? uData.branch_id.trim() : "";
+            const uBranchCamel = typeof uData.branchId === "string" ? uData.branchId.trim() : "";
+            if (uBranchSnake && uBranchCamel && uBranchSnake !== uBranchCamel) {
+              throw new FinopsException(
+                "BRANCH_MISMATCH",
+                "Incohérence de succursale (branch_id vs branchId) sur le profil utilisateur."
+              );
+            }
+            if (uBranchSnake || uBranchCamel) {
+              return uBranchSnake || uBranchCamel;
+            }
+            const linkedEmpId = String(uData.employee_id || uData.employeeId || "").trim();
+            if (linkedEmpId && empCol && typeof empCol.doc === "function") {
+              const linkedSnap = await empCol.doc(linkedEmpId).get();
+              if (linkedSnap?.exists) {
+                addMatch(
+                  linkedSnap.id || linkedEmpId,
+                  typeof linkedSnap.data === "function" ? linkedSnap.data() : linkedSnap.data
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (matched.length === 0 && empCol && typeof empCol.where === "function") {
+        for (const field of ["firebase_uid", "uid", "userId", "user_id"]) {
+          const snap = await empCol.where(field, "==", actorUid).get();
+          for (const d of snap?.docs || []) {
+            addMatch(d.id, typeof d.data === "function" ? d.data() : d.data);
+          }
+        }
+      }
+
+      if (
+        matched.length === 0 &&
+        params.actor?.emailVerified === true &&
+        params.actor?.email &&
+        businessId &&
+        empCol &&
+        typeof empCol.where === "function"
+      ) {
+        const cleanEmail = String(params.actor.email).trim().toLowerCase();
+        for (const emailField of ["email", "normalizedEmail"]) {
+          const snap = await empCol.where(emailField, "==", cleanEmail).get();
+          for (const d of snap?.docs || []) {
+            const data = typeof d.data === "function" ? d.data() : d.data;
+            if (!data) continue;
+            const empBiz = String(data.business_id || data.businessId || "").trim();
+            if (empBiz !== businessId) continue;
+            const boundUids = [data.firebase_uid, data.uid, data.userId, data.user_id]
+              .map((v) => String(v || "").trim())
+              .filter(Boolean);
+            if (boundUids.length > 0 && !boundUids.includes(actorUid)) continue;
+            addMatch(d.id, data);
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err instanceof FinopsException) throw err;
+      throw this.mapCashInfrastructureError(
+        err,
+        "TILL_AUTHORIZATION_UNAVAILABLE",
+        `Impossible de résoudre la succursale de l'opérateur auprès de Firestore : ${err?.message || "service indisponible"}`
+      );
+    }
+
+    const branches = new Set<string>();
+    for (const emp of matched) {
+      const snake = typeof emp.branch_id === "string" ? emp.branch_id.trim() : "";
+      const camel = typeof emp.branchId === "string" ? emp.branchId.trim() : "";
+      if (snake && camel && snake !== camel) {
+        throw new FinopsException(
+          "BRANCH_MISMATCH",
+          "Incohérence de succursale (branch_id vs branchId) sur la fiche employé."
+        );
+      }
+      if (snake || camel) {
+        branches.add(snake || camel);
+      }
+    }
+
+    if (branches.size > 1) {
+      throw new FinopsException(
+        "BRANCH_MISMATCH",
+        "Affectation de succursale ambiguë sur plusieurs fiches employé."
+      );
+    }
+
+    return branches.size === 1 ? Array.from(branches)[0] : "";
+  }
+
+  /**
    * Shared strict read-authorization guard for Till Balance & Till Statement endpoints.
    * Enforces authentication, active membership, tenant isolation, role whitelist,
    * branch isolation (for branch-scoped tellers and managers), and individual till ownership.
@@ -2347,7 +2613,11 @@ export class CashContainerAdminService {
     }
 
     if (!auth.isSuperAdmin && (isBranchScopedTellerRole(auth.role) || auth.role === "MANAGER")) {
-      const actorBranch = String(params.actor?.branch_id || params.actor?.branchId || "").trim();
+      const actorBranch = await this.resolveAuthoritativeActorBranch({
+        adminDb: params.adminDb,
+        actor: params.actor,
+        businessId: auth.businessId
+      });
       const tillBranch = String(till.branch_id || "").trim();
       if (!actorBranch || (tillBranch && actorBranch !== tillBranch)) {
         throw new FinopsException(
@@ -2358,27 +2628,16 @@ export class CashContainerAdminService {
     }
 
     if (!auth.isSuperAdmin && ["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(auth.role)) {
-      const assignedId = String(till.assigned_teller_id || "").trim();
-      let ownsTill = assignedId !== "" && assignedId === auth.uid;
-      if (!ownsTill && assignedId) {
-        let empSnap: any;
-        try {
-          empSnap = await params.adminDb.collection("employees").doc(assignedId).get();
-        } catch (err: any) {
-          throw this.mapCashInfrastructureError(
-            err,
-            "TILL_AUTHORIZATION_UNAVAILABLE",
-            `Impossible de vérifier l'affectation du guichetier auprès de Firestore : ${err?.message || "service indisponible"}`
-          );
-        }
-        if (empSnap?.exists) {
-          const emp = empSnap.data() || {};
-          const linkedUid = String(emp.firebase_uid || emp.uid || emp.userId || "").trim();
-          if (linkedUid && linkedUid === auth.uid) {
-            ownsTill = true;
-          }
-        }
-      }
+      const ownsTill = await this.verifyActorAssignedToTill({
+        adminDb: params.adminDb,
+        actor: {
+          uid: auth.uid,
+          email: params.actor?.email,
+          emailVerified: params.actor?.emailVerified,
+          business_id: auth.businessId
+        },
+        till
+      });
       if (!ownsTill) {
         throw new FinopsException(
           "TILL_ASSIGNED_TO_ANOTHER_TELLER",
@@ -2393,7 +2652,8 @@ export class CashContainerAdminService {
   /**
    * V2 Authoritative Server Balance Endpoint (equivalent of secure get_till_balance).
    * Strictly computes ledger_balance (POSTED GL), pending_reserved (outgoing PENDING_APPROVAL),
-   * and available_balance without ever silently returning 0 on error.
+   * available_balance, and active session expected closing balance without ever silently
+   * returning 0 on missing data or Firestore failure.
    */
   public static async getTillBalance(params: {
     adminDb: any;
@@ -2407,28 +2667,62 @@ export class CashContainerAdminService {
     currency: "HTG" | "USD";
     status: CashTill["status"];
     ledger_balance: number;
+    effective_balance: number;
     pending_reserved: number;
     available_balance: number;
     cached_balance: number;
     gl_sync_delta: number;
     gl_matched_entries_count: number;
+    active_session_id?: string | null;
+    session_reconciled_from_query?: boolean;
+    session_diagnostic?: string | null;
+    session_summary?: {
+      session_id: string;
+      status: TillSession["status"];
+      opened_at: string;
+      teller_id: string;
+      teller_name: string;
+      opening_balance_cents: number;
+      total_inflows_cents: number;
+      total_outflows_cents: number;
+      expected_closing_cents: number;
+    } | null;
+    pending_blocking_count: number;
+    pending_blocking_reasons: string[];
+    has_balance_divergence: boolean;
     timezone: string;
     business_date: string;
     calculated_at: string;
   }> {
     const { auth, till } = await this.authorizeTillRead(params);
+    const scopedBizId = till.business_id || auth.businessId;
+    const logStageError = (stage: string, err: any) => {
+      console.error("[CashContainerAdminService.getTillBalance] Firestore read failure", {
+        stage,
+        tillId: till.id,
+        businessId: scopedBizId,
+        errorCode: err?.code || err?.name || "UNKNOWN_ERROR"
+      });
+    };
 
     try {
-      const [glSnap, trfSnap] = await Promise.all([
-        params.adminDb
-          .collection("ledger_transactions")
-          .where("business_id", "==", till.business_id || auth.businessId)
-          .get(),
-        params.adminDb
-          .collection("internal_transfers")
-          .where("business_id", "==", till.business_id || auth.businessId)
-          .get()
-      ]);
+      let glSnap: any;
+      let trfSnap: any;
+      try {
+        [glSnap, trfSnap] = await Promise.all([
+          params.adminDb
+            .collection("ledger_transactions")
+            .where("business_id", "==", scopedBizId)
+            .get(),
+          params.adminDb
+            .collection("internal_transfers")
+            .where("business_id", "==", scopedBizId)
+            .get()
+        ]);
+      } catch (err: any) {
+        logStageError("ledger_and_internal_transfers", err);
+        throw err;
+      }
 
       const ledgerTxs: LedgerTransaction[] = (glSnap?.docs || []).map(
         (d: any) => ({ id: d.id, ...(typeof d.data === "function" ? d.data() : d.data) } as LedgerTransaction)
@@ -2437,7 +2731,284 @@ export class CashContainerAdminService {
         (d: any) => ({ id: d.id, ...(typeof d.data === "function" ? d.data() : d.data) } as InternalTransfer)
       );
 
+      const hasValidCachedBalance =
+        typeof till.balance_cents === "number" &&
+        Number.isFinite(till.balance_cents) &&
+        Number.isSafeInteger(till.balance_cents) &&
+        till.balance_cents >= 0;
+
       const summary = computeTillLedgerBalance(till, ledgerTxs, transfers);
+      if (summary.glMatchedEntriesCount === 0 && !hasValidCachedBalance) {
+        throw new FinopsException(
+          "TILL_BALANCE_CALCULATION_FAILED",
+          `Impossible de déterminer un solde théorique fiable pour la caisse [${till.id}] : aucune écriture Grand Livre et solde enregistré absent ou invalide.`
+        );
+      }
+
+      const effectiveBalance =
+        summary.glMatchedEntriesCount > 0 ? summary.ledger_balance : summary.cachedBalanceCents;
+
+      // Collect blocking pending operations matching evaluateTillClosure rules
+      const pendingBlockingReasons: string[] = [];
+      const terminalTrfStatuses = new Set(["EXECUTED", "REJECTED", "CANCELLED"]);
+      for (const trf of transfers) {
+        if (!trf) continue;
+        const isTillSrc =
+          (!trf.source_type || String(trf.source_type).toUpperCase() === "TILL") &&
+          trf.source_id === till.id;
+        const isTillDest =
+          (!trf.destination_type || String(trf.destination_type).toUpperCase() === "TILL") &&
+          trf.destination_id === till.id;
+        if (!isTillSrc && !isTillDest) continue;
+
+        const st = String(trf.status || "").trim().toUpperCase();
+        if (!terminalTrfStatuses.has(st)) {
+          const dir = isTillSrc ? "sortant" : "entrant";
+          pendingBlockingReasons.push(
+            `Transfert interne ${dir} [${trf.id}] de ${((trf.amount_cents || 0) / 100).toLocaleString("fr-FR", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2
+            })} ${trf.currency || summary.currency} en attente (${trf.status}).`
+          );
+          continue;
+        }
+
+        // Physical receipt check for executed SAFE -> TILL transfers
+        if (st === "EXECUTED" && isTillDest && String(trf.source_type || "").toUpperCase() === "SAFE") {
+          const receiptStatus = String(trf.receipt_status || "").trim().toUpperCase();
+          if (receiptStatus === "PENDING_RECEIPT") {
+            pendingBlockingReasons.push(
+              `Réception physique en attente de confirmation pour l'approvisionnement [${trf.id}] de ${((trf.amount_cents || 0) / 100).toLocaleString("fr-FR", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2
+              })} ${trf.currency || summary.currency}.`
+            );
+          } else if (receiptStatus === "REFUSED") {
+            pendingBlockingReasons.push(
+              `Réception physique refusée sur le transfert [${trf.id}] — résolution superviseur requise avant clôture.`
+            );
+          }
+        }
+      }
+
+      // Compute active session closure breakdown using the exact same formula as evaluateTillClosure
+      let sessionSummary: {
+        session_id: string;
+        status: TillSession["status"];
+        opened_at: string;
+        teller_id: string;
+        teller_name: string;
+        opening_balance_cents: number;
+        total_inflows_cents: number;
+        total_outflows_cents: number;
+        expected_closing_cents: number;
+      } | null = null;
+
+      const openSessionStatuses = new Set(["ACTIVE", "CLOSURE_REQUESTED", "PENDING_APPROVAL"]);
+      let resolvedActiveSessionId: string | null =
+        typeof till.active_session_id === "string" && till.active_session_id.trim()
+          ? till.active_session_id.trim()
+          : null;
+      let sessionReconciledFromQuery = false;
+      let sessionDiagnostic: string | null = null;
+
+      if (till.status === "OPEN") {
+        const sessCol =
+          typeof params.adminDb.collection === "function"
+            ? params.adminDb.collection("till_sessions")
+            : null;
+
+        let activeSession: TillSession | null = null;
+
+        // 1. Try direct doc lookup via till.active_session_id
+        if (resolvedActiveSessionId && sessCol && typeof sessCol.doc === "function") {
+          try {
+            const sessSnap = await sessCol.doc(resolvedActiveSessionId).get();
+            if (sessSnap?.exists) {
+              const candidate = {
+                id: sessSnap.id || resolvedActiveSessionId,
+                ...(typeof sessSnap.data === "function" ? sessSnap.data() : sessSnap.data)
+              } as TillSession;
+              const candBiz = String(candidate.business_id || "").trim();
+              const candStatus = String(candidate.status || "").trim().toUpperCase();
+              if (
+                (!candBiz || candBiz === scopedBizId) &&
+                candidate.till_id === till.id &&
+                openSessionStatuses.has(candStatus)
+              ) {
+                activeSession = candidate;
+              }
+            }
+          } catch (err: any) {
+            logStageError("till_session_direct_read", err);
+            throw err;
+          }
+        }
+
+        // 2. Fallback query by till_id when active_session_id is absent, missing, or desynchronized
+        if (!activeSession && sessCol && typeof sessCol.where === "function") {
+          let sessQuerySnap: any;
+          try {
+            sessQuerySnap = await sessCol.where("business_id", "==", scopedBizId).get();
+          } catch (err: any) {
+            logStageError("till_sessions_query", err);
+            throw err;
+          }
+
+          const matchingOpenSessions: TillSession[] = (sessQuerySnap?.docs || [])
+            .map(
+              (d: any) =>
+                ({
+                  id: d.id,
+                  ...(typeof d.data === "function" ? d.data() : d.data)
+                } as TillSession)
+            )
+            .filter((s: TillSession) => {
+              const st = String(s.status || "").trim().toUpperCase();
+              return s.till_id === till.id && openSessionStatuses.has(st);
+            });
+
+          if (matchingOpenSessions.length > 1) {
+            throw new FinopsException(
+              "TILL_SESSION_CONFLICT",
+              `Plusieurs sessions ouvertes détectées simultanément pour la caisse [${till.id}]. Intervention superviseur requise.`
+            );
+          }
+
+          if (matchingOpenSessions.length === 1) {
+            activeSession = matchingOpenSessions[0];
+            resolvedActiveSessionId = activeSession.id;
+            sessionReconciledFromQuery = true;
+          } else {
+            resolvedActiveSessionId = null;
+            sessionDiagnostic = "OPEN_TILL_MISSING_ACTIVE_SESSION";
+            pendingBlockingReasons.push(
+              `Aucune session active retrouvée pour cette caisse ouverte [${till.id}]. Demandez à un superviseur de resynchroniser la session avant clôture.`
+            );
+          }
+        }
+
+        if (activeSession) {
+          let sessionTellerTxs: TellerTransaction[] = [];
+          const ttxCol =
+            typeof params.adminDb.collection === "function"
+              ? params.adminDb.collection("teller_transactions")
+              : null;
+          if (ttxCol && typeof ttxCol.where === "function") {
+            try {
+              const ttxSnap = await ttxCol.where("business_id", "==", scopedBizId).get();
+              // Strict session isolation: never mix transactions from other sessions or tills
+              sessionTellerTxs = (ttxSnap?.docs || [])
+                .map(
+                  (d: any) =>
+                    ({
+                      id: d.id,
+                      ...(typeof d.data === "function" ? d.data() : d.data)
+                    } as TellerTransaction)
+                )
+                .filter(
+                  (t: TellerTransaction) =>
+                    t.session_id === activeSession!.id && (!t.till_id || t.till_id === till.id)
+                );
+            } catch (err: any) {
+              logStageError("teller_transactions_query", err);
+              throw err;
+            }
+          }
+
+          const custCol =
+            typeof params.adminDb.collection === "function"
+              ? params.adminDb.collection("customer_transfers")
+              : null;
+          if (custCol && typeof custCol.where === "function") {
+            try {
+              const custSnap = await custCol.where("business_id", "==", scopedBizId).get();
+              const pendingCustStatuses = new Set([
+                "PENDING_APPROVAL",
+                "PENDING",
+                "PROCESSING",
+                "IN_PROGRESS",
+                "IN_TRANSIT",
+                "ON_HOLD"
+              ]);
+              for (const d of custSnap?.docs || []) {
+                const ct: any = { id: d.id, ...(typeof d.data === "function" ? d.data() : d.data) };
+                const linked =
+                  ct.till_id === till.id ||
+                  ct.session_id === activeSession.id ||
+                  ct.paid_at_till_id === till.id ||
+                  ct.paid_at_session_id === activeSession.id ||
+                  ct.intake_till_id === till.id ||
+                  ct.intake_session_id === activeSession.id ||
+                  ct.payout_till_id === till.id ||
+                  ct.payout_session_id === activeSession.id;
+                const ctStatus = String(ct.status || "").trim().toUpperCase();
+                if (linked && pendingCustStatuses.has(ctStatus)) {
+                  pendingBlockingReasons.push(
+                    `Transfert client [${ct.reference || ct.id}] encore en statut ${ct.status}.`
+                  );
+                }
+              }
+            } catch (err: any) {
+              logStageError("customer_transfers_query", err);
+              throw err;
+            }
+          }
+
+          let totalInflowsCents = 0;
+          let totalOutflowsCents = 0;
+
+          for (const tx of sessionTellerTxs) {
+            const txStatus = String(tx.status || "").trim().toUpperCase();
+            if (txStatus !== "POSTED" && txStatus !== "REVERSED" && txStatus !== "CANCELLED") {
+              pendingBlockingReasons.push(
+                `Transaction guichet [${tx.id}] encore en statut ${tx.status}.`
+              );
+              continue;
+            }
+            if (txStatus === "POSTED" && tx.currency === summary.currency && typeof tx.amount_cents === "number") {
+              if (tx.flow_behavior === 1) totalInflowsCents += tx.amount_cents;
+              else if (tx.flow_behavior === -1) totalOutflowsCents += tx.amount_cents;
+            }
+          }
+
+          const sessionOpenedTime = new Date(activeSession.opened_at).getTime();
+          for (const trf of transfers) {
+            if (!trf || trf.status !== "EXECUTED" || trf.currency !== summary.currency) continue;
+            const isTillSrc =
+              (!trf.source_type || String(trf.source_type).toUpperCase() === "TILL") &&
+              trf.source_id === till.id;
+            const isTillDest =
+              (!trf.destination_type || String(trf.destination_type).toUpperCase() === "TILL") &&
+              trf.destination_id === till.id;
+            if ((!isTillSrc && !isTillDest) || (isTillSrc && isTillDest)) continue;
+            const effectiveTs = new Date(trf.executed_at || trf.approved_at || trf.created_at).getTime();
+            if (!Number.isFinite(effectiveTs) || effectiveTs < sessionOpenedTime) continue;
+            if (isTillDest) totalInflowsCents += Math.round(Number(trf.amount_cents || 0));
+            else if (isTillSrc) totalOutflowsCents += Math.round(Number(trf.amount_cents || 0));
+          }
+
+          const openingCents = Math.round(Number(activeSession.opening_balance_cents || 0));
+          const expectedClosingCents = openingCents + totalInflowsCents - totalOutflowsCents;
+
+          sessionSummary = {
+            session_id: activeSession.id,
+            status: activeSession.status,
+            opened_at: activeSession.opened_at,
+            teller_id: activeSession.teller_id || "",
+            teller_name: activeSession.teller_name || "",
+            opening_balance_cents: openingCents,
+            total_inflows_cents: totalInflowsCents,
+            total_outflows_cents: totalOutflowsCents,
+            expected_closing_cents: expectedClosingCents
+          };
+        }
+      }
+
+      const hasSessionDivergence =
+        sessionSummary !== null && sessionSummary.expected_closing_cents !== summary.cachedBalanceCents;
+      const hasBalanceDivergence = hasSessionDivergence || summary.glSyncDeltaCents !== 0;
+
       const now = new Date();
       return {
         tillId: till.id,
@@ -2446,11 +3017,19 @@ export class CashContainerAdminService {
         currency: summary.currency,
         status: till.status,
         ledger_balance: summary.ledger_balance,
+        effective_balance: effectiveBalance,
         pending_reserved: summary.pending_reserved,
         available_balance: summary.available_balance,
         cached_balance: summary.cachedBalanceCents,
         gl_sync_delta: summary.glSyncDeltaCents,
         gl_matched_entries_count: summary.glMatchedEntriesCount,
+        active_session_id: resolvedActiveSessionId,
+        session_reconciled_from_query: sessionReconciledFromQuery,
+        session_diagnostic: sessionDiagnostic,
+        session_summary: sessionSummary,
+        pending_blocking_count: pendingBlockingReasons.length,
+        pending_blocking_reasons: pendingBlockingReasons,
+        has_balance_divergence: hasBalanceDivergence,
         timezone: HAITI_TIMEZONE,
         business_date: getHaitiDateString(now),
         calculated_at: now.toISOString()

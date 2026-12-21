@@ -50,7 +50,8 @@ function mapFinopsExceptionStatus(code: string): number {
     code === "OVERSIGHT_ROLE_OPERATIONAL_DENY" ||
     code === "FORBIDDEN_EMPLOYEE_CASH_ACCESS" ||
     code === "BRANCH_ISOLATION_VIOLATION" ||
-    code === "MISSING_BRANCH_SCOPE"
+    code === "MISSING_BRANCH_SCOPE" ||
+    code === "NOT_DESTINATION_TELLER"
   ) {
     return 403;
   }
@@ -65,7 +66,10 @@ function mapFinopsExceptionStatus(code: string): number {
   if (
     code.includes("DUPLICATE") ||
     code === "TRANSFER_ALREADY_PAID" ||
-    code === "TRANSFER_ALREADY_FINALIZED"
+    code === "TRANSFER_ALREADY_FINALIZED" ||
+    code === "RECEIPT_ALREADY_CONFIRMED" ||
+    code === "RECEIPT_ALREADY_FINALIZED" ||
+    code === "INVALID_RECEIPT_STATUS"
   ) {
     return 409;
   }
@@ -73,7 +77,8 @@ function mapFinopsExceptionStatus(code: string): number {
     code === "INSUFFICIENT_FUNDS" ||
     code === "SESSION_NOT_ACTIVE" ||
     code === "BRANCH_MISMATCH" ||
-    code === "CURRENCY_MISMATCH"
+    code === "CURRENCY_MISMATCH" ||
+    code === "RECEIPT_NOT_APPLICABLE"
   ) {
     return 422;
   }
@@ -866,3 +871,273 @@ transferRouter.post("/internal/fund-safe", authenticateToken, async (req: Authen
     });
   }
 });
+
+// Endpoint 8: Destination Teller Physical Receipt Confirmation (SAFE -> TILL, Gate 21A Phase 3)
+transferRouter.post(
+  "/internal/:transferId/confirm-receipt",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const transferId = req.params.transferId;
+      if (!transferId || !transferId.trim()) {
+        return res.status(400).json({
+          error: "INVALID_TRANSFER_ID",
+          message: "L'identifiant du transfert est obligatoire."
+        });
+      }
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
+        adminDb: getAdminFirestore(),
+        uid: req.user.uid,
+        email: req.user.email,
+        businessId,
+        actorBranchId: req.user.branch_id,
+        requireBranchScope: isBranchScopedTellerRole(normalizedRole),
+        actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+        isSuperAdmin: req.user.isSuperAdmin,
+        capability: "cash"
+      });
+
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: verifiedActor.branchId || req.user.branch_id
+      };
+
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string) ||
+        (req.headers["x-idempotency-key"] as string) ||
+        req.body?.idempotencyKey ||
+        undefined;
+
+      const result = await ServerInternalTransferEngine.confirmReceipt(
+        transferId.trim(),
+        {
+          businessId,
+          notes: typeof req.body?.notes === "string" ? req.body.notes : undefined,
+          idempotencyKey
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Réception physique des fonds confirmée avec succès.",
+        transfer: result,
+        transferId: result.id,
+        status: result.status,
+        receipt_status: result.receipt_status
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] Confirm Receipt Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors de la confirmation de réception physique."
+      });
+    }
+  }
+);
+
+// Endpoint 9: Destination Teller Physical Receipt Refusal with Mandatory Reason (SAFE -> TILL, Gate 21A Phase 3)
+transferRouter.post(
+  "/internal/:transferId/refuse-receipt",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const transferId = req.params.transferId;
+      if (!transferId || !transferId.trim()) {
+        return res.status(400).json({
+          error: "INVALID_TRANSFER_ID",
+          message: "L'identifiant du transfert est obligatoire."
+        });
+      }
+
+      const reason = req.body?.reason || req.body?.refusalReason || "";
+      if (!reason || typeof reason !== "string" || reason.trim().length < 5) {
+        return res.status(400).json({
+          error: "RECEIPT_REFUSAL_REASON_REQUIRED",
+          message: "Un motif d'au moins 5 caractères est obligatoire pour signaler un refus de réception."
+        });
+      }
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
+        adminDb: getAdminFirestore(),
+        uid: req.user.uid,
+        email: req.user.email,
+        businessId,
+        actorBranchId: req.user.branch_id,
+        requireBranchScope: isBranchScopedTellerRole(normalizedRole),
+        actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+        isSuperAdmin: req.user.isSuperAdmin,
+        capability: "cash"
+      });
+
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: verifiedActor.branchId || req.user.branch_id
+      };
+
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string) ||
+        (req.headers["x-idempotency-key"] as string) ||
+        req.body?.idempotencyKey ||
+        undefined;
+
+      const result = await ServerInternalTransferEngine.refuseReceipt(
+        transferId.trim(),
+        {
+          businessId,
+          reason: reason.trim(),
+          idempotencyKey
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Refus de réception physique signalé et journalisé pour traitement superviseur.",
+        transfer: result,
+        transferId: result.id,
+        status: result.status,
+        receipt_status: result.receipt_status
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] Refuse Receipt Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors du signalement de refus de réception."
+      });
+    }
+  }
+);
+
+// Endpoint 10: Supervisor Resolution of a Refused Physical Receipt before Till Closure (Gate 21A Phase 3)
+transferRouter.post(
+  "/internal/:transferId/resolve-refusal",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const transferId = req.params.transferId;
+      if (!transferId || !transferId.trim()) {
+        return res.status(400).json({
+          error: "INVALID_TRANSFER_ID",
+          message: "L'identifiant du transfert est obligatoire."
+        });
+      }
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      if (!req.user.isSuperAdmin && !canApproveInternalTransferRole(normalizedRole)) {
+        return res.status(403).json({
+          error: "FORBIDDEN_ROLE",
+          message: `Role '${req.user.role}' is not authorized to resolve refused physical receipts.`
+        });
+      }
+
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
+        adminDb: getAdminFirestore(),
+        uid: req.user.uid,
+        email: req.user.email,
+        businessId,
+        actorBranchId: req.user.branch_id,
+        actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+        isSuperAdmin: req.user.isSuperAdmin,
+        capability: "transfer_approve"
+      });
+
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: verifiedActor.branchId || req.user.branch_id
+      };
+
+      const result = await ServerInternalTransferEngine.resolveRefusedReceipt(
+        transferId.trim(),
+        {
+          businessId,
+          resolutionAction: req.body?.resolutionAction,
+          resolutionNotes: req.body?.resolutionNotes || req.body?.notes || "",
+          resolutionReference: req.body?.resolutionReference
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Incident de réception physique résolu et journalisé avec succès.",
+        transfer: result,
+        transferId: result.id,
+        status: result.status,
+        receipt_status: result.receipt_status
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] Resolve Refusal Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors de la résolution du refus de réception."
+      });
+    }
+  }
+);

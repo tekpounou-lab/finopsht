@@ -133,7 +133,7 @@ async function safeFindEmployeeRecord(
   if (typeof adminDb.collection === "function") {
     const empCol = adminDb.collection("employees");
     if (empCol && typeof empCol.where === "function") {
-      for (const field of ["firebase_uid", "uid"]) {
+      for (const field of ["firebase_uid", "uid", "userId", "user_id"]) {
         try {
           const snap = await empCol.where(field, "==", uid).get();
           const docs = snap?.docs || [];

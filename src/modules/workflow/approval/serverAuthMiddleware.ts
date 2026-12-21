@@ -417,6 +417,7 @@ export async function authenticateToken(
     let docBizId = "";
     let docRole = "";
     let docBranchId = "";
+    let docEmployeeId = "";
     let firestore: ReturnType<typeof getAdminFirestore> | null = null;
 
     try {
@@ -491,6 +492,7 @@ export async function authenticateToken(
           });
         }
         docBranchId = docBranchSnake || docBranchCamel || "";
+        docEmployeeId = String(userData.employee_id || userData.employeeId || "").trim();
       }
     } catch (dbErr: any) {
       return respondAuthVerificationUnavailable("Firestore user verification", dbErr, res);
@@ -604,25 +606,127 @@ export async function authenticateToken(
       business_id = headerBiz;
     }
 
-    // Resolve authoritative employee branch_id fallback if not already set on token or user doc
+    // Resolve authoritative employee branch_id fallback if not already set on token or user doc.
+    // Supports employee documents whose ID differs from Firebase UID, strictly from trusted
+    // server-side Firestore records (never from client headers/body) and fail-closed on ambiguity.
     let empBranchId = "";
     if (!docBranchId && !claimBranchId && firestore) {
       try {
-        const empDoc = await firestore.collection("employees").doc(uid).get();
-        if (empDoc.exists) {
-          const empData = empDoc.data() || {};
-          const empBiz = String(empData.business_id || empData.businessId || "").trim();
-          if (!empBiz || empBiz === business_id) {
-            const ebSnake = typeof empData.branch_id === "string" ? empData.branch_id.trim() : "";
-            const ebCamel = typeof empData.branchId === "string" ? empData.branchId.trim() : "";
-            if (ebSnake && ebCamel && ebSnake !== ebCamel) {
-              return res.status(403).json({
-                error: "BRANCH_MISMATCH",
-                message: "Contradictory branch_id and branchId fields in employee profile."
-              });
-            }
-            empBranchId = ebSnake || ebCamel || "";
+        const extractValidatedBranch = (
+          empData: Record<string, any> | null | undefined
+        ): { branch: string; conflict: boolean } => {
+          if (!empData) return { branch: "", conflict: false };
+          const ebSnake = typeof empData.branch_id === "string" ? empData.branch_id.trim() : "";
+          const ebCamel = typeof empData.branchId === "string" ? empData.branchId.trim() : "";
+          if (ebSnake && ebCamel && ebSnake !== ebCamel) {
+            return { branch: "", conflict: true };
           }
+          return { branch: ebSnake || ebCamel || "", conflict: false };
+        };
+
+        const matchesSameTenant = (empData: Record<string, any> | null | undefined): boolean => {
+          if (!empData) return false;
+          const empBiz = String(empData.business_id || empData.businessId || "").trim();
+          if (!business_id) return true;
+          return !empBiz || empBiz === business_id;
+        };
+
+        const matchedEmployeeRecords: Array<{ id: string; data: Record<string, any> }> = [];
+        const seenEmployeeIds = new Set<string>();
+        const pushEmployeeMatch = (id: string, data: Record<string, any> | undefined) => {
+          if (!data || seenEmployeeIds.has(id) || !matchesSameTenant(data)) return;
+          seenEmployeeIds.add(id);
+          matchedEmployeeRecords.push({ id, data });
+        };
+
+        // 1. Direct lookup employees/{uid}
+        const directEmpDoc = await firestore.collection("employees").doc(uid).get();
+        if (directEmpDoc?.exists) {
+          pushEmployeeMatch(directEmpDoc.id || uid, directEmpDoc.data() || {});
+        }
+
+        // 2. Direct lookup via userDoc.employee_id / employeeId if stored on users/{uid}
+        if (matchedEmployeeRecords.length === 0 && docEmployeeId && docEmployeeId !== uid) {
+          const linkedSnap = await firestore.collection("employees").doc(docEmployeeId).get();
+          if (linkedSnap?.exists) {
+            pushEmployeeMatch(linkedSnap.id || docEmployeeId, linkedSnap.data() || {});
+          }
+        }
+
+        // 3. Subcollection businesses/{business_id}/employees/{uid}
+        if (matchedEmployeeRecords.length === 0 && business_id) {
+          const subEmpSnap = await firestore
+            .collection(`businesses/${business_id}/employees`)
+            .doc(uid)
+            .get();
+          if (subEmpSnap?.exists) {
+            pushEmployeeMatch(subEmpSnap.id || uid, subEmpSnap.data() || {});
+          }
+        }
+
+        // 4. Query employees by firebase_uid / uid / userId / user_id when doc ID differs from UID
+        const empCol = firestore.collection("employees");
+        if (matchedEmployeeRecords.length === 0 && typeof empCol?.where === "function") {
+          for (const uidField of ["firebase_uid", "uid", "userId", "user_id"]) {
+            const snap = await empCol.where(uidField, "==", uid).get();
+            for (const d of snap?.docs || []) {
+              const data = typeof d.data === "function" ? d.data() : d.data;
+              pushEmployeeMatch(d.id, data);
+            }
+          }
+        }
+
+        // 5. Verified-email fallback ONLY when emailVerified === true, same tenant, and doc has no conflicting UID
+        if (
+          matchedEmployeeRecords.length === 0 &&
+          emailVerified === true &&
+          email &&
+          business_id &&
+          typeof empCol?.where === "function"
+        ) {
+          const cleanEmail = email.trim().toLowerCase();
+          for (const emailField of ["email", "normalizedEmail"]) {
+            const snap = await empCol.where(emailField, "==", cleanEmail).get();
+            for (const d of snap?.docs || []) {
+              const data: any = typeof d.data === "function" ? d.data() : d.data;
+              if (!data) continue;
+              const empBiz = String(data.business_id || data.businessId || "").trim();
+              // Strict tenant match required for email fallback
+              if (!empBiz || empBiz !== business_id) continue;
+              const boundUids = [data.firebase_uid, data.uid, data.userId, data.user_id]
+                .map((v) => String(v || "").trim())
+                .filter(Boolean);
+              // Never bind via email if the employee doc is already bound to a different UID
+              if (boundUids.length > 0 && !boundUids.includes(uid)) continue;
+              pushEmployeeMatch(d.id, data);
+            }
+          }
+        }
+
+        // Evaluate matched employee records fail-closed on any branch contradiction or ambiguity
+        const resolvedBranches = new Set<string>();
+        for (const rec of matchedEmployeeRecords) {
+          const parsed = extractValidatedBranch(rec.data);
+          if (parsed.conflict) {
+            return res.status(403).json({
+              error: "BRANCH_MISMATCH",
+              message: "Contradictory branch_id and branchId fields in employee profile."
+            });
+          }
+          if (parsed.branch) {
+            resolvedBranches.add(parsed.branch);
+          }
+        }
+
+        if (resolvedBranches.size > 1) {
+          return res.status(403).json({
+            error: "BRANCH_MISMATCH",
+            message: "Ambiguous branch binding across multiple employee profiles."
+          });
+        }
+
+        if (resolvedBranches.size === 1) {
+          empBranchId = Array.from(resolvedBranches)[0];
         }
       } catch (empErr) {
         return respondAuthVerificationUnavailable("Employee branch binding verification", empErr, res);

@@ -85,6 +85,70 @@ interface CashConsoleProps {
   departments?: Department[];
 }
 
+export function isSafeFundingOrVaultTransfer(transfer: InternalTransfer): boolean {
+  const sourceType = String(transfer.source_type || "").trim().toUpperCase();
+  const destType = String(transfer.destination_type || "").trim().toUpperCase();
+  if (sourceType === "TILL" || destType === "TILL") {
+    return false;
+  }
+  return (
+    destType === "SAFE" ||
+    sourceType === "SAFE" ||
+    sourceType === "BANK" ||
+    sourceType === "EQUITY_INJECTION" ||
+    sourceType === "OWNER_INJECTION"
+  );
+}
+
+export function filterVisibleTransfersForCashActor(params: {
+  transfers: InternalTransfer[];
+  actorRole: string;
+  actorBranchId?: string;
+  hasMissingTellerBranch?: boolean;
+  scopedTillIds: string[];
+  scopedSafeIds: string[];
+  assignedTillIds: Set<string> | string[];
+}): InternalTransfer[] {
+  if (params.hasMissingTellerBranch) return [];
+
+  const normalizedRole = normalizeRole(params.actorRole) || "UNASSIGNED";
+  const isIndividualTeller = ["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(normalizedRole);
+  const assignedSet =
+    params.assignedTillIds instanceof Set
+      ? params.assignedTillIds
+      : new Set<string>(params.assignedTillIds);
+
+  if (isIndividualTeller) {
+    if (assignedSet.size === 0) return [];
+    return params.transfers.filter((tr) => {
+      const sourceType = String(tr.source_type || "").trim().toUpperCase();
+      const destType = String(tr.destination_type || "").trim().toUpperCase();
+      // Never mix BANK -> SAFE, OWNER_INJECTION / EQUITY_INJECTION -> SAFE, or SAFE -> SAFE into an individual till view
+      if (isSafeFundingOrVaultTransfer(tr)) {
+        return false;
+      }
+      const involvesOwnSourceTill = sourceType === "TILL" && assignedSet.has(tr.source_id);
+      const involvesOwnDestTill = destType === "TILL" && assignedSet.has(tr.destination_id);
+      return involvesOwnSourceTill || involvesOwnDestTill;
+    });
+  }
+
+  const isBranchTeller = isBranchScopedTellerRole(normalizedRole);
+  const actorBranch = (params.actorBranchId || "").trim();
+  if (isBranchTeller && actorBranch) {
+    const branchEntityIds = new Set<string>([...params.scopedTillIds, ...params.scopedSafeIds]);
+    return params.transfers.filter((tr) => {
+      const transferBranch = ((tr as any).branch_id || (tr as any).branchId || "").trim();
+      if (transferBranch) {
+        return transferBranch === actorBranch;
+      }
+      return branchEntityIds.has(tr.source_id) || branchEntityIds.has(tr.destination_id);
+    });
+  }
+
+  return params.transfers;
+}
+
 export const CashConsole: React.FC<CashConsoleProps> = ({
   businessId,
   branchId = "",
@@ -135,6 +199,10 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER", "ACCOUNTANT", "AUDITOR"].includes(normalizedUserRole) &&
     !isBranchTeller &&
     normalizedUserRole !== "MASTER_HEAD_TELLER";
+
+  const isIndividualTellerRole = ["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(normalizedUserRole);
+  const canViewSafeMovements = !isIndividualTellerRole;
+  const [transferHistoryView, setTransferHistoryView] = useState<"ALL" | "TILLS" | "SAFE_FUNDING">("ALL");
 
   // Company employees, branches and departments for till & safe assignment/filtering
   const [companyEmployees, setCompanyEmployees] = useState<Employee[]>(employees);
@@ -272,23 +340,58 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     return safes;
   }, [safes, isBranchTeller, hasMissingTellerBranch, actorBranchId]);
 
-  const scopedTransfers = useMemo(() => {
-    if (hasMissingTellerBranch) return [];
-    if (isBranchTeller && actorBranchId) {
-      const branchEntityIds = new Set<string>([
-        ...scopedTills.map((t) => t.id),
-        ...scopedSafes.map((s) => s.id)
-      ]);
-      return transfers.filter((tr) => {
-        const transferBranch = ((tr as any).branch_id || (tr as any).branchId || "").trim();
-        if (transferBranch) {
-          return transferBranch === actorBranchId;
-        }
-        return branchEntityIds.has(tr.source_id) || branchEntityIds.has(tr.destination_id);
-      });
+  const actorAssignedTillIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const till of scopedTills) {
+      if (isAssignedTellerForTill(till)) {
+        ids.add(till.id);
+      }
     }
-    return transfers;
-  }, [transfers, isBranchTeller, hasMissingTellerBranch, actorBranchId, scopedTills, scopedSafes]);
+    return ids;
+  }, [scopedTills, isAssignedTellerForTill]);
+
+  const scopedTransfers = useMemo(() => {
+    return filterVisibleTransfersForCashActor({
+      transfers,
+      actorRole: normalizedUserRole,
+      actorBranchId,
+      hasMissingTellerBranch,
+      scopedTillIds: scopedTills.map((t) => t.id),
+      scopedSafeIds: scopedSafes.map((s) => s.id),
+      assignedTillIds: actorAssignedTillIds
+    });
+  }, [
+    transfers,
+    normalizedUserRole,
+    actorBranchId,
+    hasMissingTellerBranch,
+    scopedTills,
+    scopedSafes,
+    actorAssignedTillIds
+  ]);
+
+  const safeFundingTransfers = useMemo(
+    () => scopedTransfers.filter((tr) => isSafeFundingOrVaultTransfer(tr)),
+    [scopedTransfers]
+  );
+
+  const tillOnlyTransfers = useMemo(
+    () => scopedTransfers.filter((tr) => tr.source_type === "TILL" || tr.destination_type === "TILL"),
+    [scopedTransfers]
+  );
+
+  const displayedHistoryTransfers = useMemo(() => {
+    if (isIndividualTellerRole) return scopedTransfers;
+    if (transferHistoryView === "TILLS") return tillOnlyTransfers;
+    if (transferHistoryView === "SAFE_FUNDING") return safeFundingTransfers;
+    return scopedTransfers;
+  }, [
+    isIndividualTellerRole,
+    transferHistoryView,
+    scopedTransfers,
+    tillOnlyTransfers,
+    safeFundingTransfers
+  ]);
 
   // Filtered Tills (by code/number, name, employee/teller, branch, department, currency, status)
   const filteredTills = useMemo(() => {
@@ -2302,48 +2405,138 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               <ApprovalQueueWidget
                 transfers={scopedTransfers}
                 currentUser={currentUser}
+                assignedTillIds={actorAssignedTillIds}
                 onTransferUpdated={loadData}
               />
 
               {/* TRANSFERS HISTORY */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-xl">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                  <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider">
-                    Historique Récent des Transferts
-                  </h3>
+                <div className="flex flex-col gap-2 pb-3 border-b border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider">
+                      {isIndividualTellerRole
+                        ? "Mouvements de ma Caisse"
+                        : "Historique Récent des Transferts"}
+                    </h3>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {displayedHistoryTransfers.length}
+                    </span>
+                  </div>
+
+                  {canViewSafeMovements && (
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setTransferHistoryView("ALL")}
+                        className={`px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+                          transferHistoryView === "ALL"
+                            ? "bg-cyan-600 text-white"
+                            : "bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800"
+                        }`}
+                      >
+                        Tous ({scopedTransfers.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTransferHistoryView("TILLS")}
+                        className={`px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+                          transferHistoryView === "TILLS"
+                            ? "bg-cyan-600 text-white"
+                            : "bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800"
+                        }`}
+                      >
+                        Caisses ({tillOnlyTransfers.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTransferHistoryView("SAFE_FUNDING")}
+                        className={`px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+                          transferHistoryView === "SAFE_FUNDING"
+                            ? "bg-amber-600 text-white"
+                            : "bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800"
+                        }`}
+                      >
+                        Alimentations Coffres ({safeFundingTransfers.length})
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
-                  {scopedTransfers.length === 0 ? (
-                    <p className="text-xs text-slate-500 text-center py-6">Aucun transfert enregistré dans votre périmètre.</p>
+                  {displayedHistoryTransfers.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      {isIndividualTellerRole
+                        ? "Aucun mouvement enregistré sur votre caisse personnelle."
+                        : "Aucun transfert enregistré dans cette vue."}
+                    </p>
                   ) : (
-                    scopedTransfers.map((t) => (
-                      <div key={t.id} className="bg-slate-950 border border-slate-800/80 rounded-lg p-3 space-y-1 text-xs">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-white">{t.source_name} ➔ {t.destination_name}</span>
-                          <span
-                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
-                              t.status === "EXECUTED"
-                                ? "bg-emerald-500/10 text-emerald-400"
-                                : t.status === "REJECTED"
-                                ? "bg-red-500/10 text-red-400"
-                                : "bg-amber-500/10 text-amber-400"
-                            }`}
-                          >
-                            {t.status}
-                          </span>
-                        </div>
+                    displayedHistoryTransfers.map((t) => {
+                      const isSafeToTillExecuted =
+                        t.source_type === "SAFE" &&
+                        t.destination_type === "TILL" &&
+                        t.status === "EXECUTED";
+                      return (
+                        <div
+                          key={t.id}
+                          className="bg-slate-950 border border-slate-800/80 rounded-lg p-3 space-y-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-white truncate">
+                              {t.source_name} ➔ {t.destination_name}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
+                                t.status === "EXECUTED"
+                                  ? "bg-emerald-500/10 text-emerald-400"
+                                  : t.status === "REJECTED"
+                                  ? "bg-red-500/10 text-red-400"
+                                  : "bg-amber-500/10 text-amber-400"
+                              }`}
+                            >
+                              {t.status}
+                            </span>
+                          </div>
 
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-slate-400 font-mono">
-                            {(t.amount_cents / 100).toLocaleString()} {t.currency}
-                          </span>
-                          <span className="text-slate-500 text-[10px]">
-                            {new Date(t.created_at).toLocaleDateString()}
-                          </span>
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400 font-mono">
+                              {(t.amount_cents / 100).toLocaleString()} {t.currency}
+                            </span>
+                            <span className="text-slate-500 text-[10px]">
+                              {new Date(t.created_at).toLocaleDateString()}
+                            </span>
+                          </div>
+
+                          {isSafeToTillExecuted && t.receipt_status && t.receipt_status !== "NOT_REQUIRED" && (
+                            <div className="pt-1 border-t border-slate-900 flex items-center justify-between gap-2 text-[10px]">
+                              <span
+                                className={`px-1.5 py-0.5 rounded font-semibold ${
+                                  t.receipt_status === "CONFIRMED"
+                                    ? "bg-emerald-500/10 text-emerald-300 border border-emerald-500/20"
+                                    : t.receipt_status === "REFUSED"
+                                    ? "bg-rose-500/10 text-rose-300 border border-rose-500/20"
+                                    : t.receipt_status === "RESOLVED"
+                                    ? "bg-blue-500/10 text-blue-300 border border-blue-500/20"
+                                    : "bg-cyan-500/10 text-cyan-300 border border-cyan-500/20"
+                                }`}
+                              >
+                                {t.receipt_status === "CONFIRMED"
+                                  ? "Réception physique confirmée"
+                                  : t.receipt_status === "REFUSED"
+                                  ? "Réception refusée (incident)"
+                                  : t.receipt_status === "RESOLVED"
+                                  ? "Incident réception résolu"
+                                  : "En attente confirmation physique"}
+                              </span>
+                              {t.receipt_confirmed_by_name && (
+                                <span className="text-slate-400 truncate">
+                                  Reçu par {t.receipt_confirmed_by_name}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>

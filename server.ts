@@ -1470,6 +1470,7 @@ export async function createApp() {
         error instanceof ServerProfileVerificationError ||
         PROFILE_SECURITY_ERROR_CODES.has(code) ||
         code === "TENANT_ISOLATION_VIOLATION" ||
+        code === "BRANCH_ISOLATION_VIOLATION" ||
         code === "FORBIDDEN_TENANT_ACCESS" ||
         code === "FORBIDDEN_ROLE" ||
         code === "UNAUTHORIZED_SESSION_OPERATOR" ||
@@ -1490,13 +1491,17 @@ export async function createApp() {
         code === "DUPLICATE_VARIANCE_GL_ENTRY" ||
         code === "PENDING_TRANSFERS_BLOCKADE" ||
         code === "CONCURRENT_CLOSURE_CONFLICT" ||
-        code === "TILL_BALANCE_DIVERGENCE"
+        code === "TILL_BALANCE_DIVERGENCE" ||
+        code === "SAFE_NOT_ACTIVE"
       ) {
         return res.status(409).json({
           success: false,
           error: code,
           code,
-          message: "Session closure conflict or pending operations detected."
+          message:
+            typeof error?.message === "string" && error.message.trim()
+              ? error.message
+              : "Session closure conflict or pending operations detected."
         });
       }
       if (
@@ -1517,13 +1522,19 @@ export async function createApp() {
         code === "INVALID_MOVEMENT_FLOW" ||
         code === "NEGATIVE_EXPECTED_BALANCE" ||
         code === "INVALID_TILL_BALANCE" ||
-        code === "INVALID_VARIANCE_LEDGER_ENTRY"
+        code === "INVALID_VARIANCE_LEDGER_ENTRY" ||
+        code === "MISSING_VARIANCE_ACCOUNT" ||
+        code === "MISSING_BRANCH_SCOPE" ||
+        code === "REMITTANCE_SAFE_NOT_FOUND"
       ) {
         return res.status(400).json({
           success: false,
           error: code,
           code,
-          message: "Invalid or inconsistent session closure parameters."
+          message:
+            typeof error?.message === "string" && error.message.trim()
+              ? error.message
+              : "Invalid or inconsistent session closure parameters."
         });
       }
       return res.status(500).json({

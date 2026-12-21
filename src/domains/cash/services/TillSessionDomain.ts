@@ -541,6 +541,26 @@ export function evaluateTillClosure(args: {
           `Impossible de clôturer la caisse "${till.name}" : le transfert interne [${trf.id}] est encore en cours (statut : '${trf.status}').`
         );
       }
+      if (
+        statusUpper === "EXECUTED" &&
+        trf.destination_id === till.id &&
+        String(trf.source_type || "").trim().toUpperCase() === "SAFE" &&
+        (!trf.destination_type || String(trf.destination_type).trim().toUpperCase() === "TILL")
+      ) {
+        const receiptStatus = String(trf.receipt_status || "").trim().toUpperCase();
+        if (receiptStatus === "PENDING_RECEIPT") {
+          throw new FinopsException(
+            "PENDING_RECEIPT_BLOCKADE",
+            `Impossible de clôturer la caisse "${till.name}" : la réception physique du transfert [${trf.id}] est encore en attente de confirmation.`
+          );
+        }
+        if (receiptStatus === "REFUSED") {
+          throw new FinopsException(
+            "REFUSED_RECEIPT_BLOCKADE",
+            `Impossible de clôturer la caisse "${till.name}" : le transfert [${trf.id}] a fait l'objet d'un refus de réception non résolu par un superviseur.`
+          );
+        }
+      }
     }
   }
 
@@ -638,12 +658,19 @@ export function evaluateTillClosure(args: {
   }
 
   const sessionOpenedTime = new Date(currentSession.opened_at).getTime();
-  const tillTransfers = internalTransfers.filter(
-    (t) =>
-      t.status === "EXECUTED" &&
-      (t.source_id === till.id || t.destination_id === till.id) &&
-      new Date(t.created_at).getTime() >= sessionOpenedTime
-  );
+  const tillTransfers = internalTransfers.filter((t) => {
+    if (t.status !== "EXECUTED") return false;
+    const isTillSrc =
+      (!t.source_type || String(t.source_type).toUpperCase() === "TILL") &&
+      t.source_id === till.id;
+    const isTillDest =
+      (!t.destination_type || String(t.destination_type).toUpperCase() === "TILL") &&
+      t.destination_id === till.id;
+    if (!isTillSrc && !isTillDest) return false;
+    if (isTillSrc && isTillDest) return false;
+    const effectiveTs = new Date(t.executed_at || t.approved_at || t.created_at).getTime();
+    return Number.isFinite(effectiveTs) && effectiveTs >= sessionOpenedTime;
+  });
 
   for (const trf of tillTransfers) {
     if (trf.currency !== till.currency) {
@@ -663,9 +690,15 @@ export function evaluateTillClosure(args: {
         `Montant de transfert interne invalide sur [${trf.id}] : ${trf.amount_cents}.`
       );
     }
-    if (trf.destination_id === till.id) {
+    const isDest =
+      (!trf.destination_type || String(trf.destination_type).toUpperCase() === "TILL") &&
+      trf.destination_id === till.id;
+    const isSrc =
+      (!trf.source_type || String(trf.source_type).toUpperCase() === "TILL") &&
+      trf.source_id === till.id;
+    if (isDest && !isSrc) {
       totalInflowsCents += trf.amount_cents;
-    } else if (trf.source_id === till.id) {
+    } else if (isSrc && !isDest) {
       totalOutflowsCents += trf.amount_cents;
     }
   }
