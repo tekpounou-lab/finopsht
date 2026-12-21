@@ -2,6 +2,12 @@ import React, { useEffect, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import { useTargetRoute } from "./useTargetRoute";
+import {
+  clearPendingInviteReturn,
+  readPendingInviteReturn,
+  savePendingInviteReturn,
+  validateSafeInternalInviteReturn
+} from "../utils/invitationRedirect";
 
 const GATEWAY_ROUTES = ["/", "/landing", "/login", "/join-company", "/resolve"];
 
@@ -64,11 +70,11 @@ export const AuthNavigationEngine: React.FC = () => {
     }
 
     const currentPath = location.pathname;
-
-    // Route-state idempotency: if already on the target path, no redirect needed
-    if (currentPath === targetPath) {
-      return;
-    }
+    const currentSearch = location.search || "";
+    const isOnExplicitInviteTokenRoute = Boolean(
+      (currentPath === "/accept-invitation" || currentPath === "/invitation-pending") &&
+        validateSafeInternalInviteReturn(`${currentPath}${currentSearch}`)
+    );
 
     // 2. Unauthenticated State Management
     if (!user || flowState === "LANDING" || flowState === "LOGGED_OUT") {
@@ -77,6 +83,9 @@ export const AuthNavigationEngine: React.FC = () => {
       );
 
       if (isTryingToAccessProtected && currentPath !== "/login") {
+        if (isOnExplicitInviteTokenRoute) {
+          savePendingInviteReturn(currentPath, currentSearch);
+        }
         const redirectKey = `${currentPath}->/login_UNAUTHENTICATED`;
         if (lastRedirectKeyRef.current === redirectKey) return;
         lastRedirectKeyRef.current = redirectKey;
@@ -84,6 +93,34 @@ export const AuthNavigationEngine: React.FC = () => {
         console.log(`[Navigation] Redirecting unauthenticated user from ${currentPath} to /login (reason: Session expired or unauthenticated)`);
         navigate("/login", { replace: true });
       }
+      return;
+    }
+
+    // 2b. Authenticated user returning from a saved `/accept-invitation?token=...` link
+    const pendingInviteReturn = readPendingInviteReturn();
+    if (pendingInviteReturn) {
+      const currentFull = `${currentPath}${currentSearch}`;
+      if (currentFull === pendingInviteReturn) {
+        clearPendingInviteReturn();
+        return;
+      }
+      const redirectKey = `PENDING_INVITE_RETURN:${currentPath}->${pendingInviteReturn}`;
+      if (lastRedirectKeyRef.current !== redirectKey) {
+        lastRedirectKeyRef.current = redirectKey;
+        console.debug("[AuthNavigationEngine] Returning authenticated user to pending invitation route.");
+        navigate(pendingInviteReturn, { replace: true });
+      }
+      return;
+    }
+
+    // Never yank an authenticated user off an explicit `/accept-invitation?token=...` page
+    // so they can always see valid / expired / revoked / replaced / wrong-email feedback.
+    if (isOnExplicitInviteTokenRoute) {
+      return;
+    }
+
+    // Route-state idempotency: if already on the target path, no redirect needed
+    if (currentPath === targetPath) {
       return;
     }
 
@@ -148,7 +185,7 @@ export const AuthNavigationEngine: React.FC = () => {
       console.debug(`[AuthNavigationEngine] Executing redirect to ${targetPath} (flowState: ${flowState}, source: ${currentPath}, role: ${role || "N/A"}, reason: ${reason})`);
       navigate(targetPath, { replace: true });
     }
-  }, [flowState, user, isResolved, location.pathname, targetPath, reason, role, navigate]);
+  }, [flowState, user, isResolved, location.pathname, location.search, targetPath, reason, role, navigate]);
 
   return null;
 };

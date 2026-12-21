@@ -9,8 +9,197 @@ import {
   validateInviteRoleAssignment
 } from "../../domains/rbac/invitationRolePolicy";
 import { getCanonicalRolePermissions } from "../../domains/rbac/identityLifecyclePolicy";
+import {
+  EmailNotificationService,
+  type EmailSendResult,
+  type SendEmailOptions
+} from "../email/EmailNotificationService";
 
 export { ASSIGNABLE_INVITE_ROLES, INVITE_SENDER_ROLES };
+
+export type InvitationDeliveryStatus = "CREATED_IN_FIRESTORE" | "SENT" | "FAILED";
+export type InvitationDeliveryProvider = "RESEND" | "SENDGRID" | "SIMULATED" | "NONE" | "CUSTOM";
+
+export interface InvitationEmailDispatchResult {
+  deliveryStatus: InvitationDeliveryStatus;
+  deliveryProvider: InvitationDeliveryProvider;
+  deliveryError: string | null;
+  messageId?: string;
+}
+
+export interface SendInvitationDetailedResult {
+  inviteId: string;
+  deliveryStatus: InvitationDeliveryStatus;
+  deliveryProvider: InvitationDeliveryProvider;
+  deliveryError: string | null;
+  expiresAt: string;
+  invitedAt: string;
+}
+
+export interface ResendInvitationDetailedResult {
+  inviteId: string;
+  email: string;
+  deliveryStatus: InvitationDeliveryStatus;
+  deliveryProvider: InvitationDeliveryProvider;
+  deliveryError: string | null;
+  expiresAt: string;
+  invitedAt: string;
+}
+
+export interface InvitationShareableLinkResult {
+  inviteId: string;
+  acceptUrl: string;
+  expiresAt?: string;
+  status: string;
+}
+
+const DEFAULT_PUBLIC_APP_URL = "https://finopsht.vercel.app";
+
+function resolvePublicAppBaseUrl(explicitBaseUrl?: string): string {
+  const candidates = [
+    explicitBaseUrl,
+    process.env.APP_URL,
+    process.env.PUBLIC_APP_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.replace(/^https?:\/\//i, "")}`
+      : undefined,
+    DEFAULT_PUBLIC_APP_URL
+  ];
+
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== "string") continue;
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return DEFAULT_PUBLIC_APP_URL;
+}
+
+export function buildInvitationAcceptUrl(tokenOrId: string, baseUrl?: string): string {
+  const cleanToken = String(tokenOrId || "").trim();
+  if (!cleanToken) {
+    throw new Error("INVALID_INVITATION_TOKEN");
+  }
+  const base = resolvePublicAppBaseUrl(baseUrl);
+  return `${base}/accept-invitation?token=${encodeURIComponent(cleanToken)}`;
+}
+
+function sanitizeDeliveryError(raw: unknown): string | null {
+  if (!raw) return null;
+  const text = (raw instanceof Error ? raw.message : String(raw))
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/tok_[A-Za-z0-9]+/gi, "[TOKEN_REDACTED]")
+    .replace(/(?:re_|re\.|SG\.)[A-Za-z0-9._\-]{8,}/g, "[KEY_REDACTED]")
+    .trim();
+  return text ? text.slice(0, 240) : null;
+}
+
+function isExpiryPast(rawExpiry: unknown): { isExpired: boolean; expiresAtIso?: string } {
+  if (!rawExpiry) return { isExpired: false };
+  const expiryMs =
+    typeof (rawExpiry as any)?.toMillis === "function"
+      ? (rawExpiry as any).toMillis()
+      : Date.parse(String(rawExpiry));
+  if (Number.isNaN(expiryMs)) return { isExpired: false };
+  return {
+    isExpired: expiryMs < Date.now(),
+    expiresAtIso: new Date(expiryMs).toISOString()
+  };
+}
+
+export async function dispatchInvitationEmail(params: {
+  to: string;
+  name?: string;
+  role: string;
+  businessId: string;
+  businessName: string;
+  inviteId: string;
+  acceptUrl: string;
+  expiresAt?: string;
+  isResend?: boolean;
+  sendEmailFn?: (options: SendEmailOptions) => Promise<EmailSendResult>;
+}): Promise<InvitationEmailDispatchResult> {
+  const isCustomDispatcher = typeof params.sendEmailFn === "function";
+
+  // Never trigger real external emails during automated tests unless a mock dispatcher is injected
+  if (!isCustomDispatcher && (process.env.NODE_ENV === "test" || process.env.VITEST)) {
+    return {
+      deliveryStatus: "CREATED_IN_FIRESTORE",
+      deliveryProvider: "NONE",
+      deliveryError: "Envoi email désactivé en environnement de test."
+    };
+  }
+
+  const displayName = params.name?.trim() || params.to;
+  const expiryText = params.expiresAt
+    ? new Date(params.expiresAt).toLocaleDateString("fr-FR", {
+        day: "2-digit",
+        month: "long",
+        year: "numeric"
+      })
+    : "7 jours";
+  const subjectPrefix = params.isResend ? "Rappel d'invitation" : "Invitation";
+  const sendFn = params.sendEmailFn || EmailNotificationService.sendEmail.bind(EmailNotificationService);
+
+  try {
+    const res = await sendFn({
+      to: params.to,
+      subject: `${subjectPrefix} FINOPS ERP — ${params.businessName}`,
+      title: `Rejoindre ${params.businessName} (${params.role})`,
+      message: [
+        `Bonjour ${displayName},`,
+        "",
+        `Vous êtes invité(e) à rejoindre ${params.businessName} sur FINOPS ERP avec le rôle ${params.role}.`,
+        `Cette invitation expire le ${expiryText}.`,
+        "",
+        `Connectez-vous avec votre adresse vérifiée (${params.to}) puis cliquez sur le bouton ci-dessous pour accepter l'invitation.`
+      ].join("\n"),
+      notificationType: "INVITATION",
+      severity: "INFO",
+      actionUrl: params.acceptUrl,
+      actionLabel: "Accepter l'invitation",
+      businessId: params.businessId
+    });
+
+    if (!res || !res.success) {
+      return {
+        deliveryStatus: "FAILED",
+        deliveryProvider: res?.provider && res.provider !== "SIMULATED" ? res.provider : "NONE",
+        deliveryError: sanitizeDeliveryError(res?.error) || "Échec de l'envoi de l'email d'invitation."
+      };
+    }
+
+    // CRITICAL: SIMULATED is NEVER treated as SENT
+    if (res.provider === "SIMULATED") {
+      return {
+        deliveryStatus: "CREATED_IN_FIRESTORE",
+        deliveryProvider: "SIMULATED",
+        deliveryError: "Fournisseur email non configuré (mode simulation).",
+        messageId: res.messageId
+      };
+    }
+
+    return {
+      deliveryStatus: "SENT",
+      deliveryProvider: res.provider,
+      deliveryError: null,
+      messageId: res.messageId
+    };
+  } catch (err: any) {
+    return {
+      deliveryStatus: "FAILED",
+      deliveryProvider: "NONE",
+      deliveryError: sanitizeDeliveryError(err) || "Erreur lors de l'envoi de l'email d'invitation."
+    };
+  }
+}
 
 export const INACTIVE_BUSINESS_STATUSES = new Set([
   "SUSPENDED",
@@ -41,12 +230,38 @@ function isValidFirestoreDocId(rawId: unknown): rawId is string {
   return true;
 }
 
+function tokensEqualConstantTime(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export class InvitationService {
   /**
    * Helper to get Firestore instance with exact project & database binding.
    */
   private static getDb() {
     return getAdminFirestore();
+  }
+
+  /**
+   * Resolves an invitation document ID strictly by its `token` field (no doc ID fallback).
+   */
+  private static async resolveInvitationDocIdByTokenOnly(
+    db: FirebaseFirestore.Firestore,
+    cleanToken: string
+  ): Promise<string | null> {
+    if (!isValidFirestoreDocId(cleanToken)) {
+      return null;
+    }
+    const col = db.collection("invitations") as any;
+    const baseQuery = col.where("token", "==", cleanToken);
+    const snap = typeof baseQuery.limit === "function" ? await baseQuery.limit(1).get() : await baseQuery.get();
+    if (snap && !snap.empty && Array.isArray(snap.docs) && snap.docs.length > 0) {
+      return snap.docs[0].id;
+    }
+    return null;
   }
 
   /**
@@ -93,8 +308,48 @@ export class InvitationService {
       permissions?: string[];
       firebaseUid?: string;
       name?: string;
+      baseUrl?: string;
+      sendEmailFn?: (options: SendEmailOptions) => Promise<EmailSendResult>;
     }
   ): Promise<string> {
+    const detailed = await this.sendInvitationWithDetails(
+      businessId,
+      email,
+      role,
+      sender,
+      operationalProfile,
+      options
+    );
+    return detailed.inviteId;
+  }
+
+  /**
+   * Sends an invitation, persists it atomically, and honestly dispatches the invitation email.
+   * The invitation is ALWAYS preserved in Firestore even if email delivery fails.
+   */
+  static async sendInvitationWithDetails(
+    businessId: string,
+    email: string,
+    role: string,
+    sender: {
+      uid: string;
+      name: string;
+      role?: string;
+      business_id?: string;
+      isSuperAdmin?: boolean;
+    },
+    operationalProfile?: string,
+    options?: {
+      employeeId?: string;
+      branchId?: string;
+      departmentId?: string;
+      permissions?: string[];
+      firebaseUid?: string;
+      name?: string;
+      baseUrl?: string;
+      sendEmailFn?: (options: SendEmailOptions) => Promise<EmailSendResult>;
+    }
+  ): Promise<SendInvitationDetailedResult> {
     if (!businessId || !email || !sender?.uid) {
       throw new Error("MISSING_INVITATION_DETAILS");
     }
@@ -120,6 +375,7 @@ export class InvitationService {
     const inviteId = `inv_${crypto.randomBytes(8).toString("hex")}`;
     const secureToken = `tok_${crypto.randomBytes(24).toString("hex")}`;
     const now = FieldValue.serverTimestamp();
+    const invitedAtIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
     const normalizedEmail = email.toLowerCase().trim();
 
@@ -177,11 +433,13 @@ export class InvitationService {
       identityVersion: 1,
       invitationVersion: 1,
       deliveryStatus: "CREATED_IN_FIRESTORE",
+      deliveryProvider: "NONE",
       deliveryError: null,
       status: "PENDING",
       senderId: sender.uid,
       senderName: sender.name,
       ...(sender.role ? { senderRole: String(sender.role).trim().toUpperCase() } : {}),
+      invitedAt: invitedAtIso,
       expiresAt,
       createdAt: now,
       updatedAt: now
@@ -212,7 +470,274 @@ export class InvitationService {
       });
     });
 
-    return inviteId;
+    // Dispatch email AFTER persistence transaction commits so invitation is always preserved
+    const acceptUrl = buildInvitationAcceptUrl(secureToken, options?.baseUrl);
+    const dispatchResult = await dispatchInvitationEmail({
+      to: normalizedEmail,
+      name: cleanName,
+      role: targetRole,
+      businessId,
+      businessName: resolvedBusinessName || "FINOPS Enterprise",
+      inviteId,
+      acceptUrl,
+      expiresAt,
+      sendEmailFn: options?.sendEmailFn
+    });
+
+    try {
+      await db.doc(`invitations/${inviteId}`).update({
+        deliveryStatus: dispatchResult.deliveryStatus,
+        deliveryProvider: dispatchResult.deliveryProvider,
+        deliveryError: dispatchResult.deliveryError,
+        ...(dispatchResult.messageId ? { deliveryMessageId: dispatchResult.messageId } : {}),
+        deliveryAttemptedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+    } catch (updateErr) {
+      console.warn(
+        "[InvitationService] Failed to persist delivery status for invite",
+        inviteId,
+        sanitizeDeliveryError(updateErr)
+      );
+    }
+
+    return {
+      inviteId,
+      deliveryStatus: dispatchResult.deliveryStatus,
+      deliveryProvider: dispatchResult.deliveryProvider,
+      deliveryError: dispatchResult.deliveryError,
+      expiresAt,
+      invitedAt: invitedAtIso
+    };
+  }
+
+  /**
+   * Returns a valid shareable acceptance link for an active, non-expired, non-revoked invitation.
+   * Strictly restricted to authorized tenant admins (OWNER/MANAGER/ADMIN/SUPER_ADMIN).
+   */
+  static async getInvitationShareableLink(
+    inviteId: string,
+    actor: {
+      uid: string;
+      role?: string;
+      business_id?: string;
+      isSuperAdmin?: boolean;
+    },
+    baseUrl?: string
+  ): Promise<InvitationShareableLinkResult> {
+    if (!inviteId || !isValidFirestoreDocId(inviteId)) {
+      throw new Error("INVALID_INVITATION_ID");
+    }
+    if (!actor?.uid) {
+      throw new Error("FORBIDDEN_ROLE");
+    }
+
+    const actorRole = String(actor.role || "").trim().toUpperCase();
+    if (!actor.isSuperAdmin && !INVITE_SENDER_ROLES.has(actorRole)) {
+      throw new Error("FORBIDDEN_ROLE");
+    }
+
+    const db = this.getDb();
+    const inviteRef = db.doc(`invitations/${inviteId.trim()}`);
+    const inviteDoc = await inviteRef.get();
+    if (!inviteDoc.exists) {
+      throw new Error("INVITATION_NOT_FOUND");
+    }
+
+    const inviteData = inviteDoc.data() || {};
+    const inviteBizId = String(inviteData.business_id || inviteData.businessId || "").trim();
+    if (!actor.isSuperAdmin && (!actor.business_id || !inviteBizId || actor.business_id !== inviteBizId)) {
+      throw new Error("FORBIDDEN_TENANT_ACCESS");
+    }
+
+    const rawStatus = String(inviteData.status || "").trim().toUpperCase();
+    if (rawStatus === "REVOKED") {
+      throw new Error("INVITATION_REVOKED");
+    }
+    if (rawStatus === "ACCEPTED") {
+      throw new Error("INVITATION_ALREADY_ACCEPTED");
+    }
+    if (rawStatus === "EXPIRED") {
+      throw new Error("INVITATION_EXPIRED");
+    }
+    if (rawStatus !== "PENDING" && rawStatus !== "SENT") {
+      throw new Error("INVITATION_NOT_PENDING");
+    }
+
+    const expiryInfo = isExpiryPast(inviteData.expiresAt || inviteData.expires_at);
+    if (expiryInfo.isExpired) {
+      throw new Error("INVITATION_EXPIRED");
+    }
+
+    let token = typeof inviteData.token === "string" ? inviteData.token.trim() : "";
+    if (!token) {
+      token = `tok_${crypto.randomBytes(24).toString("hex")}`;
+      await inviteRef.update({
+        token,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+    }
+
+    return {
+      inviteId: inviteDoc.id,
+      acceptUrl: buildInvitationAcceptUrl(token, baseUrl),
+      expiresAt: expiryInfo.expiresAtIso,
+      status: rawStatus
+    };
+  }
+
+  /**
+   * Resends an existing pending/expired invitation (rotating token and extending expiry by 7 days)
+   * and honestly dispatches a fresh email containing the new acceptance link.
+   */
+  static async resendInvitationWithEmail(
+    inviteId: string,
+    actor: {
+      uid: string;
+      name: string;
+      role?: string;
+      business_id?: string;
+      isSuperAdmin?: boolean;
+    },
+    options?: {
+      baseUrl?: string;
+      sendEmailFn?: (options: SendEmailOptions) => Promise<EmailSendResult>;
+    }
+  ): Promise<ResendInvitationDetailedResult> {
+    if (!inviteId || !isValidFirestoreDocId(inviteId)) {
+      throw new Error("INVALID_INVITATION_ID");
+    }
+    if (!actor?.uid) {
+      throw new Error("FORBIDDEN_ROLE");
+    }
+
+    const actorRole = String(actor.role || "").trim().toUpperCase();
+    if (!actor.isSuperAdmin && !INVITE_SENDER_ROLES.has(actorRole)) {
+      throw new Error("FORBIDDEN_ROLE");
+    }
+
+    const db = this.getDb();
+    const cleanInviteId = inviteId.trim();
+    const inviteRef = db.doc(`invitations/${cleanInviteId}`);
+    const newToken = `tok_${crypto.randomBytes(24).toString("hex")}`;
+    const invitedAtIso = new Date().toISOString();
+    const newExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const now = FieldValue.serverTimestamp();
+
+    let inviteBusinessId = "";
+    let inviteEmail = "";
+    let inviteName = "";
+    let inviteRole = "EMPLOYEE";
+    let inviteBusinessName = "";
+
+    await db.runTransaction(async (transaction) => {
+      const inviteDoc = await transaction.get(inviteRef);
+      if (!inviteDoc.exists) {
+        throw new Error("INVITATION_NOT_FOUND");
+      }
+
+      const data = inviteDoc.data() || {};
+      inviteBusinessId = String(data.business_id || data.businessId || "").trim();
+      if (!actor.isSuperAdmin && (!actor.business_id || !inviteBusinessId || actor.business_id !== inviteBusinessId)) {
+        throw new Error("FORBIDDEN_TENANT_ACCESS");
+      }
+
+      const rawStatus = String(data.status || "").trim().toUpperCase();
+      if (rawStatus === "ACCEPTED") {
+        throw new Error("INVITATION_ALREADY_ACCEPTED");
+      }
+      if (rawStatus === "REVOKED") {
+        throw new Error("INVITATION_REVOKED");
+      }
+      if (rawStatus !== "PENDING" && rawStatus !== "SENT" && rawStatus !== "EXPIRED") {
+        throw new Error("INVITATION_NOT_PENDING");
+      }
+
+      inviteEmail = String(data.email || data.normalizedEmail || "").toLowerCase().trim();
+      inviteName = String(data.name || "").trim();
+      inviteRole = String(data.role || "EMPLOYEE").trim().toUpperCase();
+      inviteBusinessName = String(data.businessName || data.business_name || "").trim();
+
+      transaction.update(inviteRef, {
+        token: newToken,
+        status: "PENDING",
+        deliveryStatus: "CREATED_IN_FIRESTORE",
+        deliveryProvider: "NONE",
+        deliveryError: null,
+        invitedAt: invitedAtIso,
+        expiresAt: newExpiresAt,
+        updatedAt: now
+      });
+
+      // Forensic log NEVER records plaintext invitation tokens
+      transaction.set(db.collection("forensic_logs").doc(), {
+        business_id: inviteBusinessId,
+        businessId: inviteBusinessId,
+        userId: actor.uid,
+        userName: actor.name,
+        action: "INVITATION_RESENT",
+        payload: {
+          inviteId: cleanInviteId,
+          invitedEmail: inviteEmail,
+          role: inviteRole,
+          expiresAt: newExpiresAt
+        },
+        timestamp: now,
+        severity: "info"
+      });
+    });
+
+    if (!inviteBusinessName && inviteBusinessId && isValidFirestoreDocId(inviteBusinessId)) {
+      try {
+        const bizDoc = await db.doc(`businesses/${inviteBusinessId}`).get();
+        if (bizDoc.exists) {
+          inviteBusinessName = String(bizDoc.data()?.name || bizDoc.data()?.companyName || "").trim();
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const acceptUrl = buildInvitationAcceptUrl(newToken, options?.baseUrl);
+    const dispatchResult = await dispatchInvitationEmail({
+      to: inviteEmail,
+      name: inviteName || undefined,
+      role: inviteRole,
+      businessId: inviteBusinessId,
+      businessName: inviteBusinessName || "FINOPS Enterprise",
+      inviteId: cleanInviteId,
+      acceptUrl,
+      expiresAt: newExpiresAt,
+      isResend: true,
+      sendEmailFn: options?.sendEmailFn
+    });
+
+    try {
+      await inviteRef.update({
+        deliveryStatus: dispatchResult.deliveryStatus,
+        deliveryProvider: dispatchResult.deliveryProvider,
+        deliveryError: dispatchResult.deliveryError,
+        ...(dispatchResult.messageId ? { deliveryMessageId: dispatchResult.messageId } : {}),
+        deliveryAttemptedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+    } catch (updateErr) {
+      console.warn(
+        "[InvitationService] Failed to persist resend delivery status for invite",
+        cleanInviteId,
+        sanitizeDeliveryError(updateErr)
+      );
+    }
+
+    return {
+      inviteId: cleanInviteId,
+      email: inviteEmail,
+      deliveryStatus: dispatchResult.deliveryStatus,
+      deliveryProvider: dispatchResult.deliveryProvider,
+      deliveryError: dispatchResult.deliveryError,
+      expiresAt: newExpiresAt,
+      invitedAt: invitedAtIso
+    };
   }
 
   /**
@@ -300,13 +825,25 @@ export class InvitationService {
       emailVerified?: boolean;
       existingBusinessId?: string;
       isSuperAdmin?: boolean;
+    },
+    options?: {
+      token?: string;
     }
   ): Promise<AcceptInvitationResult> {
-    if (!inviteId || !user?.uid || !user?.email) {
+    const providedTokenRaw = options?.token;
+    const hasExplicitToken = providedTokenRaw !== undefined;
+    const cleanToken = typeof providedTokenRaw === "string" ? providedTokenRaw.trim() : "";
+
+    if (hasExplicitToken && (!cleanToken || !isValidFirestoreDocId(cleanToken))) {
+      throw new Error("INVALID_INVITATION_TOKEN");
+    }
+
+    const cleanInviteInput = typeof inviteId === "string" ? inviteId.trim() : "";
+    if ((!cleanInviteInput && !cleanToken) || !user?.uid || !user?.email) {
       throw new Error("MISSING_ACCEPTANCE_DETAILS");
     }
 
-    if (!isValidFirestoreDocId(inviteId)) {
+    if (cleanInviteInput && !isValidFirestoreDocId(cleanInviteInput)) {
       throw new Error("INVALID_INVITATION_ID");
     }
 
@@ -316,8 +853,29 @@ export class InvitationService {
     }
 
     const db = this.getDb();
-    const cleanInviteInput = inviteId.trim();
-    const resolvedInviteId = (await this.resolveInvitationDocId(db, cleanInviteInput)) || cleanInviteInput;
+    let resolvedInviteId = "";
+    if (cleanToken) {
+      if (cleanInviteInput) {
+        const directDoc = await db.doc(`invitations/${cleanInviteInput}`).get();
+        if (directDoc.exists) {
+          resolvedInviteId = directDoc.id;
+        } else {
+          const byToken = await this.resolveInvitationDocIdByTokenOnly(db, cleanToken);
+          if (!byToken) {
+            throw new Error("INVITATION_TOKEN_INVALID");
+          }
+          resolvedInviteId = byToken;
+        }
+      } else {
+        const byToken = await this.resolveInvitationDocIdByTokenOnly(db, cleanToken);
+        if (!byToken) {
+          throw new Error("INVITATION_TOKEN_INVALID");
+        }
+        resolvedInviteId = byToken;
+      }
+    } else {
+      resolvedInviteId = (await this.resolveInvitationDocId(db, cleanInviteInput)) || cleanInviteInput;
+    }
     const now = FieldValue.serverTimestamp();
     const normalizedUserEmail = user.email.toLowerCase().trim();
 
@@ -339,9 +897,19 @@ export class InvitationService {
         transaction.get(userRef)
       ]);
 
-      if (!inviteDoc.exists) throw new Error("INVITATION_NOT_FOUND");
+      if (!inviteDoc.exists) throw new Error(cleanToken ? "INVITATION_TOKEN_INVALID" : "INVITATION_NOT_FOUND");
 
       const inviteData = inviteDoc.data()!;
+
+      // Strict token verification when a token was explicitly provided:
+      // Reject rotated/stale/mismatched tokens unconditionally (never fall back to email match).
+      if (cleanToken) {
+        const storedToken = typeof inviteData.token === "string" ? inviteData.token.trim() : "";
+        if (!storedToken || !tokensEqualConstantTime(storedToken, cleanToken)) {
+          throw new Error("INVITATION_TOKEN_INVALID");
+        }
+      }
+
       const rawStatus = String(inviteData.status || "").trim().toUpperCase();
 
       if (rawStatus === "REVOKED") {

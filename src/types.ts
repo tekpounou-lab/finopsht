@@ -825,7 +825,10 @@ export interface Invitation {
   identityVersion?: number;
   invitationVersion?: number;
   deliveryStatus?: "CREATED_IN_FIRESTORE" | "QUEUED" | "SENT" | "SIMULATED" | "FAILED" | "NOT_REQUIRED";
+  deliveryProvider?: "RESEND" | "SENDGRID" | "SIMULATED" | "NONE" | "CUSTOM";
   deliveryError?: string | null;
+  deliveryAttemptedAt?: any;
+  deliveryMessageId?: string;
   permissions?: string[];
   createdAt?: any;
   updatedAt?: any;

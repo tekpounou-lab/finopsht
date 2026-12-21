@@ -1,7 +1,8 @@
 import React from "react";
-import { Navigate, Link } from "react-router-dom";
+import { Navigate, Link, useLocation } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import { isSuperAdminEmail } from "../config/superadmin";
+import { savePendingInviteReturn } from "../utils/invitationRedirect";
 import { ShieldAlert, LogOut, ArrowLeft } from "lucide-react";
 
 /**
@@ -122,6 +123,7 @@ export const SuperAdminRoute: React.FC<{ children: React.ReactNode }> = ({ child
  */
 export const BusinessRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, isResolved } = useAuth();
+  const location = useLocation();
 
   if (!isResolved) {
     return (
@@ -133,6 +135,12 @@ export const BusinessRoute: React.FC<{ children: React.ReactNode }> = ({ childre
   }
 
   if (!user) {
+    if (
+      (location.pathname === "/accept-invitation" || location.pathname === "/invitation-pending") &&
+      location.search
+    ) {
+      savePendingInviteReturn(location.pathname, location.search);
+    }
     return <Navigate to="/login" replace />;
   }
 

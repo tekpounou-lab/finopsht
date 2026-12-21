@@ -663,7 +663,8 @@ export class EnterpriseIdentityOrchestrator {
    */
   static async acceptInvitation(
     invitationId: string,
-    user: FirebaseUser
+    user: FirebaseUser,
+    options?: { token?: string }
   ): Promise<{
     success: true;
     alreadyAccepted?: boolean;
@@ -675,12 +676,14 @@ export class EnterpriseIdentityOrchestrator {
     employeeId?: string;
   }> {
     const cleanInviteId = typeof invitationId === "string" ? invitationId.trim() : "";
-    if (!cleanInviteId) {
+    const cleanToken = typeof options?.token === "string" ? options.token.trim() : "";
+    if (!cleanInviteId && !cleanToken) {
       throw new Error("MISSING_INVITE_ID: Identifiant d'invitation manquant.");
     }
 
     const correlationId = `accept_inv_${Date.now()}`;
-    console.log(`[Orchestrator][${correlationId}] Accepting invitation ${cleanInviteId} via backend API`);
+    const safeLabel = cleanInviteId && !cleanInviteId.startsWith("tok_") ? cleanInviteId : "[token]";
+    console.log(`[Orchestrator][${correlationId}] Accepting invitation ${safeLabel} via backend API`);
 
     const controller = new AbortController();
     const timeoutHandle = setTimeout(() => controller.abort(), 15000);
@@ -694,7 +697,8 @@ export class EnterpriseIdentityOrchestrator {
           "Authorization": `Bearer ${idToken}`
         },
         body: JSON.stringify({
-          inviteId: cleanInviteId,
+          ...(cleanInviteId ? { inviteId: cleanInviteId } : {}),
+          ...(cleanToken ? { token: cleanToken } : {}),
           user: {
             uid: user.uid,
             email: user.email,
@@ -767,7 +771,7 @@ export class EnterpriseIdentityOrchestrator {
         OptimizedResolver.invalidateTenantCache(payload.businessId);
       }
       clearResilientCache();
-      console.log(`[Orchestrator][${correlationId}] Invitation ${cleanInviteId} accepted successfully via backend API.`);
+      console.log(`[Orchestrator][${correlationId}] Invitation ${safeLabel} accepted successfully via backend API.`);
       return payload;
     } catch (e: any) {
       const normalizedError =

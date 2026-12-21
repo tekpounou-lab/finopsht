@@ -1920,7 +1920,7 @@ export async function createApp() {
         isSuperAdmin: req.user.isSuperAdmin
       };
 
-      const inviteId = await InvitationService.sendInvitation(
+      const result = await InvitationService.sendInvitationWithDetails(
         businessId,
         String(email).trim(),
         targetRole,
@@ -1935,7 +1935,15 @@ export async function createApp() {
           name: typeof recipientName === "string" ? recipientName.trim() : undefined
         }
       );
-      res.json({ success: true, inviteId });
+      res.json({
+        success: true,
+        inviteId: result.inviteId,
+        deliveryStatus: result.deliveryStatus,
+        deliveryProvider: result.deliveryProvider,
+        deliveryError: result.deliveryError,
+        expiresAt: result.expiresAt,
+        invitedAt: result.invitedAt
+      });
     } catch (error: any) {
       console.error("[Invitation API] Send Error:", error);
       const msg = error?.message || "";
@@ -1952,6 +1960,120 @@ export async function createApp() {
         return res.status(400).json({ error: msg });
       }
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to send invitation." });
+    }
+  });
+
+  // API endpoint: Retrieve shareable acceptance link for an active invitation (OWNER/MANAGER/ADMIN/SUPER_ADMIN)
+  app.get("/api/invitations/:inviteId/link", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const inviteId = String(req.params.inviteId || "").trim();
+      const senderRole = (req.user.role || "").trim().toUpperCase();
+      const result = await InvitationService.getInvitationShareableLink(inviteId, {
+        uid: req.user.uid,
+        role: senderRole,
+        business_id: req.user.business_id,
+        isSuperAdmin: req.user.isSuperAdmin
+      });
+      res.json({
+        success: true,
+        inviteId: result.inviteId,
+        acceptUrl: result.acceptUrl,
+        expiresAt: result.expiresAt,
+        status: result.status
+      });
+    } catch (error: any) {
+      const msg = String(error?.message || "");
+      console.error("[Invitation API] Link Error:", msg || "unknown");
+      if (msg === "INVALID_INVITATION_ID") {
+        return res.status(400).json({ error: msg, code: msg, message: "Identifiant d'invitation invalide." });
+      }
+      if (msg === "FORBIDDEN_ROLE" || msg === "FORBIDDEN_TENANT_ACCESS") {
+        return res.status(403).json({ error: msg, code: msg, message: "Accès refusé à ce lien d'invitation." });
+      }
+      if (msg === "INVITATION_NOT_FOUND") {
+        return res.status(404).json({ error: msg, code: msg, message: "Invitation introuvable." });
+      }
+      if (msg === "INVITATION_EXPIRED") {
+        return res.status(410).json({ error: msg, code: msg, message: "Cette invitation a expiré." });
+      }
+      if (
+        msg === "INVITATION_REVOKED" ||
+        msg === "INVITATION_ALREADY_ACCEPTED" ||
+        msg === "INVITATION_NOT_PENDING"
+      ) {
+        return res.status(409).json({
+          error: msg,
+          code: msg,
+          message: "Cette invitation n'est plus active."
+        });
+      }
+      if (isAdminServiceUnavailableError(error)) {
+        return res.status(503).json({
+          error: "ADMIN_SERVICE_UNAVAILABLE",
+          message: "Service temporairement indisponible."
+        });
+      }
+      res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Impossible de générer le lien d'invitation." });
+    }
+  });
+
+  // API endpoint: Resend an existing invitation with a fresh token and real email dispatch
+  app.post("/api/invitations/:inviteId/resend", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const inviteId = String(req.params.inviteId || "").trim();
+      const senderRole = (req.user.role || "").trim().toUpperCase();
+      const result = await InvitationService.resendInvitationWithEmail(inviteId, {
+        uid: req.user.uid,
+        name: req.body?.senderName || req.user.email || req.user.uid,
+        role: senderRole,
+        business_id: req.user.business_id,
+        isSuperAdmin: req.user.isSuperAdmin
+      });
+      res.json({
+        success: true,
+        inviteId: result.inviteId,
+        email: result.email,
+        deliveryStatus: result.deliveryStatus,
+        deliveryProvider: result.deliveryProvider,
+        deliveryError: result.deliveryError,
+        expiresAt: result.expiresAt,
+        invitedAt: result.invitedAt
+      });
+    } catch (error: any) {
+      const msg = String(error?.message || "");
+      console.error("[Invitation API] Resend Error:", msg || "unknown");
+      if (msg === "INVALID_INVITATION_ID") {
+        return res.status(400).json({ error: msg, code: msg });
+      }
+      if (msg === "FORBIDDEN_ROLE" || msg === "FORBIDDEN_TENANT_ACCESS") {
+        return res.status(403).json({ error: msg, code: msg, message: "Accès refusé." });
+      }
+      if (msg === "INVITATION_NOT_FOUND") {
+        return res.status(404).json({ error: msg, code: msg, message: "Invitation introuvable." });
+      }
+      if (
+        msg === "INVITATION_REVOKED" ||
+        msg === "INVITATION_ALREADY_ACCEPTED" ||
+        msg === "INVITATION_NOT_PENDING"
+      ) {
+        return res.status(409).json({ error: msg, code: msg, message: "Cette invitation ne peut plus être relancée." });
+      }
+      if (isAdminServiceUnavailableError(error)) {
+        return res.status(503).json({
+          error: "ADMIN_SERVICE_UNAVAILABLE",
+          message: "Service temporairement indisponible."
+        });
+      }
+      res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Échec de la relance de l'invitation." });
     }
   });
 
@@ -2024,9 +2146,16 @@ export async function createApp() {
         return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
       }
 
-      const { inviteId, user } = req.body || {};
-      if (!inviteId || typeof inviteId !== "string" || !inviteId.trim()) {
-        return res.status(400).json({ error: "MISSING_INVITE_ID", message: "Missing inviteId." });
+      const { inviteId, token, user } = req.body || {};
+      const hasTokenField = token !== undefined;
+      if (hasTokenField && (typeof token !== "string" || !token.trim())) {
+        return res.status(400).json({ error: "INVALID_INVITATION_TOKEN", code: "INVALID_INVITATION_TOKEN", message: "Token d'invitation invalide." });
+      }
+      const cleanToken = typeof token === "string" ? token.trim() : undefined;
+      const cleanInviteId = typeof inviteId === "string" ? inviteId.trim() : "";
+
+      if (!cleanInviteId && !cleanToken) {
+        return res.status(400).json({ error: "MISSING_INVITE_ID", message: "Missing inviteId or token." });
       }
 
       if (user?.uid && user.uid !== req.user.uid) {
@@ -2060,19 +2189,27 @@ export async function createApp() {
         isSuperAdmin: req.user.isSuperAdmin
       };
 
-      const acceptance = await InvitationService.acceptInvitation(inviteId.trim(), verifiedUser);
+      const acceptance = await InvitationService.acceptInvitation(
+        cleanInviteId,
+        verifiedUser,
+        cleanToken !== undefined ? { token: cleanToken } : undefined
+      );
       res.json(acceptance);
     } catch (error: any) {
       const msg = String(error?.message || "");
-      console.error("[Invitation API] Accept Error:", msg || "unknown");
+      console.error("[Invitation API] Accept Error:", msg.replace(/tok_[A-Za-z0-9]+/gi, "[TOKEN_REDACTED]") || "unknown");
       if (msg === "CUSTOM_CLAIMS_SYNC_FAILED") {
         return res.status(502).json({
           error: "CUSTOM_CLAIMS_SYNC_FAILED",
           message: "Firestore profile created but Custom Claims sync failed. Reconciliation required."
         });
       }
-      if (msg === "MISSING_ACCEPTANCE_DETAILS" || msg === "INVALID_INVITATION_ID") {
-        return res.status(400).json({ error: msg, code: msg, message: "Invalid invitation identifier or acceptance payload." });
+      if (
+        msg === "MISSING_ACCEPTANCE_DETAILS" ||
+        msg === "INVALID_INVITATION_ID" ||
+        msg === "INVALID_INVITATION_TOKEN"
+      ) {
+        return res.status(400).json({ error: msg, code: msg, message: "Invalid invitation identifier or token." });
       }
       if (
         error instanceof ServerProfileVerificationError ||
@@ -2095,7 +2232,8 @@ export async function createApp() {
         msg === "INVITATION_NOT_PENDING" ||
         msg === "INVITATION_EXPIRED" ||
         msg === "INVITATION_REVOKED" ||
-        msg === "INVITATION_SUPERSEDED"
+        msg === "INVITATION_SUPERSEDED" ||
+        msg === "INVITATION_TOKEN_INVALID"
       ) {
         return res.status(409).json({ error: msg, code: msg });
       }

@@ -29,7 +29,7 @@ export interface IdentityContextState {
   refreshIdentity: (uid?: string) => Promise<void>;
   setRequestedRole: (role: any) => Promise<void>;
   createBusiness: (name: string, options?: any) => Promise<any>;
-  acceptInvitation: (invitationId: string) => Promise<void>;
+  acceptInvitation: (invitationId: string, options?: { token?: string }) => Promise<void>;
   rejectInvitation: (invitationId: string) => Promise<void>;
 }
 
@@ -726,11 +726,11 @@ export const IdentityProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [user, resolve]);
 
-  const acceptInvitation = useCallback(async (invitationId: string) => {
+  const acceptInvitation = useCallback(async (invitationId: string, options?: { token?: string }) => {
     if (!user) throw new Error("AUTH_REQUIRED");
     setLoading(true);
     try {
-      await EnterpriseIdentityOrchestrator.acceptInvitation(invitationId, user);
+      await EnterpriseIdentityOrchestrator.acceptInvitation(invitationId, user, options);
       inFlightResolveRef.current = null;
       const resolvedSnapshot = await resolve(user, false);
       if (

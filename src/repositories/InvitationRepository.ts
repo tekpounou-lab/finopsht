@@ -11,7 +11,7 @@ import {
   serverTimestamp,
   updateDoc
 } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { isFirestoreQuotaExhausted, isQuotaExceededError, markFirestoreQuotaExceeded } from "../utils/resilientFirestore";
 import { Invitation, Employee } from "../types";
 import { ForensicLogRepository } from "./ForensicLogRepository";
@@ -52,7 +52,8 @@ export const InvitationRepository = {
   },
 
   /**
-   * Creates a new onboarding invitation and logs forensic audit entry.
+   * Creates a new onboarding invitation via the authenticated server endpoint
+   * (enforcing RBAC, tenant scoping, and honest real email dispatch).
    */
   async createInvitation(
     params: {
@@ -69,42 +70,89 @@ export const InvitationRepository = {
       paymentModel?: Employee["paymentModel"];
     },
     actor: { id: string; name: string; role: string }
-  ): Promise<{ invitation: Invitation; employee: Employee }> {
-    const result = await InvitationLifecycleService.createInvitation(params, actor);
+  ): Promise<{ invitation: Invitation; employee?: Employee }> {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error("AUTH_REQUIRED: Veuillez vous reconnecter pour envoyer une invitation.");
+    }
 
-    // Write forensic audit log
-    const log = await ForensicLogRepository.createAndSignLog({
-      business_id: params.businessId,
-      action: "INVITATION_SENT",
-      actorId: actor.id,
-      userName: actor.name,
-      userRole: actor.role,
-      timestamp: new Date().toISOString(),
-      details: JSON.stringify({
-        invitationId: result.invitation.id,
-        email: result.invitation.email,
-        role: result.invitation.role,
-        operationalProfile: result.invitation.operational_profile || null,
-        branchId: result.invitation.branchId,
-        departmentId: result.invitation.departmentId
+    const idToken = await currentUser.getIdToken();
+    const cleanEmail = params.email.toLowerCase().trim();
+    const operationalProfile = params.operational_profile ?? params.operationalProfile;
+
+    const response = await fetch("/api/invitations/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        businessId: params.businessId,
+        email: cleanEmail,
+        name: params.name,
+        role: params.role,
+        ...(operationalProfile ? { operational_profile: operationalProfile } : {}),
+        branchId: params.branchId,
+        departmentId: params.departmentId,
+        sender: {
+          uid: currentUser.uid,
+          name: actor.name
+        }
       })
     });
-    await ForensicLogRepository.writeForensicLog(log).catch(err =>
-      console.warn("[InvitationRepository] Forensic log write warning:", err)
-    );
 
-    // Notify Business Managers & Owners
+    const body: any = await response.json().catch(() => null);
+    if (!response.ok || !body?.success || !body?.inviteId) {
+      throw new Error(
+        body?.message || body?.error || `Échec de création de l'invitation (HTTP ${response.status}).`
+      );
+    }
+
+    const invitation: Invitation = {
+      id: body.inviteId,
+      business_id: params.businessId,
+      businessId: params.businessId,
+      email: cleanEmail,
+      normalizedEmail: cleanEmail,
+      name: params.name,
+      role: params.role,
+      ...(operationalProfile
+        ? {
+            operational_profile: operationalProfile,
+            operationalProfile: operationalProfile
+          }
+        : {}),
+      branchId: params.branchId,
+      departmentId: params.departmentId,
+      status: "PENDING",
+      deliveryStatus: body.deliveryStatus || "CREATED_IN_FIRESTORE",
+      deliveryProvider: body.deliveryProvider || "NONE",
+      deliveryError: body.deliveryError ?? null,
+      senderId: currentUser.uid,
+      senderName: actor.name,
+      senderRole: actor.role,
+      invitedAt: body.invitedAt || new Date().toISOString(),
+      expiresAt: body.expiresAt
+    };
+
+    // Notify Business Managers & Owners (best-effort)
     await NotificationEngine.send({
       businessId: params.businessId,
       targetRoles: ["OWNER", "MANAGER"],
       type: "HR",
-      severity: "INFO",
-      title: "Nouvelle Invitation Envoyée",
-      message: `Invitation envoyée à ${result.invitation.email} pour le rôle ${result.invitation.role}.`,
+      severity: invitation.deliveryStatus === "FAILED" ? "WARNING" : "INFO",
+      title:
+        invitation.deliveryStatus === "SENT"
+          ? "Invitation Envoyée"
+          : "Invitation Créée",
+      message:
+        invitation.deliveryStatus === "SENT"
+          ? `Email d'invitation envoyé à ${invitation.email} pour le rôle ${invitation.role}.`
+          : `Invitation créée pour ${invitation.email} (${invitation.role}) — livraison email non confirmée.`,
       module: "INVITATION"
     }).catch(err => console.warn("[InvitationRepository] Notification send error:", err));
 
-    return result;
+    return { invitation };
   },
 
   /**
@@ -160,48 +208,84 @@ export const InvitationRepository = {
   },
 
   /**
-   * Resends an invitation (refreshes token, resets expiry to +7 days, and sets status to PENDING).
+   * Resends an invitation via the authenticated server endpoint
+   * (rotates token, resets expiry to +7 days, and honestly dispatches email).
    */
   async resendInvitation(
     invitationId: string,
-    actor: { id: string; name: string; role: string }
+    actor: { id: string; name: string; role: string },
+    existing?: Invitation
   ): Promise<Invitation> {
-    const updatedInvite = await InvitationLifecycleService.resendInvitation(invitationId, actor);
-    const bizId = updatedInvite.business_id || updatedInvite.businessId || "global";
-
-    // Cryptographic Forensic Log
-    const log = await ForensicLogRepository.createAndSignLog({
-      business_id: bizId,
-      action: "INVITATION_RESENT",
-      actorId: actor.id,
-      userName: actor.name,
-      userRole: actor.role,
-      timestamp: new Date().toISOString(),
-      details: JSON.stringify({
-        invitationId,
-        resentBy: actor.id,
-        actorName: actor.name,
-        targetEmail: updatedInvite.email,
-        expiresAt: updatedInvite.expiresAt
-      })
-    });
-    await ForensicLogRepository.writeForensicLog(log).catch(err =>
-      console.warn("[InvitationRepository] Forensic log write warning:", err)
-    );
-
-    if (bizId !== "global") {
-      await NotificationEngine.send({
-        businessId: bizId,
-        targetRoles: ["OWNER", "MANAGER"],
-        type: "INFO",
-        severity: "INFO",
-        title: "Invitation Renvoyée",
-        message: `L'invitation pour ${updatedInvite.email} a été relancée et prolongée par ${actor.name}.`,
-        module: "INVITATION"
-      }).catch(err => console.warn("[InvitationRepository] Notification send error:", err));
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error("AUTH_REQUIRED: Veuillez vous reconnecter pour relancer cette invitation.");
     }
 
-    return updatedInvite;
+    const idToken = await currentUser.getIdToken();
+    const response = await fetch(`/api/invitations/${encodeURIComponent(invitationId)}/resend`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        senderName: actor.name
+      })
+    });
+
+    const body: any = await response.json().catch(() => null);
+    if (!response.ok || !body?.success) {
+      throw new Error(
+        body?.message || body?.error || `Échec de la relance de l'invitation (HTTP ${response.status}).`
+      );
+    }
+
+    return {
+      ...(existing || ({} as Invitation)),
+      id: body.inviteId || invitationId,
+      email: body.email || existing?.email || "",
+      status: "PENDING",
+      deliveryStatus: body.deliveryStatus || "CREATED_IN_FIRESTORE",
+      deliveryProvider: body.deliveryProvider || "NONE",
+      deliveryError: body.deliveryError ?? null,
+      invitedAt: body.invitedAt || new Date().toISOString(),
+      expiresAt: body.expiresAt || existing?.expiresAt
+    } as Invitation;
+  },
+
+  /**
+   * Retrieves the official shareable acceptance URL for an active invitation.
+   * Authorized server-side for OWNER / MANAGER / ADMIN / SUPER_ADMIN only.
+   */
+  async getInvitationLink(
+    invitationId: string
+  ): Promise<{ inviteId: string; acceptUrl: string; expiresAt?: string; status: string }> {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error("AUTH_REQUIRED: Veuillez vous reconnecter pour récupérer ce lien.");
+    }
+
+    const idToken = await currentUser.getIdToken();
+    const response = await fetch(`/api/invitations/${encodeURIComponent(invitationId)}/link`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${idToken}`
+      }
+    });
+
+    const body: any = await response.json().catch(() => null);
+    if (!response.ok || !body?.success || !body?.acceptUrl) {
+      throw new Error(
+        body?.message || body?.error || `Impossible de récupérer le lien d'invitation (HTTP ${response.status}).`
+      );
+    }
+
+    return {
+      inviteId: body.inviteId || invitationId,
+      acceptUrl: body.acceptUrl,
+      expiresAt: body.expiresAt,
+      status: body.status
+    };
   },
   /**
    * Listens in real time to pending invitations addressed to a specific user's email.

@@ -28,7 +28,9 @@ import {
   Eye,
   Send,
   User,
-  Sparkles
+  Sparkles,
+  Copy,
+  Check
 } from "lucide-react";
 import { InvitationRepository } from "../../repositories/InvitationRepository";
 import { ForensicLogRepository } from "../../repositories/ForensicLogRepository";
@@ -85,6 +87,8 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
 
   // Action loading states
   const [loadingActionId, setLoadingActionId] = useState<string | null>(null);
+  const [copyingInviteId, setCopyingInviteId] = useState<string | null>(null);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
   const [isSendModalOpen, setIsSendModalOpen] = useState(false);
   const [auditLogModalInvite, setAuditLogModalInvite] = useState<Invitation | null>(null);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
@@ -150,6 +154,61 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
     return { total, pending, accepted, revoked, expired, rejected };
   }, [invitations]);
 
+  // Action: Copy Invitation Link
+  const handleCopyLink = async (invite: Invitation) => {
+    if (!canManageInvitations) {
+      toast.error("Vous n'avez pas la permission de copier les liens d'invitation.");
+      return;
+    }
+
+    setCopyingInviteId(invite.id);
+    try {
+      const { acceptUrl } = await InvitationRepository.getInvitationLink(invite.id);
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(acceptUrl);
+      } else {
+        const textArea = document.createElement("textarea");
+        textArea.value = acceptUrl;
+        textArea.style.position = "fixed";
+        textArea.style.opacity = "0";
+        document.body.appendChild(textArea);
+        textArea.focus();
+        textArea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textArea);
+      }
+      setCopiedInviteId(invite.id);
+      toast.success("Lien d'invitation copié dans le presse-papiers.");
+      window.setTimeout(() => {
+        setCopiedInviteId((curr) => (curr === invite.id ? null : curr));
+      }, 2500);
+    } catch (error: any) {
+      console.error("[InvitationManagement] Copy link error:", error?.message || "unknown");
+      toast.error(error?.message || "Impossible de copier le lien d'invitation.");
+    } finally {
+      setCopyingInviteId(null);
+    }
+  };
+
+  // Helper: honest delivery toast
+  const notifyDeliveryOutcome = (invitation: Invitation, isResend = false) => {
+    const verb = isResend ? "relancée" : "créée";
+    if (invitation.deliveryStatus === "SENT") {
+      const via = invitation.deliveryProvider && invitation.deliveryProvider !== "NONE"
+        ? ` (${invitation.deliveryProvider})`
+        : "";
+      toast.success(`Email d'invitation envoyé à ${invitation.email}${via}.`);
+    } else if (invitation.deliveryStatus === "FAILED") {
+      toast.warning(
+        `Invitation ${verb} pour ${invitation.email}, mais l'envoi email a échoué. Utilisez « Copier le lien » pour la partager.`
+      );
+    } else {
+      toast.info(
+        `Invitation ${verb} pour ${invitation.email} (envoi email non confirmé). Utilisez « Copier le lien » pour la partager.`
+      );
+    }
+  };
+
   // Action: Resend
   const handleResend = async (invitationId: string) => {
     if (!canManageInvitations) {
@@ -157,21 +216,26 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
       return;
     }
 
+    const existingInvite = invitations.find((i) => i.id === invitationId);
     setLoadingActionId(invitationId);
     try {
-      const updated = await InvitationRepository.resendInvitation(invitationId, {
-        id: currentUser.id,
-        name: currentUser.name,
-        role: currentRole
-      });
+      const updated = await InvitationRepository.resendInvitation(
+        invitationId,
+        {
+          id: currentUser.id,
+          name: currentUser.name,
+          role: currentRole
+        },
+        existingInvite
+      );
 
       if (setInvitations) {
         setInvitations((prev) =>
-          prev.map((i) => (i.id === invitationId ? updated : i))
+          prev.map((i) => (i.id === invitationId ? { ...i, ...updated } : i))
         );
       }
 
-      toast.success(`Invitation relancée avec succès pour ${updated.email}`);
+      notifyDeliveryOutcome(updated, true);
       if (onRefresh) onRefresh();
     } catch (error: any) {
       if (isQuotaExceededError(error)) {
@@ -303,7 +367,7 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
         setInvitations((prev) => [result.invitation, ...prev]);
       }
 
-      toast.success(`Invitation envoyée à ${result.invitation.email}`);
+      notifyDeliveryOutcome(result.invitation, false);
       setIsSendModalOpen(false);
       setNewEmail("");
       setNewName("");
@@ -606,7 +670,13 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
               ) : (
                 filteredInvitations.map((invite) => {
                   const isLoadingThis = loadingActionId === invite.id;
+                  const isCopyingThis = copyingInviteId === invite.id;
+                  const isCopiedThis = copiedInviteId === invite.id;
+                  const isExpiredDate = Boolean(
+                    invite.expiresAt && !Number.isNaN(Date.parse(invite.expiresAt)) && Date.parse(invite.expiresAt) < Date.now()
+                  );
                   const isPendingOrSent = invite.status === "PENDING" || invite.status === "SENT";
+                  const canCopyLink = isPendingOrSent && !isExpiredDate && canManageInvitations;
 
                   return (
                     <tr key={invite.id} className="hover:bg-slate-800/40 transition">
@@ -685,6 +755,24 @@ export const InvitationManagement: React.FC<InvitationManagementProps> = ({
                       {/* Actions */}
                       <td className="p-3.5 text-right">
                         <div className="flex items-center justify-end gap-1.5">
+                          {/* Copy Link Action */}
+                          {canCopyLink && (
+                            <button
+                              type="button"
+                              disabled={isCopyingThis || isLoadingThis}
+                              onClick={() => handleCopyLink(invite)}
+                              className="px-2.5 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 rounded-lg font-medium text-[11px] flex items-center gap-1 transition disabled:opacity-50"
+                              title="Copier le lien d'invitation"
+                            >
+                              {isCopiedThis ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>{isCopiedThis ? "Copié" : "Copier le lien"}</span>
+                            </button>
+                          )}
+
                           {/* Resend Action */}
                           {isPendingOrSent && canManageInvitations && (
                             <button
