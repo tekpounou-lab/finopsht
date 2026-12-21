@@ -658,10 +658,7 @@ transferRouter.post("/internal/:transferId/approve", authenticateToken, async (r
       role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
       name: req.user.email || req.user.uid,
       email: req.user.email,
-      branch_id:
-        verifiedActor.branchId ||
-        req.user.branch_id ||
-        (typeof req.body?.branchId === "string" ? req.body.branchId.trim() : undefined)
+      branch_id: verifiedActor.branchId || req.user.branch_id
     };
 
     const idempotencyKey = (req.headers["idempotency-key"] as string) || req.body?.idempotencyKey || undefined;
@@ -755,10 +752,7 @@ transferRouter.post("/internal/:transferId/reject", authenticateToken, async (re
       role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
       name: req.user.email || req.user.uid,
       email: req.user.email,
-      branch_id:
-        verifiedActor.branchId ||
-        req.user.branch_id ||
-        (typeof req.body?.branchId === "string" ? req.body.branchId.trim() : undefined)
+      branch_id: verifiedActor.branchId || req.user.branch_id
     };
 
     const idempotencyKey = (req.headers["idempotency-key"] as string) || req.body?.idempotencyKey || undefined;
@@ -1104,13 +1098,20 @@ transferRouter.post(
         branch_id: verifiedActor.branchId || req.user.branch_id
       };
 
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string) ||
+        (req.headers["x-idempotency-key"] as string) ||
+        req.body?.idempotencyKey ||
+        undefined;
+
       const result = await ServerInternalTransferEngine.resolveRefusedReceipt(
         transferId.trim(),
         {
           businessId,
           resolutionAction: req.body?.resolutionAction,
           resolutionNotes: req.body?.resolutionNotes || req.body?.notes || "",
-          resolutionReference: req.body?.resolutionReference
+          resolutionReference: req.body?.resolutionReference,
+          idempotencyKey
         },
         actor
       );

@@ -5,9 +5,20 @@ import App from './App.tsx';
 import './index.css';
 import { logger } from './services/observability/Logger';
 import { EnterpriseErrorBoundary } from './components/ui/ErrorBoundary';
+import { pwaManager } from './pwa/pwaManager';
+import { CacheInvalidationService } from './services/performance/CacheInvalidationService';
 
 // Install global PII redaction & log level filtering
 logger.installGlobalRedactor();
+
+// Initialize PWA lifecycle early (captures beforeinstallprompt & registers /sw.js safely)
+if (typeof window !== "undefined") {
+  pwaManager.init({
+    onOnlineRestored: () => {
+      CacheInvalidationService.sweepLocal(undefined, true);
+    },
+  });
+}
 
 // Safely wrap HTMLMediaElement.prototype.play to catch and suppress abort/pause interruption promises
 if (typeof window !== "undefined" && typeof HTMLMediaElement !== "undefined") {

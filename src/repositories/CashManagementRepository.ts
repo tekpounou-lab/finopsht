@@ -29,8 +29,26 @@ import {
 } from "../utils/resilientFirestore";
 
 export class CashManagementRepository {
+  static invalidateCashCache(businessId?: string): void {
+    if (businessId && businessId.trim()) {
+      const cleanBiz = businessId.trim();
+      clearResilientCache(`cash_tills:${cleanBiz}`);
+      clearResilientCache(`branch_safes:${cleanBiz}`);
+      clearResilientCache(`till_sessions:${cleanBiz}`);
+      clearResilientCache(`internal_transfers:${cleanBiz}`);
+      return;
+    }
+    clearResilientCache("cash_tills");
+    clearResilientCache("branch_safes");
+    clearResilientCache("till_sessions");
+    clearResilientCache("internal_transfers");
+  }
+
   // --- CASH TILLS (NIVEAU 3) ---
-  static async getTillsByBusiness(businessId: string): Promise<CashTill[]> {
+  static async getTillsByBusiness(
+    businessId: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<CashTill[]> {
     if (!db || !businessId) return [];
     try {
       const q = query(
@@ -41,6 +59,7 @@ export class CashManagementRepository {
       const snap = await resilientGetDocs(q, `cash_tills:${businessId}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 30_000,
+        forceRefresh: Boolean(options?.forceRefresh),
         fallbackToCache: true,
         throwOnNetworkFailure: false
       });
@@ -106,7 +125,10 @@ export class CashManagementRepository {
   }
 
   // --- BRANCH SAFES (NIVEAUX 1 & 2) ---
-  static async getSafesByBusiness(businessId: string): Promise<BranchSafe[]> {
+  static async getSafesByBusiness(
+    businessId: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<BranchSafe[]> {
     if (!db || !businessId) return [];
     try {
       const q = query(
@@ -117,6 +139,7 @@ export class CashManagementRepository {
       const snap = await resilientGetDocs(q, `branch_safes:${businessId}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 30_000,
+        forceRefresh: Boolean(options?.forceRefresh),
         fallbackToCache: true,
         throwOnNetworkFailure: false
       });
@@ -183,7 +206,8 @@ export class CashManagementRepository {
 
   // --- TILL SESSIONS ---
   static async getSessionsByBusiness(
-    businessId: string
+    businessId: string,
+    options?: { forceRefresh?: boolean }
   ): Promise<TillSession[]> {
     if (!db || !businessId) return [];
     try {
@@ -195,6 +219,7 @@ export class CashManagementRepository {
       const snap = await resilientGetDocs(q, `till_sessions:${businessId}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 20_000,
+        forceRefresh: Boolean(options?.forceRefresh),
         fallbackToCache: true,
         throwOnNetworkFailure: false
       });
@@ -219,7 +244,8 @@ export class CashManagementRepository {
 
   // --- INTERNAL TRANSFERS ---
   static async getTransfersByBusiness(
-    businessId: string
+    businessId: string,
+    options?: { forceRefresh?: boolean }
   ): Promise<InternalTransfer[]> {
     if (!db || !businessId) return [];
     try {
@@ -231,6 +257,7 @@ export class CashManagementRepository {
       const snap = await resilientGetDocs(q, `internal_transfers:${businessId}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 20_000,
+        forceRefresh: Boolean(options?.forceRefresh),
         fallbackToCache: true,
         throwOnNetworkFailure: false
       });

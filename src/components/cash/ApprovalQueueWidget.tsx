@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { InternalTransfer } from "../../types/cashManagement";
 import { TransferUserContext } from "../../domains/cash/services/CashTransferEngine";
 import {
@@ -25,6 +25,12 @@ interface ApprovalQueueWidgetProps {
   onTransferUpdated: () => void;
 }
 
+export type TransferApprovalBlockReason =
+  | "MAKER_CHECKER"
+  | "FORBIDDEN_ROLE"
+  | "BRANCH_SCOPE"
+  | "OWNER_SAFE_POLICY";
+
 function normalizePermissionAlias(rawRole: unknown): string {
   const role = normalizeRole(rawRole);
   if (!role) return "";
@@ -37,24 +43,89 @@ export function resolveApprovalQueueAuthorization(actorRole: unknown): {
   normalizedActorRole: string;
   canApproveTransfers: boolean;
 } {
-  const normalizedActorRole = normalizeRole(actorRole) || "";
+  const normalizedActorRole = normalizePermissionAlias(actorRole);
   const canonicalPermissionRole = normalizePermissionAlias(PermissionService.getRole());
   const permissionRoleReady =
     Boolean(canonicalPermissionRole) && canonicalPermissionRole !== "UNASSIGNED";
 
   // Keep PermissionService authoritative once hydrated, while allowing canonical
-  // approver roles during pre-hydration ("UNASSIGNED") so OWNER/MANAGER are never locked out.
-  // Backend always re-verifies RBAC & Maker-Checker authoritatively.
+  // approver roles during pre-hydration (null / "UNASSIGNED") so OWNER/MANAGER are never locked out.
+  // If PermissionService is hydrated with ANY non-approver role (e.g. HEAD_TELLER, AUDITOR) or lacks
+  // transfer.approve (e.g. expired subscription), fail closed immediately.
+  // Backend always re-verifies RBAC, branch scope & Maker-Checker authoritatively.
   const permissionServiceAllows = !permissionRoleReady
     ? true
-    : canonicalPermissionRole === normalizedActorRole
-    ? PermissionService.can("transfer.approve")
-    : false;
+    : PermissionService.can("transfer.approve") &&
+      (canonicalPermissionRole === normalizedActorRole ||
+        canonicalPermissionRole === "SUPER_ADMIN" ||
+        canApproveInternalTransferRole(canonicalPermissionRole));
 
   const canApproveTransfers =
     canApproveInternalTransferRole(normalizedActorRole) && permissionServiceAllows;
 
   return { normalizedActorRole, canApproveTransfers };
+}
+
+/**
+ * Pure per-transfer UI authorization check mirroring ServerInternalTransferEngine
+ * (Maker-Checker, RBAC, MANAGER branch scope, and Owner SAFE->SAFE cross-approval).
+ * Prevents displaying actionable buttons that the backend would reject.
+ */
+export function canActorApproveTransferInScope(params: {
+  transfer: InternalTransfer;
+  actorId: string;
+  actorRole: unknown;
+  actorBranchId?: string | null;
+}): {
+  allowed: boolean;
+  reason?: TransferApprovalBlockReason;
+  normalizedActorRole: string;
+} {
+  const { normalizedActorRole, canApproveTransfers } = resolveApprovalQueueAuthorization(
+    params.actorRole
+  );
+  const cleanActorId = String(params.actorId || "").trim();
+
+  if (cleanActorId && params.transfer.initiator_id === cleanActorId) {
+    return { allowed: false, reason: "MAKER_CHECKER", normalizedActorRole };
+  }
+
+  if (!canApproveTransfers) {
+    return { allowed: false, reason: "FORBIDDEN_ROLE", normalizedActorRole };
+  }
+
+  if (normalizedActorRole === "MANAGER") {
+    const approverBranch = String(params.actorBranchId || "").trim();
+    const transferBranch = String(
+      params.transfer.branch_id || (params.transfer as any).branchId || ""
+    ).trim();
+    if (!approverBranch || (transferBranch && approverBranch !== transferBranch)) {
+      return { allowed: false, reason: "BRANCH_SCOPE", normalizedActorRole };
+    }
+  }
+
+  if (
+    params.transfer.source_type === "SAFE" &&
+    params.transfer.destination_type === "SAFE" &&
+    normalizePermissionAlias(params.transfer.initiator_role) === "OWNER" &&
+    !["OWNER", "SUPER_ADMIN"].includes(normalizedActorRole)
+  ) {
+    return { allowed: false, reason: "OWNER_SAFE_POLICY", normalizedActorRole };
+  }
+
+  return { allowed: true, normalizedActorRole };
+}
+
+function formatTransferRouteBadge(transfer: InternalTransfer): string {
+  const mapLabel = (type?: string) => {
+    const t = String(type || "").toUpperCase();
+    if (t === "SAFE") return "Coffre";
+    if (t === "TILL") return "Caisse";
+    if (t === "BANK") return "Banque";
+    if (t === "EQUITY_INJECTION" || t === "OWNER_INJECTION") return "Apport";
+    return t || "Source";
+  };
+  return `${mapLabel(transfer.source_type)} ➔ ${mapLabel(transfer.destination_type)}`;
 }
 
 function formatApiErrorMessage(err: any, fallback: string): string {
@@ -67,7 +138,13 @@ function formatApiErrorMessage(err: any, fallback: string): string {
   }
   if (status === 403) {
     if (code === "MAKER_CHECKER_VIOLATION" || rawMessage.includes("Maker-Checker")) {
-      return "Séparation des tâches (Maker-Checker) : vous ne pouvez pas approuver votre propre virement.";
+      return "Séparation des tâches (Maker-Checker) : vous ne pouvez pas approuver ou rejeter votre propre virement.";
+    }
+    if (code === "BRANCH_ISOLATION_VIOLATION" || code === "MISSING_BRANCH_SCOPE") {
+      return (
+        rawMessage ||
+        "Accès refusé : un Manager ne peut autoriser que les transferts de sa succursale."
+      );
     }
     if (code === "NOT_DESTINATION_TELLER") {
       return (
@@ -95,6 +172,14 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
   assignedTillIds,
   onTransferUpdated
 }) => {
+  // Subscribe to PermissionService hydration so buttons appear immediately when role hydrates
+  const [, setPermissionVersion] = useState(0);
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setPermissionVersion((v) => v + 1);
+    });
+  }, []);
+
   const pendingTransfers = useMemo(
     () => transfers.filter((t) => t.status === "PENDING_APPROVAL"),
     [transfers]
@@ -145,164 +230,272 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Synchronous double-click lock + stable per-action attempt idempotency key
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+  const attemptKeysRef = useRef<Map<string, string>>(new Map());
+
+  const actorBranchId = String(
+    currentUser?.branch_id || (currentUser as any)?.branchId || ""
+  ).trim();
+
   const { normalizedActorRole, canApproveTransfers } = resolveApprovalQueueAuthorization(
     currentUser?.role
   );
 
+  const acquireInFlightAttempt = (
+    actionPrefix: string,
+    transferId: string
+  ): { attemptMapKey: string; idempotencyKey: string } | null => {
+    if (inFlightIdsRef.current.has(transferId)) {
+      return null;
+    }
+    inFlightIdsRef.current.add(transferId);
+    const attemptMapKey = `${actionPrefix}:${transferId}`;
+    let idempotencyKey = attemptKeysRef.current.get(attemptMapKey);
+    if (!idempotencyKey) {
+      idempotencyKey = `idemp_${actionPrefix}_${transferId}_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      attemptKeysRef.current.set(attemptMapKey, idempotencyKey);
+    }
+    return { attemptMapKey, idempotencyKey };
+  };
+
+  const releaseInFlightAttempt = (
+    transferId: string,
+    attemptMapKey: string,
+    clearKey: boolean
+  ) => {
+    inFlightIdsRef.current.delete(transferId);
+    if (clearKey) {
+      attemptKeysRef.current.delete(attemptMapKey);
+    }
+  };
+
   const handleApprove = async (transfer: InternalTransfer) => {
-    if (!canApproveTransfers) {
-      setErrorMessage(
-        "Accès refusé : votre rôle (" +
-          (normalizedActorRole || "INCONNU") +
-          ") n'est pas autorisé à approuver des transferts internes."
-      );
+    const scopeCheck = canActorApproveTransferInScope({
+      transfer,
+      actorId: currentUser.id,
+      actorRole: currentUser?.role,
+      actorBranchId
+    });
+    if (!scopeCheck.allowed) {
+      if (scopeCheck.reason === "MAKER_CHECKER") {
+        setErrorMessage(
+          "Séparation des tâches (Maker-Checker) : vous ne pouvez pas approuver votre propre transfert."
+        );
+      } else if (scopeCheck.reason === "BRANCH_SCOPE") {
+        setErrorMessage(
+          "Accès refusé : un Manager ne peut autoriser que les transferts de sa succursale."
+        );
+      } else {
+        setErrorMessage(
+          "Accès refusé : votre rôle (" +
+            (normalizedActorRole || "INCONNU") +
+            ") n'est pas autorisé à accepter des transferts internes."
+        );
+      }
       return;
     }
+
+    const attempt = acquireInFlightAttempt("app", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
     setProcessingId(transfer.id);
     setErrorMessage(null);
     try {
-      const idempotencyKey = `idemp_app_${transfer.id}_${Date.now()}`;
       await safeFetchJson(
         `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/approve`,
         {
           method: "POST",
           headers: {
             "x-business-id": transfer.business_id,
-            "Idempotency-Key": idempotencyKey
+            "Idempotency-Key": attempt.idempotencyKey
           },
           body: JSON.stringify({
             businessId: transfer.business_id,
-            approvalNotes: "Approuvé depuis la console de trésorerie",
-            idempotencyKey
+            approvalNotes: "Accepté et exécuté depuis la console de trésorerie",
+            idempotencyKey: attempt.idempotencyKey
           })
         }
       );
 
+      shouldClearKey = true;
       onTransferUpdated();
     } catch (err: any) {
-      setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'approbation du transfert."));
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'acceptation du transfert."));
     } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
       setProcessingId(null);
     }
   };
 
   const handleConfirmReject = async (transfer: InternalTransfer) => {
-    if (!canApproveTransfers) {
+    const scopeCheck = canActorApproveTransferInScope({
+      transfer,
+      actorId: currentUser.id,
+      actorRole: currentUser?.role,
+      actorBranchId
+    });
+    if (!scopeCheck.allowed) {
       setErrorMessage(
-        "Accès refusé : votre rôle (" +
-          (normalizedActorRole || "INCONNU") +
-          ") n'est pas autorisé à rejeter des transferts internes."
+        scopeCheck.reason === "BRANCH_SCOPE"
+          ? "Accès refusé : un Manager ne peut rejeter que les transferts de sa succursale."
+          : "Accès refusé : votre rôle (" +
+              (normalizedActorRole || "INCONNU") +
+              ") n'est pas autorisé à rejeter des transferts internes."
       );
       return;
     }
     if (!rejectionReason || rejectionReason.trim().length < 5) {
-      setErrorMessage("Le motif de refus doit comporter au moins 5 caractères.");
+      setErrorMessage("Le motif de rejet doit comporter au moins 5 caractères.");
       return;
     }
 
+    const attempt = acquireInFlightAttempt("rej", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
     setProcessingId(transfer.id);
     setErrorMessage(null);
     try {
-      const idempotencyKey = `idemp_rej_${transfer.id}_${Date.now()}`;
       await safeFetchJson(
         `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/reject`,
         {
           method: "POST",
           headers: {
             "x-business-id": transfer.business_id,
-            "Idempotency-Key": idempotencyKey
+            "Idempotency-Key": attempt.idempotencyKey
           },
           body: JSON.stringify({
             businessId: transfer.business_id,
             rejectionReason: rejectionReason.trim(),
-            idempotencyKey
+            idempotencyKey: attempt.idempotencyKey
           })
         }
       );
 
+      shouldClearKey = true;
       setRejectingTransferId(null);
       setRejectionReason("");
       onTransferUpdated();
     } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
       setErrorMessage(formatApiErrorMessage(err, "Erreur lors du rejet du transfert."));
     } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
       setProcessingId(null);
     }
   };
 
   const handleConfirmReceipt = async (transfer: InternalTransfer) => {
+    const attempt = acquireInFlightAttempt("rcpt_ok", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
     setProcessingId(transfer.id);
     setErrorMessage(null);
     try {
-      const idempotencyKey = `idemp_rcpt_ok_${transfer.id}_${Date.now()}`;
       await safeFetchJson(
         `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/confirm-receipt`,
         {
           method: "POST",
           headers: {
             "x-business-id": transfer.business_id,
-            "Idempotency-Key": idempotencyKey
+            "Idempotency-Key": attempt.idempotencyKey
           },
           body: JSON.stringify({
             businessId: transfer.business_id,
             notes: "Réception physique confirmée en caisse",
-            idempotencyKey
+            idempotencyKey: attempt.idempotencyKey
           })
         }
       );
 
+      shouldClearKey = true;
       onTransferUpdated();
     } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
       setErrorMessage(
         formatApiErrorMessage(err, "Erreur lors de la confirmation de réception physique.")
       );
     } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
       setProcessingId(null);
     }
   };
 
   const handleSubmitReceiptRefusal = async (transfer: InternalTransfer) => {
     if (!receiptRefusalReason || receiptRefusalReason.trim().length < 5) {
-      setErrorMessage("Le motif de refus de réception doit comporter au moins 5 caractères.");
+      setErrorMessage("Le motif de refus physique doit comporter au moins 5 caractères.");
       return;
     }
 
+    const attempt = acquireInFlightAttempt("rcpt_ref", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
     setProcessingId(transfer.id);
     setErrorMessage(null);
     try {
-      const idempotencyKey = `idemp_rcpt_ref_${transfer.id}_${Date.now()}`;
       await safeFetchJson(
         `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/refuse-receipt`,
         {
           method: "POST",
           headers: {
             "x-business-id": transfer.business_id,
-            "Idempotency-Key": idempotencyKey
+            "Idempotency-Key": attempt.idempotencyKey
           },
           body: JSON.stringify({
             businessId: transfer.business_id,
             reason: receiptRefusalReason.trim(),
-            idempotencyKey
+            idempotencyKey: attempt.idempotencyKey
           })
         }
       );
 
+      shouldClearKey = true;
       setRefusingReceiptId(null);
       setReceiptRefusalReason("");
       onTransferUpdated();
     } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
       setErrorMessage(
         formatApiErrorMessage(err, "Erreur lors du signalement du refus de réception.")
       );
     } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
       setProcessingId(null);
     }
   };
 
+  const canSupervisorResolveInBranch = (transfer: InternalTransfer): boolean => {
+    if (!canApproveTransfers) return false;
+    if (normalizedActorRole !== "MANAGER") return true;
+    const transferBranch = String(
+      transfer.branch_id || (transfer as any).branchId || ""
+    ).trim();
+    return Boolean(actorBranchId) && (!transferBranch || transferBranch === actorBranchId);
+  };
+
   const handleResolveRefusal = async (transfer: InternalTransfer) => {
-    if (!canApproveTransfers) {
+    if (!canSupervisorResolveInBranch(transfer)) {
       setErrorMessage(
-        "Accès refusé : seul un superviseur autorisé (Manager / Owner / Admin) peut résoudre un refus de réception."
+        "Accès refusé : seul un superviseur autorisé dans le périmètre (Manager de la succursale / Owner / Admin) peut résoudre un refus de réception."
       );
       return;
     }
@@ -311,6 +504,10 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
       return;
     }
 
+    const attempt = acquireInFlightAttempt("rcpt_res", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
     setProcessingId(transfer.id);
     setErrorMessage(null);
     try {
@@ -319,7 +516,8 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
         {
           method: "POST",
           headers: {
-            "x-business-id": transfer.business_id
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
           },
           body: JSON.stringify({
             businessId: transfer.business_id,
@@ -330,15 +528,21 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
         }
       );
 
+      shouldClearKey = true;
       setResolvingRefusalId(null);
       setResolutionNotes("");
       setResolutionReference("");
       onTransferUpdated();
     } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
       setErrorMessage(
         formatApiErrorMessage(err, "Erreur lors de la résolution du refus de réception.")
       );
     } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
       setProcessingId(null);
     }
   };
@@ -355,7 +559,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
           <Clock className="w-5 h-5" />
         </div>
         <p className="text-xs font-medium text-slate-300">
-          Aucun transfert en attente d'approbation ou de réception
+          Aucun transfert en attente d'autorisation ou de réception physique
         </p>
         <p className="text-[11px] text-slate-500 mt-1">
           Tous les mouvements de fonds ont été traités.
@@ -373,24 +577,30 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
         </div>
       )}
 
-      {/* 1. MAKER-CHECKER APPROVAL QUEUE */}
+      {/* 1. ACCOUNTING AUTHORIZATION QUEUE (MAKER-CHECKER) */}
       {pendingTransfers.length > 0 && (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="bg-slate-900 border border-amber-500/30 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between pb-2 border-b border-slate-800">
             <div className="flex items-center gap-2">
               <UserCheck className="w-4 h-4 text-amber-400" />
               <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider">
-                File d'Approbation Maker-Checker ({pendingTransfers.length})
+                Autorisation Comptable des Transferts ({pendingTransfers.length})
               </h3>
             </div>
             <span className="text-[10px] bg-amber-500/10 text-amber-400 border border-amber-500/20 px-2 py-0.5 rounded-full font-medium">
-              Approbation Requise
+              Étape 1 : Approbation
             </span>
           </div>
 
           <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
             {pendingTransfers.map((transfer) => {
-              const isSelfInitiated = transfer.initiator_id === currentUser.id;
+              const scopeCheck = canActorApproveTransferInScope({
+                transfer,
+                actorId: currentUser.id,
+                actorRole: currentUser?.role,
+                actorBranchId
+              });
+              const isDestTill = transfer.destination_type === "TILL";
 
               return (
                 <div
@@ -399,8 +609,13 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="font-semibold text-white">
-                        {transfer.source_name} ➔ {transfer.destination_name}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-semibold text-white">
+                          {transfer.source_name} ➔ {transfer.destination_name}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+                          {formatTransferRouteBadge(transfer)}
+                        </span>
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
                         {transfer.description} • Initié par{" "}
@@ -408,6 +623,11 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                           {transfer.initiator_name}
                         </span>
                       </div>
+                      {isDestTill && (
+                        <div className="text-[10px] text-amber-300/90 mt-1">
+                          Crédit de la caisse destinataire uniquement après acceptation comptable.
+                        </div>
+                      )}
                     </div>
 
                     <div className="text-right shrink-0">
@@ -423,22 +643,40 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                     </div>
                   </div>
 
-                  {isSelfInitiated ? (
+                  {scopeCheck.reason === "MAKER_CHECKER" ? (
                     <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-slate-400 flex items-center justify-between gap-2">
                       <span>
-                        🔒 Maker-Checker : Vous ne pouvez pas approuver votre propre virement
+                        🔒 Maker-Checker : Vous ne pouvez pas accepter ou rejeter votre propre virement
                       </span>
                       <span className="text-[10px] text-slate-500 font-mono shrink-0">
                         En attente Approbateur
                       </span>
                     </div>
-                  ) : !canApproveTransfers ? (
+                  ) : scopeCheck.reason === "BRANCH_SCOPE" ? (
+                    <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-amber-300 flex items-center justify-between gap-2">
+                      <span>
+                        🔒 Hors périmètre succursale — autorisation réservée au Manager de cette succursale ou à un Owner/Admin
+                      </span>
+                      <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                        Périmètre Succursale
+                      </span>
+                    </div>
+                  ) : scopeCheck.reason === "OWNER_SAFE_POLICY" ? (
+                    <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-amber-300 flex items-center justify-between gap-2">
+                      <span>
+                        🔒 Transfert coffre-à-coffre initié par un Owner : validation réservée à un autre Owner
+                      </span>
+                      <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                        Owner Requis
+                      </span>
+                    </div>
+                  ) : !scopeCheck.allowed ? (
                     <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-amber-300 flex items-center justify-between gap-2">
                       <span>
                         {normalizedActorRole === "MASTER_HEAD_TELLER" ||
                         normalizedActorRole === "HEAD_TELLER"
-                          ? `👁️ Supervision uniquement — ${normalizedActorRole} ne peut pas approuver ni rejeter de transferts internes`
-                          : "🔒 Rôle non autorisé à approuver ou rejeter les transferts internes"}
+                          ? `👁️ Supervision uniquement — ${normalizedActorRole} ne peut pas accepter ni rejeter de transferts comptables`
+                          : "🔒 Rôle non autorisé à accepter ou rejeter les transferts internes"}
                       </span>
                       <span className="text-[10px] text-slate-400 font-mono shrink-0">
                         Approbation Manager / Owner / Admin
@@ -447,29 +685,37 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                   ) : (
                     <div className="pt-2 border-t border-slate-900 flex items-center justify-end gap-2">
                       {rejectingTransferId === transfer.id ? (
-                        <div className="w-full flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={rejectionReason}
-                            onChange={(e) => setRejectionReason(e.target.value)}
-                            placeholder="Motif de refus obligatoire (min. 5 car.)..."
-                            className="flex-1 bg-slate-900 border border-red-500/30 rounded-md px-2 py-1 text-xs text-white focus:outline-hidden"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleConfirmReject(transfer)}
-                            disabled={processingId === transfer.id}
-                            className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded-md font-medium text-xs transition"
-                          >
-                            Confirmer Refus
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRejectingTransferId(null)}
-                            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-xs transition"
-                          >
-                            Annuler
-                          </button>
+                        <div className="w-full space-y-2">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={rejectionReason}
+                              onChange={(e) => setRejectionReason(e.target.value)}
+                              placeholder="Motif de rejet obligatoire (min. 5 car.)..."
+                              className="flex-1 bg-slate-900 border border-red-500/30 rounded-md px-2 py-1 text-xs text-white focus:outline-hidden"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmReject(transfer)}
+                              disabled={processingId === transfer.id}
+                              className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded-md font-medium text-xs transition disabled:opacity-50"
+                            >
+                              Confirmer le rejet
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRejectingTransferId(null);
+                                setRejectionReason("");
+                              }}
+                              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-xs transition"
+                            >
+                              Annuler
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-slate-400">
+                            Le rejet annule la demande avant toute écriture comptable et sans créditer la caisse destinataire.
+                          </p>
                         </div>
                       ) : (
                         <>
@@ -477,20 +723,26 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                             type="button"
                             onClick={() => setRejectingTransferId(transfer.id)}
                             disabled={processingId === transfer.id}
-                            className="px-3 py-1.5 bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 rounded-md font-medium transition flex items-center gap-1.5"
+                            className="px-3 py-1.5 bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 rounded-md font-medium transition flex items-center gap-1.5 disabled:opacity-50"
+                            title="Rejeter la demande avant toute écriture comptable"
                           >
                             <X className="w-3.5 h-3.5" />
-                            <span>Rejeter</span>
+                            <span>Rejeter le transfert</span>
                           </button>
 
                           <button
                             type="button"
                             onClick={() => handleApprove(transfer)}
                             disabled={processingId === transfer.id}
-                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-medium transition flex items-center gap-1.5 shadow-md shadow-emerald-600/20"
+                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-medium transition flex items-center gap-1.5 shadow-md shadow-emerald-600/20 disabled:opacity-50"
+                            title="Autoriser, exécuter l'écriture comptable et créditer la destination"
                           >
                             <Check className="w-3.5 h-3.5" />
-                            <span>Approuver & Exécuter</span>
+                            <span>
+                              {processingId === transfer.id
+                                ? "Exécution..."
+                                : "Accepter le transfert"}
+                            </span>
                           </button>
                         </>
                       )}
@@ -503,7 +755,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
         </div>
       )}
 
-      {/* 2. SAFE -> TILL PHYSICAL RECEIPT CONFIRMATION QUEUE */}
+      {/* 2. SAFE -> TILL PHYSICAL RECEIPT CONFIRMATION QUEUE (DISTINCT POST-EXECUTION STEP) */}
       {pendingReceiptTransfers.length > 0 && (
         <div className="bg-slate-900 border border-cyan-500/30 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between pb-2 border-b border-slate-800">
@@ -514,7 +766,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
               </h3>
             </div>
             <span className="text-[10px] bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 px-2 py-0.5 rounded-full font-medium">
-              Coffre ➔ Caisse
+              Étape 2 : Réception Caisse
             </span>
           </div>
 
@@ -533,7 +785,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                         {transfer.source_name} ➔ {transfer.destination_name}
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
-                        Approuvé par{" "}
+                        Autorisé par{" "}
                         <span className="text-slate-200 font-medium">
                           {transfer.approver_name || transfer.executed_by_name || "Superviseur"}
                         </span>{" "}
@@ -567,7 +819,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                             className="w-full bg-slate-900 border border-rose-500/40 rounded-md px-2 py-1.5 text-xs text-white focus:outline-hidden"
                           />
                           <p className="text-[10px] text-slate-400">
-                            Le signalement de refus journalise un incident pour votre superviseur sans annuler l'écriture comptable.
+                            Le signalement de refus physique journalise un incident superviseur sans annuler l'écriture comptable déjà exécutée.
                           </p>
                           <div className="flex items-center justify-end gap-2">
                             <button
@@ -584,9 +836,9 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                               type="button"
                               onClick={() => handleSubmitReceiptRefusal(transfer)}
                               disabled={processingId === transfer.id}
-                              className="px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-md font-medium text-xs transition"
+                              className="px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-md font-medium text-xs transition disabled:opacity-50"
                             >
-                              Signaler le Refus
+                              Enregistrer le refus physique
                             </button>
                           </div>
                         </div>
@@ -596,19 +848,19 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                             type="button"
                             onClick={() => setRefusingReceiptId(transfer.id)}
                             disabled={processingId === transfer.id}
-                            className="px-3 py-1.5 bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 rounded-md font-medium transition flex items-center gap-1.5"
+                            className="px-3 py-1.5 bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 rounded-md font-medium transition flex items-center gap-1.5 disabled:opacity-50"
                           >
                             <AlertOctagon className="w-3.5 h-3.5" />
-                            <span>Signaler Refus</span>
+                            <span>Signaler un refus physique</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => handleConfirmReceipt(transfer)}
                             disabled={processingId === transfer.id}
-                            className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-md font-medium transition flex items-center gap-1.5 shadow-md shadow-cyan-600/20"
+                            className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-md font-medium transition flex items-center gap-1.5 shadow-md shadow-cyan-600/20 disabled:opacity-50"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Confirmer Réception</span>
+                            <span>Confirmer la réception</span>
                           </button>
                         </div>
                       )}
@@ -646,116 +898,119 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
           </div>
 
           <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-            {refusedReceiptTransfers.map((transfer) => (
-              <div
-                key={transfer.id}
-                className="bg-slate-950 border border-rose-500/20 rounded-lg p-3 space-y-2 text-xs"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-white">
-                      {transfer.source_name} ➔ {transfer.destination_name}
-                    </div>
-                    <div className="text-[11px] text-rose-300 mt-0.5">
-                      Refusé par{" "}
-                      <span className="font-semibold">
-                        {transfer.receipt_refused_by_name || "Caissier destinataire"}
-                      </span>{" "}
-                      : « {transfer.receipt_refusal_reason || "Motif consigné"} »
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">
-                      Statut comptable conservé : EXECUTED • Résolution superviseur requise avant clôture.
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-mono font-bold text-rose-400 text-sm">
-                      {(transfer.amount_cents / 100).toLocaleString()} {transfer.currency}
-                    </div>
-                  </div>
-                </div>
+            {refusedReceiptTransfers.map((transfer) => {
+              const canResolveThisTransfer = canSupervisorResolveInBranch(transfer);
 
-                {canApproveTransfers ? (
-                  <div className="pt-2 border-t border-slate-900 space-y-2">
-                    {resolvingRefusalId === transfer.id ? (
-                      <div className="space-y-2">
-                        <select
-                          value={resolutionAction}
-                          onChange={(e) =>
-                            setResolutionAction(
-                              e.target.value as
-                                | "REVERSAL_TRANSFER_CREATED"
-                                | "RECONCILED_WITH_SUPERVISOR"
-                            )
-                          }
-                          className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-white"
-                        >
-                          <option value="RECONCILED_WITH_SUPERVISOR">
-                            Réconcilié physiquement avec le superviseur
-                          </option>
-                          <option value="REVERSAL_TRANSFER_CREATED">
-                            Transfert de retour / correction comptable initié
-                          </option>
-                        </select>
-                        <input
-                          type="text"
-                          value={resolutionNotes}
-                          onChange={(e) => setResolutionNotes(e.target.value)}
-                          placeholder="Notes de résolution obligatoires (min. 5 car.)..."
-                          className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-white"
-                        />
-                        <input
-                          type="text"
-                          value={resolutionReference}
-                          onChange={(e) => setResolutionReference(e.target.value)}
-                          placeholder="Référence transfert retour / PV (optionnel)"
-                          className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-white"
-                        />
-                        <div className="flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setResolvingRefusalId(null);
-                              setResolutionNotes("");
-                              setResolutionReference("");
-                            }}
-                            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-xs transition"
+              return (
+                <div
+                  key={transfer.id}
+                  className="bg-slate-950 border border-rose-500/20 rounded-lg p-3 space-y-2 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-white">
+                        {transfer.source_name} ➔ {transfer.destination_name}
+                      </div>
+                      <div className="text-[11px] text-rose-300 mt-0.5">
+                        Refusé par{" "}
+                        <span className="font-semibold">
+                          {transfer.receipt_refused_by_name || "Caissier destinataire"}
+                        </span>{" "}
+                        : « {transfer.receipt_refusal_reason || "Motif consigné"} »
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        Statut comptable conservé : EXECUTED • Résolution superviseur requise avant clôture.
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-mono font-bold text-rose-400 text-sm">
+                        {(transfer.amount_cents / 100).toLocaleString()} {transfer.currency}
+                      </div>
+                    </div>
+                  </div>
+
+                  {canResolveThisTransfer ? (
+                    <div className="pt-2 border-t border-slate-900 space-y-2">
+                      {resolvingRefusalId === transfer.id ? (
+                        <div className="space-y-2">
+                          <select
+                            value={resolutionAction}
+                            onChange={(e) =>
+                              setResolutionAction(
+                                e.target.value as
+                                  | "REVERSAL_TRANSFER_CREATED"
+                                  | "RECONCILED_WITH_SUPERVISOR"
+                              )
+                            }
+                            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-white"
                           >
-                            Annuler
-                          </button>
+                            <option value="RECONCILED_WITH_SUPERVISOR">
+                              Réconcilié physiquement avec le superviseur
+                            </option>
+                            <option value="REVERSAL_TRANSFER_CREATED">
+                              Transfert de retour / correction comptable initié
+                            </option>
+                          </select>
+                          <input
+                            type="text"
+                            value={resolutionNotes}
+                            onChange={(e) => setResolutionNotes(e.target.value)}
+                            placeholder="Notes de résolution obligatoires (min. 5 car.)..."
+                            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-white"
+                          />
+                          <input
+                            type="text"
+                            value={resolutionReference}
+                            onChange={(e) => setResolutionReference(e.target.value)}
+                            placeholder="Référence transfert retour / PV (optionnel)"
+                            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-xs text-white"
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResolvingRefusalId(null);
+                                setResolutionNotes("");
+                                setResolutionReference("");
+                              }}
+                              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-xs transition"
+                            >
+                              Annuler
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleResolveRefusal(transfer)}
+                              disabled={processingId === transfer.id}
+                              className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-medium text-xs transition disabled:opacity-50"
+                            >
+                              Clôturer l'Incident
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex justify-end">
                           <button
                             type="button"
-                            onClick={() => handleResolveRefusal(transfer)}
+                            onClick={() => setResolvingRefusalId(transfer.id)}
                             disabled={processingId === transfer.id}
-                            className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-medium text-xs transition"
+                            className="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/30 text-rose-200 rounded-md font-medium text-xs transition disabled:opacity-50"
                           >
-                            Clôturer l'Incident
+                            Résoudre l'incident (Superviseur)
                           </button>
                         </div>
-                      </div>
-                    ) : (
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => setResolvingRefusalId(transfer.id)}
-                          disabled={processingId === transfer.id}
-                          className="px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/30 text-rose-200 rounded-md font-medium text-xs transition"
-                        >
-                          Résoudre l'incident (Superviseur)
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-rose-300">
-                    Incident transmis — En attente de résolution par un Manager / Owner avant clôture de la caisse.
-                  </div>
-                )}
-              </div>
-            ))}
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-rose-300">
+                      Incident transmis — En attente de résolution par un Manager de la succursale / Owner avant clôture de la caisse.
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
     </div>
   );
 };
-

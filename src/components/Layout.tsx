@@ -37,6 +37,7 @@ import OnboardingAssistant from "./guidance/OnboardingAssistant";
 import CfoSidebar from "./CfoSidebar";
 import { EditProfileModal } from "./profile/EditProfileModal";
 import { BottomNav } from "./navigation/BottomNav";
+import { PwaInstallButton } from "./pwa/PwaInstallButton";
 
 import { Business, Branch, Department, Employee, Role } from "../types";
 
@@ -253,6 +254,8 @@ export default function Layout({
               <LanguageSelector />
               <ThemeDropdownToggle />
             </div>
+
+            <PwaInstallButton variant="topbar" />
 
             {/* Notification Bell */}
             <button

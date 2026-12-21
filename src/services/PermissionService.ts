@@ -612,6 +612,26 @@ class PermissionServiceClass {
   // Cache for capabilities checks to maximize performance and avoid redundant processing
   private capabilityCache: Record<string, boolean> = {};
 
+  // Reactive subscribers notified whenever permission context is hydrated or reset
+  private listeners: Set<() => void> = new Set();
+
+  public subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(): void {
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors from permission bootstrap
+      }
+    }
+  }
+
   /**
    * Initializes the PermissionService with resolved credentials, subscriptions, and features
    */
@@ -649,6 +669,8 @@ class PermissionServiceClass {
     } catch (e) {
       console.warn("[PermissionService] Event emission deferred:", e);
     }
+
+    this.notifyListeners();
   }
 
   /**
@@ -1213,7 +1235,7 @@ class PermissionServiceClass {
             this.activeRole !== "AUDITOR" &&
             (this.permissions.includes("transfer.approve") ||
               this.permissions.includes("transfer.reject") ||
-              ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"].includes(this.activeRole || ""));
+              ["SUPER_ADMIN", "OWNER", "OWNER_ADMIN", "ADMIN", "MANAGER"].includes(this.activeRole || ""));
           break;
 
         default:
@@ -1578,6 +1600,7 @@ class PermissionServiceClass {
     this.subscriptionStatus = "ACTIVE";
     this.roleModuleMatrix = {};
     this.capabilityCache = {};
+    this.notifyListeners();
   }
 }
 

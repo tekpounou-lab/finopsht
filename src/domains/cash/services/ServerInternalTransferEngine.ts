@@ -596,7 +596,13 @@ export class ServerInternalTransferEngine {
     const { businessId, approvalNotes, idempotencyKey } = params;
 
     // Role Permission Check (P2 Strict Policy: NO teller role may approve or reject internal transfers)
-    const normalizedRole = (actor.role || "").trim().toUpperCase();
+    const rawRole = (actor.role || "").trim().toUpperCase();
+    const normalizedRole =
+      rawRole === "OWNER_ADMIN" || rawRole === "BUSINESS_OWNER"
+        ? "OWNER"
+        : rawRole === "ADMINISTRATOR"
+        ? "ADMIN"
+        : rawRole;
     if (TELLER_ROLES.has(normalizedRole) || !canApproveInternalTransferRole(normalizedRole) || !SUPERVISOR_TRANSFER_ROLES.has(normalizedRole)) {
       throw new FinopsException(
         "FORBIDDEN_ROLE",
@@ -604,8 +610,9 @@ export class ServerInternalTransferEngine {
       );
     }
 
+    let verifiedApproverBranchId: string | undefined;
     try {
-      await verifyServerEmployeeOperationalProfile({
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
         adminDb: firestore,
         uid: actor.uid,
         email: actor.email,
@@ -615,12 +622,14 @@ export class ServerInternalTransferEngine {
         isSuperAdmin: normalizedRole === "SUPER_ADMIN",
         capability: "transfer_approve"
       });
+      verifiedApproverBranchId = verifiedActor.branchId;
     } catch (err: any) {
       if (err instanceof ServerProfileVerificationError) {
         throw new FinopsException(err.code, err.message);
       }
       throw err;
     }
+    const effectiveApproverBranchId = String(verifiedApproverBranchId || actor.branch_id || "").trim();
 
     if (!transferId || typeof transferId !== "string" || !transferId.trim()) {
       throw new FinopsException("INVALID_TRANSFER_ID", "L'identifiant du transfert est obligatoire.");
@@ -691,8 +700,8 @@ export class ServerInternalTransferEngine {
 
       // 3b. MANAGER BRANCH-SCOPE ENFORCEMENT (Fail-Closed)
       if (normalizedRole === "MANAGER") {
-        const approverBranch = String(actor.branch_id || "").trim();
-        const transferBranch = String(transfer.branch_id || "").trim();
+        const approverBranch = effectiveApproverBranchId;
+        const transferBranch = String(transfer.branch_id || (transfer as any).branchId || "").trim();
         if (!approverBranch || (transferBranch && approverBranch !== transferBranch)) {
           throw new FinopsException(
             "BRANCH_ISOLATION_VIOLATION",
@@ -767,6 +776,25 @@ export class ServerInternalTransferEngine {
         destSafeData = destSnap.data() as BranchSafe;
         if (destSafeData.business_id !== businessId) {
           throw new FinopsException("TENANT_ISOLATION_VIOLATION", "Coffre destination appartenant à un autre tenant.");
+        }
+      }
+
+      // 4b. Verify container-level branch isolation for MANAGER even on legacy transfers missing branch_id
+      if (normalizedRole === "MANAGER") {
+        const containerBranch = String(
+          transfer.branch_id ||
+            (transfer as any).branchId ||
+            destTillData?.branch_id ||
+            sourceSafeData?.branch_id ||
+            sourceTillData?.branch_id ||
+            destSafeData?.branch_id ||
+            ""
+        ).trim();
+        if (!effectiveApproverBranchId || (containerBranch && effectiveApproverBranchId !== containerBranch)) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            `Un Manager ne peut approuver que les transferts de sa succursale (${effectiveApproverBranchId || "NON_DEFINIE"} != ${containerBranch || "INCONNUE"}).`
+          );
         }
       }
 
@@ -1165,7 +1193,13 @@ export class ServerInternalTransferEngine {
 
     const { businessId, rejectionReason, idempotencyKey } = params;
 
-    const normalizedRole = (actor.role || "").trim().toUpperCase();
+    const rawRole = (actor.role || "").trim().toUpperCase();
+    const normalizedRole =
+      rawRole === "OWNER_ADMIN" || rawRole === "BUSINESS_OWNER"
+        ? "OWNER"
+        : rawRole === "ADMINISTRATOR"
+        ? "ADMIN"
+        : rawRole;
     if (TELLER_ROLES.has(normalizedRole) || !canApproveInternalTransferRole(normalizedRole) || !SUPERVISOR_TRANSFER_ROLES.has(normalizedRole)) {
       throw new FinopsException(
         "FORBIDDEN_ROLE",
@@ -1173,8 +1207,9 @@ export class ServerInternalTransferEngine {
       );
     }
 
+    let verifiedApproverBranchId: string | undefined;
     try {
-      await verifyServerEmployeeOperationalProfile({
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
         adminDb: firestore,
         uid: actor.uid,
         email: actor.email,
@@ -1184,12 +1219,14 @@ export class ServerInternalTransferEngine {
         isSuperAdmin: normalizedRole === "SUPER_ADMIN",
         capability: "transfer_approve"
       });
+      verifiedApproverBranchId = verifiedActor.branchId;
     } catch (err: any) {
       if (err instanceof ServerProfileVerificationError) {
         throw new FinopsException(err.code, err.message);
       }
       throw err;
     }
+    const effectiveApproverBranchId = String(verifiedApproverBranchId || actor.branch_id || "").trim();
 
     if (!rejectionReason || typeof rejectionReason !== "string" || rejectionReason.trim().length < 5) {
       throw new FinopsException(
@@ -1204,6 +1241,25 @@ export class ServerInternalTransferEngine {
     return await firestore.runTransaction(async (transaction) => {
       const now = new Date().toISOString();
       const transferRef = firestore.collection("internal_transfers").doc(transferId.trim());
+
+      // Check idempotency lock if key provided
+      let idempRef: FirebaseFirestore.DocumentReference | null = null;
+      if (idempotencyKey && idempotencyKey.trim()) {
+        idempRef = firestore.collection("idempotency_keys").doc(`ik_${businessId}_reject_${idempotencyKey.trim()}`);
+        const idempSnap = await transaction.get(idempRef);
+        if (idempSnap.exists) {
+          const idempData = idempSnap.data() || {};
+          if (idempData.business_id && idempData.business_id !== businessId) {
+            throw new FinopsException("TENANT_ISOLATION_VIOLATION", "Violation d'isolation multi-tenant sur le verrou d'idempotence.");
+          }
+          if (idempData.status === "COMPLETED" && idempData.result) {
+            return idempData.result as InternalTransfer;
+          }
+          if (idempData.status === "IN_FLIGHT") {
+            throw new FinopsException("DUPLICATE_OPERATION_IN_PROGRESS", "Le rejet de ce transfert est déjà en cours de traitement.");
+          }
+        }
+      }
 
       const transferSnap = await transaction.get(transferRef);
       if (!transferSnap.exists) {
@@ -1238,8 +1294,8 @@ export class ServerInternalTransferEngine {
       }
 
       if (normalizedRole === "MANAGER") {
-        const approverBranch = String(actor.branch_id || "").trim();
-        const transferBranch = String(transfer.branch_id || "").trim();
+        const approverBranch = effectiveApproverBranchId;
+        const transferBranch = String(transfer.branch_id || (transfer as any).branchId || "").trim();
         if (!approverBranch || (transferBranch && approverBranch !== transferBranch)) {
           throw new FinopsException(
             "BRANCH_ISOLATION_VIOLATION",
@@ -1289,6 +1345,16 @@ export class ServerInternalTransferEngine {
 
       transaction.set(transferRef, updatedTransfer, { merge: true });
       transaction.set(firestore.collection("forensic_logs").doc(logId), forensicLogRecord);
+
+      if (idempRef) {
+        transaction.set(idempRef, {
+          id: `ik_${businessId}_reject_${idempotencyKey?.trim()}`,
+          business_id: businessId,
+          status: "COMPLETED",
+          result: updatedTransfer,
+          created_at: now
+        });
+      }
 
       return updatedTransfer;
     });
@@ -1822,7 +1888,13 @@ export class ServerInternalTransferEngine {
       throw new FinopsException("INVALID_TRANSFER_ID", "L'identifiant du transfert est obligatoire.");
     }
 
-    const normalizedRole = normalizeRole(actor.role) || (actor.role || "").trim().toUpperCase();
+    const rawRole = normalizeRole(actor.role) || (actor.role || "").trim().toUpperCase();
+    const normalizedRole =
+      rawRole === "OWNER_ADMIN" || rawRole === "BUSINESS_OWNER"
+        ? "OWNER"
+        : rawRole === "ADMINISTRATOR"
+        ? "ADMIN"
+        : rawRole;
     if (
       TELLER_ROLES.has(normalizedRole) ||
       !canApproveInternalTransferRole(normalizedRole) ||
@@ -1833,6 +1905,27 @@ export class ServerInternalTransferEngine {
         `Le rôle [${actor.role}] n'est pas habilité à résoudre un incident de réception physique.`
       );
     }
+
+    let verifiedResolverBranchId: string | undefined;
+    try {
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
+        adminDb: firestore,
+        uid: actor.uid,
+        email: actor.email,
+        businessId: params.businessId,
+        actorBranchId: actor.branch_id,
+        actorRole: normalizedRole,
+        isSuperAdmin: normalizedRole === "SUPER_ADMIN",
+        capability: "transfer_approve"
+      });
+      verifiedResolverBranchId = verifiedActor.branchId;
+    } catch (err: any) {
+      if (err instanceof ServerProfileVerificationError) {
+        throw new FinopsException(err.code, err.message);
+      }
+      throw err;
+    }
+    const effectiveResolverBranchId = String(verifiedResolverBranchId || actor.branch_id || "").trim();
 
     const cleanNotes = typeof params.resolutionNotes === "string" ? params.resolutionNotes.trim() : "";
     if (cleanNotes.length < 5) {
@@ -1870,8 +1963,8 @@ export class ServerInternalTransferEngine {
       }
 
       if (normalizedRole === "MANAGER") {
-        const resolverBranch = String(actor.branch_id || "").trim();
-        const transferBranch = String(transfer.branch_id || "").trim();
+        const resolverBranch = effectiveResolverBranchId;
+        const transferBranch = String(transfer.branch_id || (transfer as any).branchId || "").trim();
         if (!resolverBranch || (transferBranch && resolverBranch !== transferBranch)) {
           throw new FinopsException(
             "BRANCH_ISOLATION_VIOLATION",

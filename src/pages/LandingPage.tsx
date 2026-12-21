@@ -38,6 +38,7 @@ import Hero from "../components/Hero";
 import SocialProof from "../components/SocialProof";
 import ImpactMetrics from "../components/ImpactMetrics";
 import { ThemeDropdownToggle } from "../components/ThemeSwitcher";
+import { PwaInstallButton } from "../components/pwa/PwaInstallButton";
 
 interface LandingPageProps {
   onEnterApp: () => void;
@@ -212,6 +213,8 @@ export default function LandingPage({ onEnterApp, allowLoggedIn = false }: Landi
               )}
             </div>
 
+            <PwaInstallButton variant="navbar" />
+
             <button
               id="navbar-portal-connection"
               onClick={() => {
@@ -313,6 +316,8 @@ export default function LandingPage({ onEnterApp, allowLoggedIn = false }: Landi
                 ))}
               </div>
             </div>
+
+            <PwaInstallButton variant="drawer" />
 
             <button
               onClick={() => {

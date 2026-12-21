@@ -11,6 +11,7 @@ import { InactivityTimer } from "./InactivityTimer";
 import i18next from "i18next";
 import { CacheInvalidationService } from "../services/performance/CacheInvalidationService";
 import { useIdentityVerification } from "../hooks/useIdentityVerification";
+import { PwaRuntimeOverlay } from "./pwa/PwaRuntimeOverlay";
 
 interface AppProvidersProps {
   children: React.ReactNode;
@@ -52,6 +53,7 @@ export default function AppProviders({ children }: AppProvidersProps) {
                   <AnalyticsProvider>
                     <IdentityLifecycleListener />
                     <InactivityTimer />
+                    <PwaRuntimeOverlay />
                     {children}
                   </AnalyticsProvider>
                 </BusinessProvider>

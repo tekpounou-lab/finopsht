@@ -377,9 +377,29 @@ export async function createApp() {
     // 5. Device Permissions Policy
     res.setHeader("Permissions-Policy", "camera=(self), microphone=(), geolocation=()");
 
-    // 6. Secure Session Cookie
-    const sessionId = req.headers["x-client-session-id"] || crypto.randomBytes(16).toString("hex");
-    res.setHeader("Set-Cookie", `finops_sess=${sessionId}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`);
+    // 6. PWA static headers & session cookie isolation (never attach session cookies to public PWA static assets)
+    const reqPath = (req.path || "").toLowerCase();
+    const isPublicPwaAsset =
+      reqPath === "/sw.js" ||
+      reqPath === "/manifest.webmanifest" ||
+      reqPath === "/offline.html" ||
+      reqPath.startsWith("/icons/") ||
+      reqPath.startsWith("/assets/");
+
+    if (reqPath === "/sw.js") {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.setHeader("Service-Worker-Allowed", "/");
+    } else if (reqPath === "/manifest.webmanifest") {
+      res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+    } else if (reqPath === "/offline.html") {
+      res.setHeader("Cache-Control", "no-cache");
+    }
+
+    if (!isPublicPwaAsset) {
+      const sessionId = req.headers["x-client-session-id"] || crypto.randomBytes(16).toString("hex");
+      res.setHeader("Set-Cookie", `finops_sess=${sessionId}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`);
+    }
 
     next();
   });

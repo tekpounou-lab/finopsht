@@ -1,8 +1,8 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import { CashTill, BranchSafe, CurrencyCode } from "../../types/cashManagement";
 import { TransferUserContext } from "../../domains/cash/services/CashTransferEngine";
-import { auth } from "../../lib/firebase";
 import { isBranchScopedTellerRole, normalizeRole } from "../../domains/rbac/operationalProfilePolicy";
+import { safeFetchJson } from "../../utils/safeFetch";
 import { X, ArrowRightLeft, ShieldAlert } from "lucide-react";
 import SearchableSelect from "../ui/SearchableSelect";
 
@@ -128,6 +128,8 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
   const [description, setDescription] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const attemptKeyRef = useRef<string | null>(null);
 
   // Hydrate sourceId when containers load asynchronously or dialog reopens
   useEffect(() => {
@@ -243,26 +245,23 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
       return;
     }
 
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setIsSubmitting(true);
     setErrorMessage(null);
 
+    if (!attemptKeyRef.current) {
+      attemptKeyRef.current = `idemp_req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    }
+    const idempotencyKey = attemptKeyRef.current;
+
     try {
-      const token = auth.currentUser ? await auth.currentUser.getIdToken() : "";
-      if (!token) {
-        throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
-      }
-
-      const idempotencyKey = `idemp_req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`,
-        "x-business-id": businessId,
-        "Idempotency-Key": idempotencyKey
-      };
-
-      const response = await fetch("/api/cash/transfers/internal/request", {
+      await safeFetchJson("/api/cash/transfers/internal/request", {
         method: "POST",
-        headers,
+        headers: {
+          "x-business-id": businessId,
+          "Idempotency-Key": idempotencyKey
+        },
         body: JSON.stringify({
           businessId,
           ...(actorBranchId ? { branchId: actorBranchId } : {}),
@@ -277,25 +276,27 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
         })
       });
 
-      const resData = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        if (response.status === 401) {
-          throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
-        }
-        if (response.status === 403) {
-          throw new Error(resData.message || "Accès refusé : vous n'avez pas l'autorisation d'initier ce transfert.");
-        }
-        if (response.status === 422) {
-          throw new Error(resData.message || "Conditions de transfert non satisfaites.");
-        }
-        throw new Error(resData.message || resData.error || `Erreur serveur (${response.status})`);
-      }
-
+      attemptKeyRef.current = null;
       onTransferCreated();
       onClose();
     } catch (err: any) {
-      setErrorMessage(err.message || "Erreur lors de l'initiation du transfert.");
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        attemptKeyRef.current = null;
+      }
+      if (status === 401) {
+        setErrorMessage("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
+      } else if (status === 403) {
+        setErrorMessage(
+          err?.message || "Accès refusé : vous n'avez pas l'autorisation d'initier ce transfert."
+        );
+      } else if (status === 422) {
+        setErrorMessage(err?.message || "Conditions de transfert non satisfaites.");
+      } else {
+        setErrorMessage(err?.message || "Erreur lors de l'initiation du transfert.");
+      }
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };

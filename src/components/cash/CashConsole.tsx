@@ -166,9 +166,25 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isAutoGenerating, setIsAutoGenerating] = useState(false);
 
-  // Authoritative RBAC & Branch-Scope Guards (P2 Least-Privilege Remediation)
-  const normalizedUserRole = normalizeRole(currentUser?.role) || "UNASSIGNED";
-  const permissionRoleReady = PermissionService.getRole() !== "UNASSIGNED";
+  // Reactive re-render when PermissionService finishes hydrating or resets
+  const [, setPermissionVersion] = useState(0);
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setPermissionVersion((v) => v + 1);
+    });
+  }, []);
+
+  // Authoritative RBAC & Branch-Scope Guards (P2 Least-Privilege Remediation + Gate 21C Hydration Fix)
+  const rawNormalizedRole = normalizeRole(currentUser?.role) || "UNASSIGNED";
+  const normalizedUserRole =
+    rawNormalizedRole === "OWNER_ADMIN" || rawNormalizedRole === "BUSINESS_OWNER"
+      ? "OWNER"
+      : rawNormalizedRole === "ADMINISTRATOR"
+      ? "ADMIN"
+      : rawNormalizedRole;
+  const activePermissionRole = PermissionService.getRole();
+  const permissionRoleReady =
+    Boolean(activePermissionRole) && activePermissionRole !== "UNASSIGNED";
   const isBranchTeller = isBranchScopedTellerRole(normalizedUserRole);
   const actorBranchId = (currentUser?.branch_id || currentUser?.branchId || branchId || "").trim();
   const hasMissingTellerBranch = isBranchTeller && !actorBranchId;
@@ -219,6 +235,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     const pool = [...companyEmployees, ...employees];
     let hasInactiveRecord = false;
     let hasIncompatibleProfile = false;
+    let resolvedEmployeeBranchId = "";
 
     for (const e of pool) {
       if (!e) continue;
@@ -242,6 +259,10 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
         if (opProfile && opProfile !== "teller") {
           hasIncompatibleProfile = true;
         }
+        const empBranch = String((e as any).branch_id || (e as any).branchId || "").trim();
+        if (empBranch && !resolvedEmployeeBranchId) {
+          resolvedEmployeeBranchId = empBranch;
+        }
         if (e.id) ids.add(e.id);
         if (e.firebase_uid) ids.add(e.firebase_uid);
         if (e.uid) ids.add(e.uid);
@@ -252,9 +273,14 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     return {
       ids,
       hasInactiveRecord,
-      hasIncompatibleProfile
+      hasIncompatibleProfile,
+      branchId: resolvedEmployeeBranchId
     };
   }, [companyEmployees, employees, currentUser?.id, currentUser?.email]);
+
+  // Parity with serverEmployeeProfileVerifier: if currentUser.branch_id / prop branchId is absent
+  // (common when branch is stored on the employees record rather than users/{uid}), resolve from employee record.
+  const effectiveActorBranchId = actorBranchId || actorLinkedEmployeeIds.branchId || "";
 
   const isAssignedTellerForTill = useCallback(
     (till: CashTill): boolean => {
@@ -290,12 +316,12 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       if (till.status !== "OPEN") return false;
       if (!canManageTills || hasMissingTellerBranch) return false;
       const tillBranch = (till.branch_id || (till as any).branchId || "").trim();
-      if ((isBranchTeller || normalizedUserRole === "MANAGER") && (!actorBranchId || tillBranch !== actorBranchId)) {
+      if ((isBranchTeller || normalizedUserRole === "MANAGER") && (!effectiveActorBranchId || tillBranch !== effectiveActorBranchId)) {
         return false;
       }
       return true;
     },
-    [canManageTills, hasMissingTellerBranch, isBranchTeller, normalizedUserRole, actorBranchId]
+    [canManageTills, hasMissingTellerBranch, isBranchTeller, normalizedUserRole, effectiveActorBranchId]
   );
 
   // Organizational and Status Filters for Caisses & Coffres
@@ -759,7 +785,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       await CashManagementRepository.saveTill(updatedTill);
       toast.success(`Caisse "${updatedTill.name}" mise à jour avec succès.`);
       setEditingTill(null);
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(err.message || "Erreur lors de la modification de la caisse.");
     } finally {
@@ -779,7 +805,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       const updated = { ...till, status: newStatus as any, updated_at: new Date().toISOString() };
       await CashManagementRepository.saveTill(updated);
       toast.success(`Caisse "${till.name}" ${actionLabel}.`);
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(`Erreur lors de la modification du statut de la caisse.`);
     }
@@ -834,7 +860,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       await CashManagementRepository.saveSafe(updatedSafe);
       toast.success(`Coffre-fort "${updatedSafe.name}" mis à jour avec succès.`);
       setEditingSafe(null);
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(err.message || "Erreur lors de la modification du coffre-fort.");
     } finally {
@@ -854,7 +880,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       const updated = { ...safe, status: newStatus as any, updated_at: new Date().toISOString() };
       await CashManagementRepository.saveSafe(updated);
       toast.success(`Coffre-fort "${safe.name}" ${actionLabel}.`);
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(`Erreur lors de la modification du statut du coffre-fort.`);
     }
@@ -960,29 +986,24 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     };
   }, [businessId, employees, currentUser?.role]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (options?: { forceRefresh?: boolean }) => {
+    const forceRefresh = Boolean(options?.forceRefresh);
     setIsLoading(true);
     setLoadError(null);
     try {
+      if (forceRefresh) {
+        CashManagementRepository.invalidateCashCache(businessId);
+      }
+
       let [tillsData, safesData, sessionsData, transfersData] = await Promise.all([
-        CashManagementRepository.getTillsByBusiness(businessId),
-        CashManagementRepository.getSafesByBusiness(businessId),
-        CashManagementRepository.getSessionsByBusiness(businessId),
-        CashManagementRepository.getTransfersByBusiness(businessId)
+        CashManagementRepository.getTillsByBusiness(businessId, { forceRefresh }),
+        CashManagementRepository.getSafesByBusiness(businessId, { forceRefresh }),
+        CashManagementRepository.getSessionsByBusiness(businessId, { forceRefresh }),
+        CashManagementRepository.getTransfersByBusiness(businessId, { forceRefresh })
       ]);
 
       // If no tills found in Firestore and caller is an authorized supervisor/admin,
       // invoke controlled server-side till auto-provisioning.
-      const normalizedUserRole = (currentUser?.role || "").trim().toUpperCase();
-      const canAutoProvisionTills = [
-        "OWNER",
-        "ADMIN",
-        "MANAGER",
-        "HEAD_TELLER",
-        "MASTER_HEAD_TELLER",
-        "SUPER_ADMIN"
-      ].includes(normalizedUserRole);
-
       if (tillsData.length === 0 && canManageTills && !hasMissingTellerBranch && !isFirestoreQuotaExhausted()) {
         try {
           const autoResult = await CashManagementRepository.autoProvisionTillsForBusiness(
@@ -1013,8 +1034,12 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     }
   }, [businessId, actorBranchId, employees, canManageTills, hasMissingTellerBranch]);
 
+  const refreshCashData = useCallback(() => {
+    void loadData({ forceRefresh: true });
+  }, [loadData]);
+
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
   const handleAutoGenerateTills = async () => {
@@ -1032,7 +1057,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       toast.success(
         `Génération & assignation réussie : ${result.tillsCreated} caisse(s) créée(s) (${result.existingTillsCount ?? 0} existante(s) préservée(s)), ${result.safesCreated} coffre(s) créé(s).`
       );
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       console.error("Error auto-generating tills:", err);
       toast.error(err.message || "Erreur lors de la génération automatique des caisses.");
@@ -1058,7 +1083,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       toast.success(`Caisse "${reassigningTill.name}" assignée à ${emp.name || emp.displayName}.`);
       setReassigningTill(null);
       setSelectedReassignTellerId("");
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(err?.message || "Erreur lors de la réassignation de la caisse.");
     }
@@ -1136,7 +1161,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       setTillName("");
       setSelectedTellerId("");
       setTillTellerName("");
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(err.message || "Erreur lors de la création de la caisse.");
     } finally {
@@ -1184,7 +1209,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
       setIsCreateSafeOpen(false);
       setSafeName("");
       setSafeManagerName("");
-      await loadData();
+      await loadData({ forceRefresh: true });
     } catch (err: any) {
       toast.error(err.message || "Erreur lors de la création du coffre.");
     } finally {
@@ -1233,7 +1258,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
 
         <div className="flex items-center gap-2 flex-wrap">
           <button
-            onClick={loadData}
+            onClick={refreshCashData}
             className="p-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition border border-slate-700"
             title="Rafraîchir les données en temps réel"
           >
@@ -1305,7 +1330,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
             </div>
           </div>
           <button
-            onClick={loadData}
+            onClick={refreshCashData}
             className="px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-200 rounded-lg text-xs font-semibold shrink-0 cursor-pointer"
           >
             Réessayer
@@ -2404,9 +2429,9 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
             <div className="space-y-6">
               <ApprovalQueueWidget
                 transfers={scopedTransfers}
-                currentUser={currentUser}
+                currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
                 assignedTillIds={actorAssignedTillIds}
-                onTransferUpdated={loadData}
+                onTransferUpdated={refreshCashData}
               />
 
               {/* TRANSFERS HISTORY */}
@@ -2551,8 +2576,8 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                 onClose={() => setSelectedTillForSession(null)}
                 till={selectedTillForSession}
                 currentSession={sessions.find((s) => s.id === selectedTillForSession.active_session_id)}
-                currentUser={{ ...currentUser, branch_id: actorBranchId || currentUser.branch_id }}
-                onSessionUpdated={loadData}
+                currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
+                onSessionUpdated={refreshCashData}
               />
             )}
 
@@ -2578,9 +2603,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               cashierContextLoading={cashierContextLoading}
               cashierContextError={cashierContextError}
               onRetryCashierContext={retryCashierContext}
-              onCashierTransactionSuccess={() => {
-                void loadData();
-              }}
+              onCashierTransactionSuccess={refreshCashData}
             />
           )}
 
@@ -2591,7 +2614,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               till={selectedTillForTransaction}
               currentSession={sessions.find((s) => s.id === selectedTillForTransaction.active_session_id)}
               currentUser={{ ...currentUser, branch_id: actorBranchId || currentUser.branch_id }}
-              onTransactionSuccess={loadData}
+              onTransactionSuccess={refreshCashData}
               initialTab="STATEMENT"
               statementOnly={true}
             />
@@ -2611,7 +2634,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               operatorName={currentUser.name}
               operatorRole={currentUser.role}
               operatorBranchId={actorBranchId}
-              onSuccess={loadData}
+              onSuccess={refreshCashData}
             />
           )}
 
@@ -2620,11 +2643,11 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               isOpen={isTransferDialogOpen}
               onClose={() => setIsTransferDialogOpen(false)}
               businessId={businessId}
-              branchId={actorBranchId}
+              branchId={effectiveActorBranchId}
               tills={scopedTills}
               safes={scopedSafes}
-              currentUser={{ ...currentUser, branch_id: actorBranchId || currentUser.branch_id }}
-              onTransferCreated={loadData}
+              currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
+              onTransferCreated={refreshCashData}
             />
           )}
 
@@ -3384,12 +3407,12 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                 setPreselectedSafeForFunding(null);
               }}
               businessId={businessId}
-              branchId={actorBranchId}
+              branchId={effectiveActorBranchId}
               safes={scopedSafes}
               tills={scopedTills}
               preselectedSafe={preselectedSafeForFunding}
-              currentUser={currentUser}
-              onFundSuccess={loadData}
+              currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
+              onFundSuccess={refreshCashData}
             />
           )}
         </>

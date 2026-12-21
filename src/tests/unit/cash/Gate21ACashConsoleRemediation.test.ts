@@ -1308,23 +1308,23 @@ describe("Gate 21A — Cash Console Remediation Comprehensive Suite", () => {
     const destTellerHtml = renderToStaticMarkup(
       React.createElement(ApprovalQueueWidget, {
         transfers: [pendingReceiptTransfer],
-        currentUser: { id: "uid_dest_teller", name: "Caissier Dest", role: "JUNIOR_TELLER" },
+        currentUser: { id: "uid_dest_teller", name: "Caissier Dest", role: "JUNIOR_TELLER", branch_id: BRANCH_A },
         assignedTillIds: ["till_dest_ui"],
         onTransferUpdated: () => {}
       })
     );
-    expect(destTellerHtml).toContain("Confirmer Réception");
-    expect(destTellerHtml).toContain("Signaler Refus");
+    expect(destTellerHtml).toContain("Confirmer la réception");
+    expect(destTellerHtml).toContain("Signaler un refus physique");
 
     const otherUserHtml = renderToStaticMarkup(
       React.createElement(ApprovalQueueWidget, {
         transfers: [pendingReceiptTransfer],
-        currentUser: { id: "uid_mgr", name: "Manager", role: "MANAGER" },
+        currentUser: { id: "uid_mgr", name: "Manager", role: "MANAGER", branch_id: BRANCH_A },
         assignedTillIds: [],
         onTransferUpdated: () => {}
       })
     );
-    expect(otherUserHtml).not.toContain("Confirmer Réception");
+    expect(otherUserHtml).not.toContain("Confirmer la réception");
     expect(otherUserHtml).toContain("En attente de confirmation physique par le caissier destinataire");
 
     const refusedTransfer: InternalTransfer = {
@@ -1337,7 +1337,7 @@ describe("Gate 21A — Cash Console Remediation Comprehensive Suite", () => {
     const supervisorHtml = renderToStaticMarkup(
       React.createElement(ApprovalQueueWidget, {
         transfers: [refusedTransfer],
-        currentUser: { id: "uid_mgr", name: "Manager", role: "MANAGER" },
+        currentUser: { id: "uid_mgr", name: "Manager", role: "MANAGER", branch_id: BRANCH_A },
         assignedTillIds: [],
         onTransferUpdated: () => {}
       })

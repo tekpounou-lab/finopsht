@@ -6,6 +6,9 @@ import { useIdentity } from "../modules/identity/IdentityContext";
 import { isSuperAdminEmail } from "../config/superadmin";
 import { IdentitySnapshot } from "../modules/identity/types";
 import { EnterpriseIdentityOrchestrator } from "../modules/identity/EnterpriseIdentityOrchestrator";
+import { CacheInvalidationService } from "../services/performance/CacheInvalidationService";
+import { CashManagementRepository } from "../repositories/CashManagementRepository";
+import { pwaManager } from "../pwa/pwaManager";
 
 export type FlowState =
   | "LOADING"
@@ -154,6 +157,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const logout = useCallback(async () => {
     console.log("[Auth] User initiated logout");
     EnterpriseIdentityOrchestrator.clearSessionCache();
+    CacheInvalidationService.sweepLocal(undefined, false);
+    CashManagementRepository.invalidateCashCache();
+    pwaManager.notifyLogout();
     await signOut(auth);
   }, []);
 

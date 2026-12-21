@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { BranchSafe, CashTill, CurrencyCode } from "../../types/cashManagement";
 import type { TransferUserContext } from "../../domains/cash/services/CashTransferEngine";
-import { auth } from "../../lib/firebase";
 import { normalizeRole, EXECUTIVE_RBAC_ROLES } from "../../domains/rbac/operationalProfilePolicy";
+import { safeFetchJson } from "../../utils/safeFetch";
 import {
   Vault,
   Building2,
@@ -48,6 +48,8 @@ export const FundSafeModal: React.FC<FundSafeModalProps> = ({
   const [fundingMode, setFundingMode] = useState<FundingMode>("BANK_WITHDRAWAL");
   const [amountStr, setAmountStr] = useState<string>("");
   const [bankAccountCode, setBankAccountCode] = useState<string>("1110");
+  const submittingRef = useRef(false);
+  const attemptKeyRef = useRef<string | null>(null);
   const [bankReference, setBankReference] = useState<string>("");
   const [sourceSafeId, setSourceSafeId] = useState<string>("");
   const [sourceTillId, setSourceTillId] = useState<string>("");
@@ -206,6 +208,8 @@ export const FundSafeModal: React.FC<FundSafeModalProps> = ({
       sourceName = srcTill?.name || "Caisse Guichet";
     }
 
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setIsSubmitting(true);
     setErrorMessage(null);
 
@@ -215,18 +219,17 @@ export const FundSafeModal: React.FC<FundSafeModalProps> = ({
         bankReference ? ` (Réf: ${bankReference})` : ""
       }`;
 
-    try {
-      const token = auth.currentUser ? await auth.currentUser.getIdToken() : "";
-      if (!token) {
-        throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
-      }
+    if (!attemptKeyRef.current) {
+      attemptKeyRef.current = `idemp_fund_${currentSafe.id}_${Date.now()}_${Math.random()
+        .toString(36)
+        .substring(2, 8)}`;
+    }
+    const idempotencyKey = attemptKeyRef.current;
 
-      const idempotencyKey = `idemp_fund_${currentSafe.id}_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-      const response = await fetch("/api/cash/transfers/internal/request", {
+    try {
+      await safeFetchJson("/api/cash/transfers/internal/request", {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`,
           "x-business-id": businessId,
           "Idempotency-Key": idempotencyKey
         },
@@ -248,11 +251,7 @@ export const FundSafeModal: React.FC<FundSafeModalProps> = ({
         })
       });
 
-      const resData = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(resData.message || resData.error || `Erreur serveur (${response.status})`);
-      }
-
+      attemptKeyRef.current = null;
       toast.info(
         `Demande d'alimentation de ${(amountCents / 100).toLocaleString()} ${safeCurrency} enregistrée (PENDING_APPROVAL) pour validation Maker-Checker.`
       );
@@ -260,9 +259,14 @@ export const FundSafeModal: React.FC<FundSafeModalProps> = ({
       onFundSuccess();
       onClose();
     } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        attemptKeyRef.current = null;
+      }
       console.error("[FundSafeModal] Error:", err);
-      setErrorMessage(err.message || "Erreur lors de la demande d'alimentation du coffre.");
+      setErrorMessage(err?.message || "Erreur lors de la demande d'alimentation du coffre.");
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };

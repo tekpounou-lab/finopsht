@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#020617" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>FINOPS — Connexion requise</title>
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at top, #0f172a 0%, #020617 65%);
+        color: #f1f5f9;
+        font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .card {
+        width: 100%;
+        max-width: 460px;
+        background: rgba(15, 23, 42, 0.92);
+        border: 1px solid rgba(51, 65, 85, 0.75);
+        border-radius: 20px;
+        padding: 32px 28px;
+        text-align: center;
+        box-shadow: 0 24px 60px rgba(2, 6, 23, 0.75);
+      }
+      .logo {
+        width: 56px;
+        height: 56px;
+        margin: 0 auto 20px;
+        border-radius: 16px;
+        background: linear-gradient(135deg, #22d3ee 0%, #0891b2 100%);
+        color: #020617;
+        font-weight: 900;
+        font-size: 28px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 10px 25px rgba(6, 182, 212, 0.25);
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 10px;
+        background: rgba(244, 63, 94, 0.12);
+        border: 1px solid rgba(244, 63, 94, 0.35);
+        color: #fda4af;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        margin-bottom: 16px;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #f43f5e;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 21px;
+        font-weight: 700;
+        color: #f8fafc;
+      }
+      p {
+        margin: 0 0 14px;
+        font-size: 14px;
+        line-height: 1.6;
+        color: #94a3b8;
+      }
+      .security-note {
+        margin: 18px 0 24px;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: rgba(2, 6, 23, 0.75);
+        border: 1px solid rgba(30, 41, 59, 0.9);
+        font-size: 12px;
+        line-height: 1.5;
+        color: #cbd5e1;
+        text-align: left;
+      }
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      button {
+        width: 100%;
+        padding: 12px 18px;
+        border-radius: 12px;
+        border: 1px solid rgba(34, 211, 238, 0.35);
+        background: linear-gradient(135deg, #06b6d4 0%, #0891b2 100%);
+        color: #020617;
+        font-size: 14px;
+        font-weight: 700;
+        cursor: pointer;
+        transition: opacity 0.15s ease;
+      }
+      button:hover {
+        opacity: 0.92;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      .status {
+        margin-top: 12px;
+        min-height: 18px;
+        font-size: 12px;
+        color: #94a3b8;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card" role="main" aria-live="polite">
+      <div class="logo" aria-hidden="true">F</div>
+      <div class="badge">
+        <span class="dot" aria-hidden="true"></span>
+        <span>Hors ligne</span>
+      </div>
+      <h1>Connexion Internet requise</h1>
+      <p>
+        FINOPS ne peut pas joindre le serveur pour le moment. Vérifiez votre réseau
+        puis réessayez pour reprendre votre session sur cette page.
+      </p>
+      <div class="security-note">
+        <strong>Protection FINOPS :</strong> aucune donnée financière, RH, salariale ou de
+        session utilisateur n'est exposée hors ligne. Toutes les validations exigent une
+        connexion réelle au serveur.
+      </div>
+      <div class="actions">
+        <button id="retry-btn" type="button">Réessayer</button>
+      </div>
+      <div id="status-msg" class="status"></div>
+    </main>
+    <script>
+      (function () {
+        var retryBtn = document.getElementById("retry-btn");
+        var statusMsg = document.getElementById("status-msg");
+
+        function tryReconnect() {
+          if (!retryBtn) return;
+          retryBtn.disabled = true;
+          if (statusMsg) statusMsg.textContent = "Vérification de la connexion au serveur...";
+
+          fetch("/manifest.webmanifest?ping=" + Date.now(), {
+            cache: "no-store",
+            credentials: "same-origin"
+          })
+            .then(function (res) {
+              if (res && res.ok) {
+                window.location.reload();
+              } else {
+                throw new Error("SERVER_UNAVAILABLE");
+              }
+            })
+            .catch(function () {
+              retryBtn.disabled = false;
+              if (statusMsg) {
+                statusMsg.textContent = "Toujours hors ligne. Réessayez lorsque votre connexion sera rétablie.";
+              }
+            });
+        }
+
+        if (retryBtn) {
+          retryBtn.addEventListener("click", tryReconnect);
+        }
+        window.addEventListener("online", tryReconnect);
+      })();
+    </script>
+  </body>
+</html>

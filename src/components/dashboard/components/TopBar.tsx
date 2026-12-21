@@ -10,6 +10,7 @@ import {
   Globe 
 } from "lucide-react";
 import { Business, Role } from "../../../types";
+import { PwaInstallButton } from "../../pwa/PwaInstallButton";
 
 interface TopBarProps {
   currentBusiness?: Business | null;
@@ -101,6 +102,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Right Tools & User Profile */}
       <div className="flex items-center gap-2 sm:gap-3">
+        <PwaInstallButton variant="topbar" />
+
         <button
           type="button"
           onClick={onOpenNotifications}
