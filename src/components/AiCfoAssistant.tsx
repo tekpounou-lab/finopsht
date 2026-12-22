@@ -51,6 +51,9 @@ interface CFOReport {
     estimated_monthly_profit: number;
     forecast_justification: string;
   };
+  degradedMode?: boolean;
+  source?: "GEMINI_AI" | "DETERMINISTIC_FALLBACK" | string;
+  modelUsed?: string;
 }
 
 export default function AiCfoAssistant({
@@ -69,6 +72,7 @@ export default function AiCfoAssistant({
   const [userInquiry, setUserInquiry] = useState<string>("");
   const [report, setReport] = useState<CFOReport | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   
   // Profitability selector
   const [profitabilityFocus, setProfitabilityFocus] = useState<'branch' | 'department' | 'employee'>('branch');
@@ -152,9 +156,19 @@ export default function AiCfoAssistant({
       en: "Back-Office CFO Synthesis"
     },
     indexLabel: {
-      fr: "Index : gemini-2.5-flash",
-      ht: "Modèl : gemini-2.5-flash",
-      en: "Engine: gemini-2.5-flash"
+      fr: "Moteur : Gemini AI",
+      ht: "Modèl : Gemini AI",
+      en: "Engine: Gemini AI"
+    },
+    degradedBadge: {
+      fr: "Analyse déterministe — mode dégradé",
+      ht: "Analiz detèminis — mòd degrade",
+      en: "Deterministic analysis — degraded mode"
+    },
+    degradedDetail: {
+      fr: "Le service IA externe est indisponible ou trop lent. Les métriques affichées proviennent exclusivement du moteur déterministe local.",
+      ht: "Sèvis IA a pa disponib oswa twò dousman. Chif yo soti nan motè detèminis lokal la sèlman.",
+      en: "External AI service is unavailable or slow. Metrics shown come exclusively from the local deterministic engine."
     },
     directivesTitle: {
       fr: "Directives du Comité de Direction HTG",
@@ -286,6 +300,7 @@ export default function AiCfoAssistant({
 
     setLoading(true);
     setReport(null);
+    setErrorMsg(null);
 
     try {
       // Optimization: Slice extremely large lists to prevent PayloadTooLargeError (100mb)
@@ -318,7 +333,12 @@ export default function AiCfoAssistant({
       setReport(data);
     } catch (error: any) {
       console.error("[AiCfoAssistant] Error:", error);
-      // Optional: show toast or error UI
+      setErrorMsg(
+        error?.message ||
+          (currentLang === "fr"
+            ? "Impossible de contacter le service d'analyse CFO."
+            : "Unable to reach the CFO analysis service.")
+      );
     } finally {
       setLoading(false);
     }
@@ -488,8 +508,36 @@ export default function AiCfoAssistant({
               </div>
             )}
 
-            {report && !loading && (
+            {errorMsg && !loading && (
+              <div className="bg-rose-500/10 border border-rose-500/30 rounded-2xl p-4 text-xs text-rose-300 flex items-center gap-2 font-mono" role="alert" data-testid="cfo-error-alert">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            {report && !loading && (() => {
+              const isDegraded =
+                report.degradedMode === true || report.source === "DETERMINISTIC_FALLBACK";
+              return (
               <div className="flex flex-col gap-4 animate-fade-in" id="ai-results">
+                {isDegraded && (
+                  <div
+                    className="bg-amber-500/10 border border-amber-500/30 rounded-2xl px-4 py-3 flex items-start gap-2.5 text-amber-200"
+                    role="status"
+                    data-testid="cfo-degraded-banner"
+                  >
+                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">
+                        {dict.degradedBadge[currentLang]}
+                      </span>
+                      <span className="text-[10px] text-amber-200/80 font-mono">
+                        {dict.degradedDetail[currentLang]}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* Score & quick details row */}
                 <div className="grid grid-cols-3 gap-3">
                   <div className="bg-slate-950 rounded-xl p-3 flex flex-col border border-white/5">
@@ -519,7 +567,15 @@ export default function AiCfoAssistant({
                   </div>
                   <div className="flex justify-between items-center mb-6 relative z-10">
                     <span className="text-[11px] uppercase font-black text-indigo-400 tracking-[0.2em]">{dict.synthesisTitle[currentLang]}</span>
-                    <span className="text-[9px] text-slate-500 font-black uppercase tracking-widest bg-slate-900 px-2 py-1 rounded-lg border border-white/5">{dict.indexLabel[currentLang]}</span>
+                    <span className={`text-[9px] font-black uppercase tracking-widest px-2 py-1 rounded-lg border ${
+                      isDegraded
+                        ? "text-amber-300 bg-amber-500/10 border-amber-500/30"
+                        : "text-slate-500 bg-slate-900 border-white/5"
+                    }`}>
+                      {isDegraded
+                        ? dict.degradedBadge[currentLang]
+                        : (report.modelUsed ? `Modèle : ${report.modelUsed}` : dict.indexLabel[currentLang])}
+                    </span>
                   </div>
                   <p className="text-xs text-slate-300 leading-loose relative z-10 font-medium">
                     {report.summary}
@@ -563,7 +619,8 @@ export default function AiCfoAssistant({
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       )}

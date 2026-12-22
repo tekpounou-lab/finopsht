@@ -94,6 +94,45 @@ const COLLECTION_PERMISSIONS: Record<string, { capability: string; allowedRoles:
 
 export class SubscriptionAccessControl {
   /**
+   * Pure, side-effect-free collection RBAC check used by React hooks before opening
+   * Firestore listeners. Mirrors COLLECTION_PERMISSIONS without emitting false
+   * ROLE_ESCALATION_BLOCKED audit events for roles intentionally lacking capability.
+   */
+  public static canSubscribeToCollection(
+    collectionPath: string,
+    userRole?: string | null
+  ): boolean {
+    const activeRole = userRole !== undefined ? userRole : PermissionService.getRole();
+    const effectiveRole = String(activeRole || "").trim().toUpperCase();
+    if (INVALID_ROLE_VALUES.has(effectiveRole)) {
+      return false;
+    }
+    if (effectiveRole === "SUPER_ADMIN") {
+      return true;
+    }
+
+    const primaryCollection = collectionPath.split("/")[0].split(":")[0];
+    const rule = COLLECTION_PERMISSIONS[primaryCollection];
+    if (!rule) {
+      return true;
+    }
+
+    const serviceRole = String(PermissionService.getRole() || "").trim().toUpperCase();
+    const hasCapability =
+      serviceRole === effectiveRole && PermissionService.can(rule.capability);
+    const isRoleAllowed = rule.allowedRoles.includes(effectiveRole);
+    const hasModuleAccess =
+      PermissionService.hasRoleModuleAccess(effectiveRole, primaryCollection) ||
+      (primaryCollection === "ledger_transactions" &&
+        (PermissionService.hasRoleModuleAccess(effectiveRole, "accounting") ||
+          PermissionService.hasRoleModuleAccess(effectiveRole, "ledger"))) ||
+      (primaryCollection === "payroll_records" &&
+        PermissionService.hasRoleModuleAccess(effectiveRole, "payroll"));
+
+    return hasCapability || isRoleAllowed || hasModuleAccess;
+  }
+
+  /**
    * Evaluates a typed, explicit subscription access context without guessing tenant IDs from composite keys.
    */
   public static evaluateSubscriptionWithContext(

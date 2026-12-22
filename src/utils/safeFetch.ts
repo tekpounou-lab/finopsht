@@ -77,7 +77,7 @@ function inferClientErrorCategory(
   if (upper === "FIRESTORE_QUOTA_EXCEEDED" || upper === "RESOURCE_EXHAUSTED" || status === 429) {
     return "RESOURCE_EXHAUSTED";
   }
-  if (upper === "NETWORK_UNAVAILABLE" || upper === "NETWORK_TIMEOUT") return "NETWORK_ERROR";
+  if (upper === "NETWORK_UNAVAILABLE" || upper === "NETWORK_TIMEOUT" || upper === "REQUEST_ABORTED") return "NETWORK_ERROR";
   if (status >= 400 && status < 500) return "BUSINESS_ERROR";
   return "HTTP_ERROR";
 }
@@ -119,25 +119,68 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
   } catch {}
 
   let response: Response;
+  const controller = new AbortController();
+  let timedOut = false;
+  let abortedByCaller = false;
+  const externalSignal = options?.signal;
+  const createAbortReason = (reasonCode: string): Error => {
+    try {
+      return new DOMException(reasonCode, "AbortError");
+    } catch {
+      const err = new Error(reasonCode);
+      err.name = "AbortError";
+      return err;
+    }
+  };
+  const onExternalAbort = () => {
+    abortedByCaller = true;
+    controller.abort(externalSignal?.reason || createAbortReason("REQUEST_ABORTED"));
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new SafeFetchError(`Requête annulée (${url})`, {
+        code: "REQUEST_ABORTED",
+        category: "NETWORK_ERROR"
+      });
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort(createAbortReason("REQUEST_TIMEOUT"));
+  }, 60000); // Increased to 60s for heavy analysis tasks
+
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000); // Increased to 60s for heavy analysis tasks
-    
     response = await fetch(url, {
       ...options,
       credentials: options?.credentials ?? "include",
       headers,
       signal: controller.signal
     });
-    
-    clearTimeout(timeoutId);
   } catch (netErr: any) {
     const errorMsg = netErr?.message || String(netErr);
+    const signalReasonText = String(controller.signal.reason?.message || controller.signal.reason || "");
+    const isTimeout =
+      timedOut ||
+      signalReasonText === "REQUEST_TIMEOUT" ||
+      errorMsg === "REQUEST_TIMEOUT";
+    const isCallerAbort =
+      !isTimeout && (abortedByCaller || netErr?.name === "AbortError");
+
     console.warn(`[safeFetchJson] Network connection issue for ${url}:`, errorMsg);
-    
-    if (netErr.name === "AbortError") {
+
+    if (isTimeout) {
       throw new SafeFetchError(`Erreur réseau (${url}) : Délai d'attente dépassé (Timeout)`, {
         code: "NETWORK_TIMEOUT",
+        category: "NETWORK_ERROR"
+      });
+    }
+
+    if (isCallerAbort) {
+      throw new SafeFetchError(`Requête annulée (${url})`, {
+        code: "REQUEST_ABORTED",
         category: "NETWORK_ERROR"
       });
     }
@@ -149,6 +192,11 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
         category: "NETWORK_ERROR"
       }
     );
+  } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   // Read rotated CSRF token from response headers if server issued a new one

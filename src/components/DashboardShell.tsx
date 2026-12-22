@@ -326,10 +326,15 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 const modDef = getSaasModuleDefinition(tabSaasModule);
                 const liveEnt = PermissionService.getEffectiveEntitlements();
                 const planLabel = liveEnt?.planName || PermissionService.getSubscriptionPlan();
+                const isSubscriptionOwner = currentRole === "OWNER";
                 const statusInfo =
                   liveEnt && !liveEnt.isEntitled
-                    ? `Votre abonnement est actuellement au statut ${liveEnt.status}.`
-                    : `Ce module n'est pas inclus dans votre forfait actuel (${planLabel}).`;
+                    ? isSubscriptionOwner
+                      ? `L'abonnement de votre entreprise est actuellement au statut ${liveEnt.status}. Renouvelez ou régularisez le forfait de l'entreprise pour restaurer l'accès à ce module.`
+                      : `L'abonnement de votre entreprise est actuellement au statut ${liveEnt.status}. Contactez le propriétaire (OWNER) de votre entreprise pour rétablir l'accès. Aucun abonnement individuel n'est requis.`
+                    : isSubscriptionOwner
+                      ? `Ce module n'est pas inclus dans le forfait actuel de votre entreprise (${planLabel}). Mettez à niveau le forfait de l'entreprise pour l'activer.`
+                      : `Ce module n'est pas inclus dans le forfait actuel de votre entreprise (${planLabel}). Contactez le propriétaire (OWNER) de votre entreprise pour l'activer. Aucun abonnement individuel n'est requis.`;
                 return (
                   <div className="max-w-xl mx-auto my-12 p-8 bg-slate-900/70 border border-amber-500/30 rounded-2xl text-center space-y-4">
                     <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
@@ -339,16 +344,16 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                       Module Verrouillé — {modDef?.label || tabSaasModule}
                     </h2>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      {statusInfo} Passez à un forfait supérieur ou contactez votre administrateur commercial pour activer ce module.
+                      {statusInfo}
                     </p>
-                    {(currentRole === "OWNER" || currentRole === "ADMIN") && (
+                    {isSubscriptionOwner && (
                       <button
                         type="button"
                         onClick={() => setActiveTab("settings")}
                         className="inline-flex items-center gap-2 px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-xl transition cursor-pointer"
                       >
                         <Sparkles className="w-4 h-4" />
-                        Gérer mon abonnement & modules
+                        Gérer l'abonnement de l'entreprise
                       </button>
                     )}
                   </div>

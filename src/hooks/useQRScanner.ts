@@ -1,4 +1,27 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
+
+const UNCERTAIN_ATTENDANCE_ERROR_CODES = new Set([
+  "NETWORK_TIMEOUT",
+  "NETWORK_UNAVAILABLE",
+  "REQUEST_ABORTED",
+  "PREVIEW_PROXY_503",
+]);
+
+/**
+ * Determines whether an attendance request failure leaves the server outcome uncertain.
+ * When uncertain (timeout, abort, network drop, 408/429/5xx), the caller MUST keep and
+ * reuse the exact same idempotencyKey on retry so the server replays instead of duplicating.
+ */
+export function isUncertainAttendanceError(err: any): boolean {
+  const code = String(err?.code || "").toUpperCase();
+  if (UNCERTAIN_ATTENDANCE_ERROR_CODES.has(code)) return true;
+  const status = typeof err?.status === "number" ? err.status : undefined;
+  if (status === undefined) {
+    // Plain network errors (e.g. TypeError: Failed to fetch) have no HTTP status
+    return true;
+  }
+  return status === 408 || status === 429 || status >= 500;
+}
 import { Employee, AttendanceRecord, ERPEvent, ForensicLog, EmployeeBadge } from "../types";
 import { queueAttendanceLog } from "../lib/offlineSync";
 import { calculateAttendanceVariance, formatAttendanceVariance, getDeviceLocalDate, getDeviceLocalTime, getDeviceMetadata, normalizeDateStr, findEmployeeByQrPayload, findAttendanceRecordForEmployee } from "../lib/attendanceSSOT";
@@ -49,6 +72,8 @@ export function useQRScanner({
   });
   const [recentScans, setRecentScans] = useState<{ id: string; name: string; time: string; status: "IN" | "OUT" | "ERROR" }[]>([]);
   const [isMuted, setIsMuted] = useState(false);
+  // Retains idempotency keys per in-flight/uncertain attempt so retries after timeouts cannot double-write
+  const pendingIdempotencyKeysRef = useRef<Map<string, string>>(new Map());
 
   // Helper to generate system IP simulation
   const getLocalIP = () => "192.168.1." + Math.floor(Math.random() * 254 + 1);
@@ -369,11 +394,17 @@ export function useQRScanner({
             });
           } else {
             // SSOT Online Check-In via AttendanceRepository (server clock authoritative)
+            const canonicalBizId = authDecision.canonicalBusinessId || emp.business_id;
+            const attemptKeyScope = `IN:${canonicalBizId}:${emp.id}:${dateStr}`;
+            let scanIdempotencyKey = pendingIdempotencyKeysRef.current.get(attemptKeyScope);
+            if (!scanIdempotencyKey) {
+              scanIdempotencyKey = `qr_in_${emp.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+              pendingIdempotencyKeysRef.current.set(attemptKeyScope, scanIdempotencyKey);
+            }
             try {
-              const scanIdempotencyKey = `qr_in_${emp.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
               const session = await AttendanceRepository.checkIn({
                 employeeId: emp.id,
-                businessId: authDecision.canonicalBusinessId || emp.business_id,
+                businessId: canonicalBizId,
                 branchId: emp.branchId || "BRANCH_DEFAULT",
                 method: "QR",
                 deviceId: devMeta.deviceId,
@@ -386,6 +417,7 @@ export function useQRScanner({
                 badgePayload: payloadToProcess,
                 idempotencyKey: scanIdempotencyKey
               });
+              pendingIdempotencyKeysRef.current.delete(attemptKeyScope);
 
               const resolvedDate = session.date || dateStr;
               const resolvedCheckIn = session.checkIn || timeStr;
@@ -436,6 +468,9 @@ export function useQRScanner({
                     : `ENTRY VALIDATED ✓ Welcome, ${emp.name}. Arrived at ${timeStr}.`,
               });
             } catch (err: any) {
+              if (!isUncertainAttendanceError(err)) {
+                pendingIdempotencyKeysRef.current.delete(attemptKeyScope);
+              }
               playBeep("error");
               setScannerFeedback({
                 status: "error",
@@ -550,12 +585,18 @@ export function useQRScanner({
             });
           } else {
             // SSOT Online Check-Out via AttendanceRepository (server clock authoritative)
+            const canonicalBizIdOut = authDecision.canonicalBusinessId || emp.business_id;
+            const attemptKeyScopeOut = `OUT:${canonicalBizIdOut}:${emp.id}:${record.id}`;
+            let scanIdempotencyKeyOut = pendingIdempotencyKeysRef.current.get(attemptKeyScopeOut);
+            if (!scanIdempotencyKeyOut) {
+              scanIdempotencyKeyOut = `qr_out_${emp.id}_${record.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+              pendingIdempotencyKeysRef.current.set(attemptKeyScopeOut, scanIdempotencyKeyOut);
+            }
             try {
-              const scanIdempotencyKey = `qr_out_${emp.id}_${record.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
               const session = await AttendanceRepository.checkOut({
                 sessionId: record.id,
                 employeeId: emp.id,
-                businessId: authDecision.canonicalBusinessId || emp.business_id,
+                businessId: canonicalBizIdOut,
                 method: "QR",
                 actor: repoActorPayload,
                 deviceId: devMeta.deviceId,
@@ -564,8 +605,9 @@ export function useQRScanner({
                 badgeId: scannedBadgeId || activeBadge?.id,
                 qrSignature: signature || undefined,
                 badgePayload: payloadToProcess,
-                idempotencyKey: scanIdempotencyKey
+                idempotencyKey: scanIdempotencyKeyOut
               });
+              pendingIdempotencyKeysRef.current.delete(attemptKeyScopeOut);
 
               const updated = [...attendanceRecords];
               const item = { ...updated[targetIdx] };
@@ -615,6 +657,9 @@ export function useQRScanner({
                     : `EXIT LOGGED ✓ Goodbye, ${emp.name}. (${item.realHours}h, Variance: ${formattedVarianceStr})`,
               });
             } catch (err: any) {
+              if (!isUncertainAttendanceError(err)) {
+                pendingIdempotencyKeysRef.current.delete(attemptKeyScopeOut);
+              }
               playBeep("error");
               setScannerFeedback({
                 status: "error",

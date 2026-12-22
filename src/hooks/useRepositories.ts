@@ -31,6 +31,7 @@ import {
   Department 
 } from "../types";
 import { tenantQuery, realtimeManager } from "../services/firestore/realtimeManager";
+import { SubscriptionAccessControl } from "../services/security/SubscriptionAccessControl";
 import { InvoiceRepository } from "../repositories/crm/InvoiceRepository";
 import type { Invoice } from "../types/crm";
 import { logger } from "../services/observability/Logger";
@@ -84,35 +85,46 @@ function canReadAllHrPayrollInTenant(role?: string): boolean {
 
 export function useEmployees(business_id: string | undefined) {
   const { identity } = useIdentity();
-  const canReadAll = canReadAllEmployeesInTenant(identity?.role);
+  const role = identity?.role;
+  const canSubscribeEmployees = Boolean(
+    business_id &&
+      role &&
+      SubscriptionAccessControl.canSubscribeToCollection("employees", role)
+  );
+  const canReadAll = canReadAllEmployeesInTenant(role);
   const selfUid = identity?.user_uid;
   const filters = useMemo<QueryFilter[]>(() => {
-    if (!business_id) return [];
+    if (!business_id || !canSubscribeEmployees) return [];
     const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
     if (!canReadAll && selfUid) {
       arr.push({ field: "firebase_uid", operator: "==", value: selfUid });
     }
     return arr;
-  }, [business_id, canReadAll, selfUid]);
+  }, [business_id, canSubscribeEmployees, canReadAll, selfUid]);
 
   const { data } = useRealtimeSubscription<Employee>(
     "employees",
     filters,
     {
-      enabled: Boolean(business_id && (canReadAll || selfUid)),
+      enabled: canSubscribeEmployees && Boolean(canReadAll || selfUid),
       businessId: business_id,
       limitCount: canReadAll ? 500 : 10,
-      deps: [identity?.role, selfUid]
+      deps: [role, selfUid]
     }
   );
 
   return useMemo(() => {
-    if (data && data.length > 0) return data;
-    if (!canReadAll && identity?.employee && (!business_id || identity.employee.business_id === business_id)) {
+    if (canSubscribeEmployees && data && data.length > 0) return data;
+    if (
+      !canReadAll &&
+      identity?.employee &&
+      business_id &&
+      identity.employee.business_id === business_id
+    ) {
       return [identity.employee as Employee];
     }
-    return data;
-  }, [data, canReadAll, identity?.employee, business_id]);
+    return canSubscribeEmployees ? data : [];
+  }, [data, canSubscribeEmployees, canReadAll, identity?.employee, business_id]);
 }
 
 export { useLedgerTransactions } from "./useLedgerTransactions";
@@ -643,21 +655,49 @@ export function useBranchDepartmentLinks(business_id: string | undefined) {
 }
 
 export function useBranches(business_id: string | undefined) {
+  const { identity } = useIdentity();
+  const role = identity?.role;
+  const canSubscribeBranches = Boolean(
+    business_id &&
+      role &&
+      SubscriptionAccessControl.canSubscribeToCollection("branches", role)
+  );
   const { data } = useRealtimeSubscription<Branch>(
     "branches",
-    business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id, limitCount: 100 }
+    canSubscribeBranches && business_id
+      ? [{ field: "business_id", operator: "==", value: business_id }]
+      : [],
+    {
+      enabled: canSubscribeBranches,
+      businessId: business_id,
+      limitCount: 100,
+      deps: [role],
+    }
   );
-  return data;
+  return canSubscribeBranches ? data : [];
 }
 
 export function useDepartments(business_id: string | undefined) {
+  const { identity } = useIdentity();
+  const role = identity?.role;
+  const canSubscribeDepartments = Boolean(
+    business_id &&
+      role &&
+      SubscriptionAccessControl.canSubscribeToCollection("departments", role)
+  );
   const { data } = useRealtimeSubscription<Department>(
     "departments",
-    business_id ? [{ field: "business_id", operator: "==", value: business_id }] : [],
-    { enabled: Boolean(business_id), businessId: business_id, limitCount: 200 }
+    canSubscribeDepartments && business_id
+      ? [{ field: "business_id", operator: "==", value: business_id }]
+      : [],
+    {
+      enabled: canSubscribeDepartments,
+      businessId: business_id,
+      limitCount: 200,
+      deps: [role],
+    }
   );
-  return data;
+  return canSubscribeDepartments ? data : [];
 }
 
 export function useInvoices(business_id: string | undefined) {
