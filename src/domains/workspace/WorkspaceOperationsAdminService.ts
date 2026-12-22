@@ -1371,7 +1371,10 @@ export class WorkspaceOperationsAdminService {
             ? {
                 commission_rate_applied: commissionMeta.effectiveRate,
                 commission_amount: commissionMeta.commissionAmount,
-                commission_plan_id: commissionMeta.planIdApplied
+                ...(typeof commissionMeta.planIdApplied === "string" &&
+                commissionMeta.planIdApplied.trim()
+                  ? { commission_plan_id: commissionMeta.planIdApplied.trim() }
+                  : {})
               }
             : {}),
           metadata: {
