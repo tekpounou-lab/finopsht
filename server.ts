@@ -886,13 +886,13 @@ export async function createApp() {
   app.use("/api/approvals", approvalRouter);
 
   // API endpoints: Phase 3 Transfer Intake & Payout Gateway & Forensic Verification
-  app.use("/api/cash/transfers", transferRouter);
+  app.use("/api/cash/transfers", authenticateToken, requireModuleEntitlement("cashManagement"), transferRouter);
   app.use("/api/transfers", transferRouter);
   app.use("/api/audit", transferRouter);
   app.use("/api/attendance", attendanceRouter);
 
   // API endpoint: Phase D2 — Controlled Server-Side Auto-Provisioning of Tills & Safes (Firebase Admin SDK)
-  app.post("/api/cash/tills/auto-provision", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/tills/auto-provision", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.user) {
         return res.status(401).json({
@@ -1169,7 +1169,7 @@ export async function createApp() {
   };
 
   // P0-2.3: Backend-owned Cash Till Upsert
-  app.post("/api/cash/tills", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/tills", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.upsertTill({
         adminDb: getAdminFirestore(),
@@ -1190,7 +1190,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Cash Till Assignment
-  app.post("/api/cash/tills/:tillId/assign", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/tills/:tillId/assign", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.assignTillTeller({
         adminDb: getAdminFirestore(),
@@ -1212,7 +1212,7 @@ export async function createApp() {
   });
 
   // V2: Authoritative Server-Side Till Balance (GL + pending_reserved + available_balance)
-  app.get("/api/cash/tills/:tillId/balance", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/cash/tills/:tillId/balance", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId =
         typeof req.query.businessId === "string"
@@ -1238,7 +1238,7 @@ export async function createApp() {
   });
 
   // V2: Authoritative Server-Side Till Statement (paginated >1,000 rows, independent display filter, Haiti timezone)
-  app.get("/api/cash/tills/:tillId/statement", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/cash/tills/:tillId/statement", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId =
         typeof req.query.businessId === "string"
@@ -1283,7 +1283,7 @@ export async function createApp() {
   });
 
   // Unified Operational Cashier Context (server-verified till, session, role/profile, allowed catalog & accounting preview)
-  app.get("/api/cash/tills/:tillId/operational-context", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/cash/tills/:tillId/operational-context", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId =
         typeof req.query.businessId === "string"
@@ -1317,7 +1317,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Branch Safe Upsert
-  app.post("/api/cash/safes", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/safes", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.upsertSafe({
         adminDb: getAdminFirestore(),
@@ -1338,7 +1338,7 @@ export async function createApp() {
   });
 
   // P0-2.7: Backend-owned Cash Settlement Upsert
-  app.post("/api/cash/settlements", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/settlements", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.saveSettlement({
         adminDb: getAdminFirestore(),
@@ -1359,7 +1359,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Till Session Opening
-  app.post("/api/cash/sessions/open", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/sessions/open", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.openTillSession({
         adminDb: getAdminFirestore(),
@@ -1380,7 +1380,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Teller Cash Operation (WP-B16)
-  app.post("/api/cash/teller-transactions", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/teller-transactions", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.postTellerCashOperation({
         adminDb: getAdminFirestore(),
@@ -1408,7 +1408,7 @@ export async function createApp() {
   });
 
   // API endpoint: Transactional Server-Side Till Session Closure (Phase D3 / D3.1)
-  app.post("/api/cash/sessions/close", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/sessions/close", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     const body = req.body || {};
     let resolvedBusinessId: string | null = null;
     try {
@@ -1639,7 +1639,7 @@ export async function createApp() {
   });
 
   // API endpoint: Transactional Server-Side Till Session Reopen (Phase D3 / D3.1)
-  app.post("/api/cash/sessions/reopen", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/sessions/reopen", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     const body = req.body || {};
     let resolvedBusinessId: string | null = null;
     try {

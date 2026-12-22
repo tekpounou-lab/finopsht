@@ -51,7 +51,8 @@ function mapFinopsExceptionStatus(code: string): number {
     code === "FORBIDDEN_EMPLOYEE_CASH_ACCESS" ||
     code === "BRANCH_ISOLATION_VIOLATION" ||
     code === "MISSING_BRANCH_SCOPE" ||
-    code === "NOT_DESTINATION_TELLER"
+    code === "NOT_DESTINATION_TELLER" ||
+    code === "NOT_DESTINATION_RECEIVER"
   ) {
     return 403;
   }
@@ -69,13 +70,18 @@ function mapFinopsExceptionStatus(code: string): number {
     code === "TRANSFER_ALREADY_FINALIZED" ||
     code === "RECEIPT_ALREADY_CONFIRMED" ||
     code === "RECEIPT_ALREADY_FINALIZED" ||
-    code === "INVALID_RECEIPT_STATUS"
+    code === "INVALID_RECEIPT_STATUS" ||
+    code === "USE_DESTINATION_DECISION_ENDPOINT" ||
+    code === "TRANSFER_EXPIRED" ||
+    code === "INVALID_TRANSFER_STATE"
   ) {
     return 409;
   }
   if (
     code === "INSUFFICIENT_FUNDS" ||
+    code === "INSUFFICIENT_AVAILABLE_BALANCE" ||
     code === "SESSION_NOT_ACTIVE" ||
+    code === "SAFE_NOT_ACTIVE" ||
     code === "BRANCH_MISMATCH" ||
     code === "CURRENCY_MISMATCH" ||
     code === "RECEIPT_NOT_APPLICABLE"
@@ -589,7 +595,10 @@ transferRouter.post("/internal/request", authenticateToken, async (req: Authenti
 
     return res.status(201).json({
       success: true,
-      message: "Demande de transfert interne enregistrée avec succès.",
+      message:
+        result.status === "PENDING_RECEIPT"
+          ? "Demande de transfert créée en attente d'acceptation explicite du destinataire. La balance destination reste inchangée jusqu'à acceptation."
+          : "Demande de transfert interne enregistrée avec succès.",
       transfer: result,
       transferId: result.id,
       status: result.status
@@ -1142,3 +1151,190 @@ transferRouter.post(
     }
   }
 );
+
+// Endpoint 11: Gate 23 — Authorized Destination Receiver Acceptance (All 4 directions)
+// Debits source once, credits destination once, posts 1 balanced GL entry atomically.
+transferRouter.post(
+  "/internal/:transferId/accept",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const transferId = req.params.transferId;
+      if (!transferId || !transferId.trim()) {
+        return res.status(400).json({
+          error: "INVALID_TRANSFER_ID",
+          message: "L'identifiant du transfert est obligatoire."
+        });
+      }
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
+        adminDb: getAdminFirestore(),
+        uid: req.user.uid,
+        email: req.user.email,
+        businessId,
+        actorBranchId: req.user.branch_id,
+        requireBranchScope: isBranchScopedTellerRole(normalizedRole),
+        actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+        isSuperAdmin: req.user.isSuperAdmin,
+        claimedRole: req.body?.receiverRole ?? req.body?.approverRole,
+        claimedProfile: req.body?.operational_profile ?? req.body?.operationalProfile,
+        capability: "cash"
+      });
+
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: verifiedActor.branchId || req.user.branch_id
+      };
+
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string) ||
+        (req.headers["x-idempotency-key"] as string) ||
+        req.body?.idempotencyKey ||
+        undefined;
+
+      const result = await ServerInternalTransferEngine.acceptIncomingTransfer(
+        transferId.trim(),
+        {
+          businessId,
+          notes: typeof req.body?.notes === "string" ? req.body.notes : undefined,
+          idempotencyKey
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Transfert accepté avec succès. La source a été débitée et la destination créditée de manière atomique.",
+        transfer: result,
+        transferId: result.id,
+        status: result.status
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] Accept Incoming Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors de l'acceptation du transfert entrant."
+      });
+    }
+  }
+);
+
+// Endpoint 12: Gate 23 — Authorized Destination Receiver Rejection (All 4 directions)
+// Releases source reservation with zero balance or GL changes; preserves transfer history permanently.
+transferRouter.post(
+  "/internal/:transferId/reject-incoming",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const transferId = req.params.transferId;
+      if (!transferId || !transferId.trim()) {
+        return res.status(400).json({
+          error: "INVALID_TRANSFER_ID",
+          message: "L'identifiant du transfert est obligatoire."
+        });
+      }
+
+      const rejectionReason = req.body?.rejectionReason ?? req.body?.reason ?? "";
+      if (typeof rejectionReason !== "string" || rejectionReason.trim().length < 5) {
+        return res.status(400).json({
+          error: "REJECTION_REASON_REQUIRED",
+          message: "Un motif de rejet d'au moins 5 caractères est obligatoire pour refuser un transfert entrant."
+        });
+      }
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      const verifiedActor = await verifyServerEmployeeOperationalProfile({
+        adminDb: getAdminFirestore(),
+        uid: req.user.uid,
+        email: req.user.email,
+        businessId,
+        actorBranchId: req.user.branch_id,
+        requireBranchScope: isBranchScopedTellerRole(normalizedRole),
+        actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+        isSuperAdmin: req.user.isSuperAdmin,
+        claimedRole: req.body?.receiverRole ?? req.body?.approverRole,
+        claimedProfile: req.body?.operational_profile ?? req.body?.operationalProfile,
+        capability: "cash"
+      });
+
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: req.user.isSuperAdmin ? "SUPER_ADMIN" : verifiedActor.role,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: verifiedActor.branchId || req.user.branch_id
+      };
+
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string) ||
+        (req.headers["x-idempotency-key"] as string) ||
+        req.body?.idempotencyKey ||
+        undefined;
+
+      const result = await ServerInternalTransferEngine.rejectIncomingTransfer(
+        transferId.trim(),
+        {
+          businessId,
+          rejectionReason: rejectionReason.trim(),
+          idempotencyKey
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Transfert entrant rejeté. La destination n'a subi aucune modification et les fonds réservés à la source ont été libérés.",
+        transfer: result,
+        transferId: result.id,
+        status: result.status
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] Reject Incoming Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors du rejet du transfert entrant."
+      });
+    }
+  }
+);
+

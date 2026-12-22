@@ -272,6 +272,7 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
           amountCents,
           currency,
           reason: description.trim() || "Transfert interne de fonds",
+          requireDestinationAcceptance: true,
           idempotencyKey
         })
       });
@@ -505,7 +506,7 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
           </div>
 
           <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg text-[11px] text-amber-400">
-            <strong>Règle Maker-Checker :</strong> Ce virement restera en attente d'approbation. Vous ne pourrez pas le valider vous-même.
+            <strong>Validation Destinataire (Séparation des tâches) :</strong> Les fonds seront réservés à la source mais la balance destinataire ne changera qu'après acceptation explicite par le responsable autorisé de la destination.
           </div>
 
           <div className="pt-4 flex justify-end gap-3 border-t border-slate-800">
@@ -521,7 +522,7 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
               disabled={isSubmitting || !canInitiateTransfer || (isBranchScopedTeller && !actorBranchId)}
               className="px-4 py-2 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white transition shadow-lg shadow-blue-600/20"
             >
-              Soumettre pour Approbation
+              Envoyer pour Acceptation
             </button>
           </div>
         </form>

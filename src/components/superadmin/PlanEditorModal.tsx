@@ -1034,7 +1034,7 @@ export default function PlanEditorModal({
                   </div>
                 </div>
 
-                {/* Modules Matrix (Canonical 11 Modules) */}
+                {/* Modules Matrix (Canonical SaaS Modules) */}
                 <div>
                   <div className="flex flex-wrap justify-between items-center gap-2 mb-2.5">
                     <h4 className="text-xs font-bold font-mono text-slate-200">

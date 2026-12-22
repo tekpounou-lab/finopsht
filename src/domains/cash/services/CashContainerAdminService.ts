@@ -1245,7 +1245,7 @@ export class CashContainerAdminService {
             const tr = typeof d.data === "function" ? d.data() : d.data;
             if (!tr) continue;
             const st = String(tr.status || "").toUpperCase();
-            if (st !== "PENDING_APPROVAL" && st !== "PENDING") continue;
+            if (st !== "PENDING_APPROVAL" && st !== "PENDING" && st !== "PENDING_RECEIPT") continue;
             const isOutSrc =
               (!tr.source_type || String(tr.source_type).toUpperCase() === "TILL") &&
               tr.source_id === till.id;
@@ -1865,7 +1865,7 @@ export class CashContainerAdminService {
               if (tr.source_type && String(tr.source_type).toUpperCase() !== "TILL") continue;
               if (String(tr.currency || "").toUpperCase() !== String(till.currency || "").toUpperCase()) continue;
               const st = String(tr.status || "").toUpperCase();
-              if (st === "PENDING_APPROVAL" || st === "PENDING") {
+              if (st === "PENDING_APPROVAL" || st === "PENDING" || st === "PENDING_RECEIPT") {
                 pendingReservedCents += Math.round(Number(tr.amount_cents || 0));
               }
             }
@@ -2750,7 +2750,7 @@ export class CashContainerAdminService {
 
       // Collect blocking pending operations matching evaluateTillClosure rules
       const pendingBlockingReasons: string[] = [];
-      const terminalTrfStatuses = new Set(["EXECUTED", "REJECTED", "CANCELLED"]);
+      const terminalTrfStatuses = new Set(["EXECUTED", "ACCEPTED", "REJECTED", "CANCELLED", "FAILED", "EXPIRED"]);
       for (const trf of transfers) {
         if (!trf) continue;
         const isTillSrc =
@@ -2764,8 +2764,9 @@ export class CashContainerAdminService {
         const st = String(trf.status || "").trim().toUpperCase();
         if (!terminalTrfStatuses.has(st)) {
           const dir = isTillSrc ? "sortant" : "entrant";
+          const ref = (trf as any).reference || trf.id;
           pendingBlockingReasons.push(
-            `Transfert interne ${dir} [${trf.id}] de ${((trf.amount_cents || 0) / 100).toLocaleString("fr-FR", {
+            `Transfert interne ${dir} [${ref}] de ${((trf.amount_cents || 0) / 100).toLocaleString("fr-FR", {
               minimumFractionDigits: 2,
               maximumFractionDigits: 2
             })} ${trf.currency || summary.currency} en attente (${trf.status}).`

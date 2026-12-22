@@ -712,6 +712,8 @@ class PermissionServiceClass {
         nextFeatures[k.toLowerCase()] = v;
       }
       nextFeatures.ledger = Boolean(entitlements.modules.accounting);
+      nextFeatures.cash_management = Boolean(entitlements.modules.cashManagement);
+      nextFeatures.cash = Boolean(entitlements.modules.cashManagement);
       nextFeatures.aicfo = Boolean(entitlements.modules.aiCfo);
       nextFeatures.ai_cfo = Boolean(entitlements.modules.aiCfo);
       nextFeatures.multi_branch = Boolean(entitlements.modules.multiBranch);
@@ -744,6 +746,7 @@ class PermissionServiceClass {
       candidates.push(canonical, canonical.toLowerCase());
       if (canonical === "aiCfo") candidates.push("aiCfo", "aicfo", "ai_cfo");
       if (canonical === "accounting") candidates.push("accounting", "ledger");
+      if (canonical === "cashManagement") candidates.push("cashManagement", "cash_management", "cash", "tills", "safes");
       if (canonical === "multiBranch") candidates.push("multiBranch", "multi_branch", "multibranch");
       if (canonical === "commissionEngine") candidates.push("commissionEngine", "commission_engine", "crm", "pos");
       if (canonical === "auditVault") candidates.push("auditVault", "audit_vault", "forensic_hash_verifier");

@@ -417,6 +417,22 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     return ids;
   }, [scopedTills, isAssignedTellerForTill]);
 
+  const actorManagedSafeIds = useMemo(() => {
+    const ids = new Set<string>();
+    const currentUid = String(currentUser?.id || "").trim();
+    for (const safe of scopedSafes) {
+      const managerId = String(safe.manager_id || "").trim();
+      if (!managerId) continue;
+      if (
+        (currentUid && managerId === currentUid) ||
+        actorLinkedEmployeeIds.ids.has(managerId)
+      ) {
+        ids.add(safe.id);
+      }
+    }
+    return ids;
+  }, [scopedSafes, currentUser?.id, actorLinkedEmployeeIds.ids]);
+
   const scopedTransfers = useMemo(() => {
     return filterVisibleTransfersForCashActor({
       transfers,
@@ -1979,7 +1995,9 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                                     (!tr.source_type || tr.source_type === "TILL") &&
                                     tr.source_id === till.id &&
                                     tr.currency === till.currency &&
-                                    (tr.status === "PENDING_APPROVAL" || (tr.status as string) === "PENDING")
+                                    (tr.status === "PENDING_APPROVAL" ||
+                                      tr.status === "PENDING_RECEIPT" ||
+                                      (tr.status as string) === "PENDING")
                                 );
                                 const pendingReservedCents = pendingOutgoingTransfers.reduce(
                                   (sum, tr) => sum + Math.round(Number(tr.amount_cents || 0)),
@@ -2472,6 +2490,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                 transfers={scopedTransfers}
                 currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
                 assignedTillIds={actorAssignedTillIds}
+                managedSafeIds={actorManagedSafeIds}
                 onTransferUpdated={refreshCashData}
               />
 
@@ -2552,20 +2571,33 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                             </span>
                             <span
                               className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
-                                t.status === "EXECUTED"
+                                t.status === "EXECUTED" || t.status === "ACCEPTED"
                                   ? "bg-emerald-500/10 text-emerald-400"
-                                  : t.status === "REJECTED"
+                                  : t.status === "REJECTED" || t.status === "FAILED"
                                   ? "bg-red-500/10 text-red-400"
+                                  : t.status === "EXPIRED"
+                                  ? "bg-slate-700/60 text-slate-300"
                                   : "bg-amber-500/10 text-amber-400"
                               }`}
                             >
-                              {t.status}
+                              {t.status === "PENDING_RECEIPT"
+                                ? "En attente de réception"
+                                : t.status === "ACCEPTED"
+                                ? "Accepté"
+                                : t.status === "REJECTED"
+                                ? "Rejeté"
+                                : t.status === "EXPIRED"
+                                ? "Expiré"
+                                : t.status === "FAILED"
+                                ? "Échoué"
+                                : t.status}
                             </span>
                           </div>
 
                           <div className="flex items-center justify-between text-[11px]">
                             <span className="text-slate-400 font-mono">
                               {(t.amount_cents / 100).toLocaleString()} {t.currency}
+                              {t.reference ? ` • ${t.reference}` : ""}
                             </span>
                             <span className="text-slate-500 text-[10px]">
                               {new Date(t.created_at).toLocaleDateString()}
@@ -2617,6 +2649,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                             transfer={t}
                             currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
                             assignedTillIds={actorAssignedTillIds}
+                            managedSafeIds={actorManagedSafeIds}
                             onTransferUpdated={refreshCashData}
                           />
                         </div>

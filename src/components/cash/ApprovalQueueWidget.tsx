@@ -22,6 +22,7 @@ interface ApprovalQueueWidgetProps {
   transfers: InternalTransfer[];
   currentUser: TransferUserContext;
   assignedTillIds?: string[] | Set<string>;
+  managedSafeIds?: string[] | Set<string>;
   onTransferUpdated: () => void;
 }
 
@@ -30,6 +31,12 @@ export type TransferApprovalBlockReason =
   | "FORBIDDEN_ROLE"
   | "BRANCH_SCOPE"
   | "OWNER_SAFE_POLICY";
+
+export type IncomingTransferDecisionBlockReason =
+  | "SELF_INITIATOR"
+  | "FORBIDDEN_ROLE"
+  | "BRANCH_SCOPE"
+  | "NOT_DESTINATION_RECEIVER";
 
 function normalizePermissionAlias(rawRole: unknown): string {
   const role = normalizeRole(rawRole);
@@ -116,6 +123,118 @@ export function canActorApproveTransferInScope(params: {
   return { allowed: true, normalizedActorRole };
 }
 
+const TELLER_ROLES_UI = new Set<string>([
+  "JUNIOR_TELLER",
+  "SENIOR_TELLER",
+  "TELLER",
+  "HEAD_TELLER",
+  "MASTER_HEAD_TELLER"
+]);
+
+/**
+ * Pure per-transfer Gate 23 authorization check mirroring
+ * ServerInternalTransferEngine.verifyDestinationReceiverAuthorization.
+ * - Anti-self-acceptance / anti-self-rejection strictly enforced (even for OWNER).
+ * - TILL destination: assigned teller (or supervisor fallback only when till is unassigned, never HEAD_TELLER/MASTER_HEAD_TELLER).
+ * - SAFE destination: assigned manager_id or OWNER/ADMIN/SUPER_ADMIN (ALL teller roles forbidden).
+ */
+export function canActorDecideIncomingTransferInScope(params: {
+  transfer: InternalTransfer;
+  actorId: string;
+  actorRole: unknown;
+  actorBranchId?: string | null;
+  assignedTillIds?: string[] | Set<string>;
+  managedSafeIds?: string[] | Set<string>;
+}): {
+  allowed: boolean;
+  reason?: IncomingTransferDecisionBlockReason;
+  normalizedActorRole: string;
+} {
+  const normalizedActorRole = normalizePermissionAlias(params.actorRole);
+  const cleanActorId = String(params.actorId || "").trim();
+  const destType = String(params.transfer.destination_type || "").trim().toUpperCase();
+  const assignedSet =
+    params.assignedTillIds instanceof Set
+      ? params.assignedTillIds
+      : new Set<string>(params.assignedTillIds || []);
+  const managedSet =
+    params.managedSafeIds instanceof Set
+      ? params.managedSafeIds
+      : new Set<string>(params.managedSafeIds || []);
+
+  if (cleanActorId && params.transfer.initiator_id === cleanActorId) {
+    return { allowed: false, reason: "SELF_INITIATOR", normalizedActorRole };
+  }
+
+  if (
+    !normalizedActorRole ||
+    normalizedActorRole === "AUDITOR" ||
+    normalizedActorRole === "UNASSIGNED"
+  ) {
+    return { allowed: false, reason: "FORBIDDEN_ROLE", normalizedActorRole };
+  }
+
+  if (destType === "TILL") {
+    if (assignedSet.has(params.transfer.destination_id)) {
+      return { allowed: true, normalizedActorRole };
+    }
+    if (
+      cleanActorId &&
+      params.transfer.destination_owner_id &&
+      params.transfer.destination_owner_id === cleanActorId
+    ) {
+      return { allowed: true, normalizedActorRole };
+    }
+    const hasAssignedOwner = Boolean(String(params.transfer.destination_owner_id || "").trim());
+    if (
+      !hasAssignedOwner &&
+      !TELLER_ROLES_UI.has(normalizedActorRole) &&
+      ["OWNER", "ADMIN", "MANAGER", "SUPER_ADMIN"].includes(normalizedActorRole)
+    ) {
+      if (normalizedActorRole === "MANAGER") {
+        const actorBranch = String(params.actorBranchId || "").trim();
+        const trfBranch = String(
+          params.transfer.branch_id || (params.transfer as any).branchId || ""
+        ).trim();
+        if (!actorBranch || (trfBranch && actorBranch !== trfBranch)) {
+          return { allowed: false, reason: "BRANCH_SCOPE", normalizedActorRole };
+        }
+      }
+      return { allowed: true, normalizedActorRole };
+    }
+    return { allowed: false, reason: "NOT_DESTINATION_RECEIVER", normalizedActorRole };
+  }
+
+  if (destType === "SAFE") {
+    if (TELLER_ROLES_UI.has(normalizedActorRole)) {
+      return { allowed: false, reason: "FORBIDDEN_ROLE", normalizedActorRole };
+    }
+    if (normalizedActorRole === "MANAGER") {
+      const actorBranch = String(params.actorBranchId || "").trim();
+      const trfBranch = String(
+        params.transfer.branch_id || (params.transfer as any).branchId || ""
+      ).trim();
+      if (trfBranch && actorBranch && actorBranch !== trfBranch) {
+        return { allowed: false, reason: "BRANCH_SCOPE", normalizedActorRole };
+      }
+    }
+    if (
+      managedSet.has(params.transfer.destination_id) ||
+      (cleanActorId &&
+        params.transfer.destination_owner_id &&
+        params.transfer.destination_owner_id === cleanActorId)
+    ) {
+      return { allowed: true, normalizedActorRole };
+    }
+    if (["OWNER", "ADMIN", "SUPER_ADMIN"].includes(normalizedActorRole)) {
+      return { allowed: true, normalizedActorRole };
+    }
+    return { allowed: false, reason: "NOT_DESTINATION_RECEIVER", normalizedActorRole };
+  }
+
+  return { allowed: false, reason: "NOT_DESTINATION_RECEIVER", normalizedActorRole };
+}
+
 function formatTransferRouteBadge(transfer: InternalTransfer): string {
   const mapLabel = (type?: string) => {
     const t = String(type || "").toUpperCase();
@@ -146,10 +265,10 @@ function formatApiErrorMessage(err: any, fallback: string): string {
         "Accès refusé : un Manager ne peut autoriser que les transferts de sa succursale."
       );
     }
-    if (code === "NOT_DESTINATION_TELLER") {
+    if (code === "NOT_DESTINATION_TELLER" || code === "NOT_DESTINATION_RECEIVER") {
       return (
         rawMessage ||
-        "Accès refusé : seul le caissier affecté à la caisse destinataire peut confirmer ou refuser la réception physique."
+        "Accès refusé : seul le responsable autorisé de la destination peut accepter ou rejeter ce transfert."
       );
     }
     return rawMessage || "Accès refusé : rôle ou périmètre insuffisant pour cette action.";
@@ -170,6 +289,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
   transfers,
   currentUser,
   assignedTillIds,
+  managedSafeIds,
   onTransferUpdated
 }) => {
   // Subscribe to PermissionService hydration so buttons appear immediately when role hydrates
@@ -179,6 +299,11 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
       setPermissionVersion((v) => v + 1);
     });
   }, []);
+
+  const incomingAcceptanceTransfers = useMemo(
+    () => transfers.filter((t) => t.status === "PENDING_RECEIPT"),
+    [transfers]
+  );
 
   const pendingTransfers = useMemo(
     () => transfers.filter((t) => t.status === "PENDING_APPROVAL"),
@@ -214,6 +339,14 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
     return assignedTillIds instanceof Set ? assignedTillIds : new Set<string>(assignedTillIds);
   }, [assignedTillIds]);
 
+  const managedSafeSet = useMemo(() => {
+    if (!managedSafeIds) return new Set<string>();
+    return managedSafeIds instanceof Set ? managedSafeIds : new Set<string>(managedSafeIds);
+  }, [managedSafeIds]);
+
+  const [rejectingIncomingId, setRejectingIncomingId] = useState<string | null>(null);
+  const [incomingRejectionReason, setIncomingRejectionReason] = useState<string>("");
+
   const [rejectingTransferId, setRejectingTransferId] = useState<string | null>(null);
   const [rejectionReason, setRejectionReason] = useState<string>("");
 
@@ -229,6 +362,7 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
 
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Synchronous double-click lock + stable per-action attempt idempotency key
   const inFlightIdsRef = useRef<Set<string>>(new Set());
@@ -269,6 +403,130 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
     inFlightIdsRef.current.delete(transferId);
     if (clearKey) {
       attemptKeysRef.current.delete(attemptMapKey);
+    }
+  };
+
+  const handleAcceptIncoming = async (transfer: InternalTransfer) => {
+    const scopeCheck = canActorDecideIncomingTransferInScope({
+      transfer,
+      actorId: currentUser.id,
+      actorRole: currentUser?.role,
+      actorBranchId,
+      assignedTillIds: assignedTillSet,
+      managedSafeIds: managedSafeSet
+    });
+    if (!scopeCheck.allowed) {
+      setErrorMessage(
+        scopeCheck.reason === "SELF_INITIATOR"
+          ? "Séparation des tâches : vous ne pouvez pas accepter votre propre transfert."
+          : "Accès refusé : seul le responsable autorisé de la destination peut accepter ce transfert."
+      );
+      return;
+    }
+
+    const attempt = acquireInFlightAttempt("acc_inc", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
+    setProcessingId(transfer.id);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/accept`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            notes: "Accepté par le responsable autorisé de la destination",
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+
+      shouldClearKey = true;
+      setSuccessMessage(
+        `Transfert ${transfer.reference || transfer.id} accepté : ${(transfer.amount_cents / 100).toLocaleString()} ${transfer.currency} crédités sur ${transfer.destination_name}.`
+      );
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'acceptation du transfert entrant."));
+    } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
+      setProcessingId(null);
+    }
+  };
+
+  const handleConfirmRejectIncoming = async (transfer: InternalTransfer) => {
+    const scopeCheck = canActorDecideIncomingTransferInScope({
+      transfer,
+      actorId: currentUser.id,
+      actorRole: currentUser?.role,
+      actorBranchId,
+      assignedTillIds: assignedTillSet,
+      managedSafeIds: managedSafeSet
+    });
+    if (!scopeCheck.allowed) {
+      setErrorMessage(
+        scopeCheck.reason === "SELF_INITIATOR"
+          ? "Séparation des tâches : vous ne pouvez pas rejeter votre propre transfert."
+          : "Accès refusé : seul le responsable autorisé de la destination peut rejeter ce transfert."
+      );
+      return;
+    }
+    if (!incomingRejectionReason || incomingRejectionReason.trim().length < 5) {
+      setErrorMessage("Le motif de rejet doit comporter au moins 5 caractères.");
+      return;
+    }
+
+    const attempt = acquireInFlightAttempt("rej_inc", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
+    setProcessingId(transfer.id);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/reject-incoming`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            rejectionReason: incomingRejectionReason.trim(),
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+
+      shouldClearKey = true;
+      setRejectingIncomingId(null);
+      setIncomingRejectionReason("");
+      setSuccessMessage(
+        `Transfert ${transfer.reference || transfer.id} rejeté : aucune écriture comptable et solde de ${transfer.destination_name} inchangé.`
+      );
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors du rejet du transfert entrant."));
+    } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
+      setProcessingId(null);
     }
   };
 
@@ -548,18 +806,19 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
   };
 
   const hasAnyActionItem =
+    incomingAcceptanceTransfers.length > 0 ||
     pendingTransfers.length > 0 ||
     pendingReceiptTransfers.length > 0 ||
     refusedReceiptTransfers.length > 0;
 
-  if (!hasAnyActionItem) {
+  if (!hasAnyActionItem && !successMessage) {
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 text-center">
         <div className="inline-flex p-3 bg-slate-800 text-slate-400 rounded-full mb-2">
           <Clock className="w-5 h-5" />
         </div>
         <p className="text-xs font-medium text-slate-300">
-          Aucun transfert en attente d'autorisation ou de réception physique
+          Aucun transfert en attente de réception ou d'autorisation
         </p>
         <p className="text-[11px] text-slate-500 mt-1">
           Tous les mouvements de fonds ont été traités.
@@ -570,6 +829,22 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
 
   return (
     <div className="space-y-4">
+      {successMessage && (
+        <div className="p-2.5 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-emerald-300 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{successMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSuccessMessage(null)}
+            className="text-emerald-300/70 hover:text-emerald-200 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {errorMessage && (
         <div className="p-2.5 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-xs flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
@@ -577,7 +852,169 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
         </div>
       )}
 
-      {/* 1. ACCOUNTING AUTHORIZATION QUEUE (MAKER-CHECKER) */}
+      {/* 0. GATE 23 — DEDICATED "TRANSFERTS À RECEVOIR" QUEUE (ALL 4 DIRECTIONS) */}
+      {incomingAcceptanceTransfers.length > 0 && (
+        <div
+          data-testid="incoming-transfers-section"
+          className="bg-slate-900 border border-emerald-500/30 rounded-xl p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between pb-2 border-b border-slate-800 gap-2">
+            <div className="flex items-center gap-2">
+              <PackageCheck className="w-4 h-4 text-emerald-400" />
+              <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider">
+                Transferts à recevoir ({incomingAcceptanceTransfers.length})
+              </h3>
+            </div>
+            <span className="text-[10px] bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 px-2 py-0.5 font-medium shrink-0">
+              En attente de réception
+            </span>
+          </div>
+
+          <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
+            {incomingAcceptanceTransfers.map((transfer) => {
+              const scopeCheck = canActorDecideIncomingTransferInScope({
+                transfer,
+                actorId: currentUser.id,
+                actorRole: currentUser?.role,
+                actorBranchId,
+                assignedTillIds: assignedTillSet,
+                managedSafeIds: managedSafeSet
+              });
+
+              return (
+                <div
+                  key={transfer.id}
+                  data-testid={`incoming-transfer-card-${transfer.id}`}
+                  className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[10px] font-mono text-cyan-300 bg-cyan-500/10 border border-cyan-500/20 px-1.5 py-0.5">
+                          {transfer.reference || transfer.id}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 bg-slate-800 text-slate-300 font-mono">
+                          {formatTransferRouteBadge(transfer)}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 bg-amber-500/10 text-amber-300 border border-amber-500/20 font-medium">
+                          En attente de réception
+                        </span>
+                      </div>
+                      <div className="font-semibold text-white mt-1">
+                        {transfer.source_name} ➔ {transfer.destination_name}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Expéditeur :{" "}
+                        <span className="text-slate-200 font-medium">
+                          {transfer.initiator_name}
+                        </span>
+                        {transfer.description ? ` • Motif : ${transfer.description}` : ""}
+                      </div>
+                      <div className="text-[10px] text-emerald-300/90 mt-1">
+                        La balance de {transfer.destination_name} reste inchangée jusqu'à votre acceptation explicite.
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <div className="font-mono font-bold text-emerald-400 text-sm">
+                        {(transfer.amount_cents / 100).toLocaleString()} {transfer.currency}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {new Date(transfer.created_at).toLocaleString([], {
+                          day: "2-digit",
+                          month: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit"
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {scopeCheck.allowed ? (
+                    <div className="pt-2 border-t border-slate-900">
+                      {rejectingIncomingId === transfer.id ? (
+                        <div className="w-full space-y-2">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={incomingRejectionReason}
+                              onChange={(e) => setIncomingRejectionReason(e.target.value)}
+                              placeholder="Motif de rejet obligatoire (min. 5 car.)..."
+                              className="flex-1 bg-slate-900 border border-red-500/30 rounded-md px-2 py-1 text-xs text-white focus:outline-hidden"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmRejectIncoming(transfer)}
+                              disabled={processingId === transfer.id}
+                              className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded-md font-medium text-xs transition disabled:opacity-50 cursor-pointer"
+                            >
+                              Confirmer le rejet
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRejectingIncomingId(null);
+                                setIncomingRejectionReason("");
+                              }}
+                              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-xs transition cursor-pointer"
+                            >
+                              Annuler
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-slate-400">
+                            Le rejet libère les fonds réservés à la source sans créditer la destination ni créer d'écriture comptable.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setErrorMessage(null);
+                              setRejectingIncomingId(transfer.id);
+                            }}
+                            disabled={processingId === transfer.id}
+                            className="px-3 py-1.5 bg-slate-800 hover:bg-red-500/20 text-slate-200 hover:text-red-300 rounded-md font-medium transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>REJETER</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAcceptIncoming(transfer)}
+                            disabled={processingId === transfer.id}
+                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-medium transition flex items-center gap-1.5 shadow-md shadow-emerald-600/20 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>
+                              {processingId === transfer.id ? "Traitement..." : "ACCEPTER"}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-amber-300 flex items-center justify-between gap-2">
+                      <span>
+                        {scopeCheck.reason === "SELF_INITIATOR"
+                          ? "🔒 Vous êtes l'expéditeur : en attente de décision du responsable de destination"
+                          : scopeCheck.reason === "FORBIDDEN_ROLE"
+                          ? "👁️ Consultation uniquement — seul le responsable autorisé de la destination peut décider"
+                          : `🔒 Réservé au responsable de ${transfer.destination_name}`}
+                      </span>
+                      <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                        PENDING_RECEIPT
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 1. ACCOUNTING AUTHORIZATION QUEUE (LEGACY MAKER-CHECKER) */}
       {pendingTransfers.length > 0 && (
         <div className="bg-slate-900 border border-amber-500/30 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between pb-2 border-b border-slate-800">
@@ -1021,6 +1458,7 @@ export interface TransferCardActionControlsProps {
   transfer: InternalTransfer;
   currentUser: TransferUserContext;
   assignedTillIds?: string[] | Set<string>;
+  managedSafeIds?: string[] | Set<string>;
   onTransferUpdated: () => void;
 }
 
@@ -1028,13 +1466,15 @@ export interface TransferCardActionControlsProps {
  * Compact, fail-closed inline action controls rendered directly on individual transfer cards
  * inside CashConsole ("Mouvements de ma Caisse" / "Historique Récent des Transferts").
  * Mirrors ApprovalQueueWidget strictly:
- * - Step 1 (PENDING_APPROVAL): Accepter / Rejeter ONLY for authorized non-initiator approvers in scope.
- * - Step 2 (SAFE -> TILL EXECUTED + PENDING_RECEIPT): Confirmer / Refuser réception ONLY for assigned destination teller.
+ * - Gate 23 (PENDING_RECEIPT): ACCEPTER / REJETER ONLY for authorized destination receiver (never sender).
+ * - Legacy Step 1 (PENDING_APPROVAL): Accepter / Rejeter ONLY for authorized non-initiator approvers in scope.
+ * - Legacy Step 2 (SAFE -> TILL EXECUTED + PENDING_RECEIPT): Confirmer / Refuser réception ONLY for assigned destination teller.
  */
 export const TransferCardActionControls: React.FC<TransferCardActionControlsProps> = ({
   transfer,
   currentUser,
   assignedTillIds,
+  managedSafeIds,
   onTransferUpdated
 }) => {
   const [, setPermissionVersion] = useState(0);
@@ -1044,7 +1484,7 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     });
   }, []);
 
-  const [mode, setMode] = useState<"IDLE" | "REJECT" | "REFUSE_RECEIPT">("IDLE");
+  const [mode, setMode] = useState<"IDLE" | "REJECT" | "REJECT_INCOMING" | "REFUSE_RECEIPT">("IDLE");
   const [reason, setReason] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -1056,6 +1496,11 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     if (!assignedTillIds) return new Set<string>();
     return assignedTillIds instanceof Set ? assignedTillIds : new Set<string>(assignedTillIds);
   }, [assignedTillIds]);
+
+  const managedSafeSet = useMemo(() => {
+    if (!managedSafeIds) return new Set<string>();
+    return managedSafeIds instanceof Set ? managedSafeIds : new Set<string>(managedSafeIds);
+  }, [managedSafeIds]);
 
   const actorBranchId = String(
     currentUser?.branch_id || (currentUser as any)?.branchId || ""
@@ -1082,6 +1527,7 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     }
   };
 
+  const isPendingIncomingAcceptance = transfer.status === "PENDING_RECEIPT";
   const isPendingApproval = transfer.status === "PENDING_APPROVAL";
   const isSafeToTillPendingReceipt =
     transfer.source_type === "SAFE" &&
@@ -1091,9 +1537,20 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
   const isDestinationTillAssigned =
     transfer.destination_type === "TILL" && assignedTillSet.has(transfer.destination_id);
 
-  if (!isPendingApproval && !isSafeToTillPendingReceipt) {
+  if (!isPendingIncomingAcceptance && !isPendingApproval && !isSafeToTillPendingReceipt) {
     return null;
   }
+
+  const incomingScopeCheck = isPendingIncomingAcceptance
+    ? canActorDecideIncomingTransferInScope({
+        transfer,
+        actorId: currentUser.id,
+        actorRole: currentUser?.role,
+        actorBranchId,
+        assignedTillIds: assignedTillSet,
+        managedSafeIds: managedSafeSet
+      })
+    : null;
 
   const scopeCheck = isPendingApproval
     ? canActorApproveTransferInScope({
@@ -1103,6 +1560,88 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
         actorBranchId
       })
     : null;
+
+  const handleAcceptIncoming = async () => {
+    if (!incomingScopeCheck?.allowed) {
+      setErrorMessage("Accès refusé : seul le responsable autorisé de la destination peut accepter ce transfert.");
+      return;
+    }
+    const attempt = acquireAttempt("hist_acc_inc");
+    if (!attempt) return;
+    let clearKey = false;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/accept`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            notes: "Accepté depuis l'historique des transferts",
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+      clearKey = true;
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) clearKey = true;
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'acceptation du transfert."));
+    } finally {
+      releaseAttempt(attempt.mapKey, clearKey);
+      setIsProcessing(false);
+    }
+  };
+
+  const handleRejectIncoming = async () => {
+    if (!incomingScopeCheck?.allowed) {
+      setErrorMessage("Accès refusé : seul le responsable autorisé de la destination peut rejeter ce transfert.");
+      return;
+    }
+    if (!reason || reason.trim().length < 5) {
+      setErrorMessage("Le motif de rejet doit comporter au moins 5 caractères.");
+      return;
+    }
+    const attempt = acquireAttempt("hist_rej_inc");
+    if (!attempt) return;
+    let clearKey = false;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/reject-incoming`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            rejectionReason: reason.trim(),
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+      clearKey = true;
+      setMode("IDLE");
+      setReason("");
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) clearKey = true;
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors du rejet du transfert."));
+    } finally {
+      releaseAttempt(attempt.mapKey, clearKey);
+      setIsProcessing(false);
+    }
+  };
 
   const handleApprove = async () => {
     if (!scopeCheck?.allowed) {
@@ -1266,7 +1805,86 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     }
   };
 
-  // Step 1: Accounting Approval / Rejection directly on card
+  // Gate 23: Incoming transfer awaiting explicit destination decision
+  if (isPendingIncomingAcceptance && incomingScopeCheck) {
+    if (incomingScopeCheck.allowed) {
+      return (
+        <div className="pt-2 mt-1 border-t border-emerald-500/20 space-y-2">
+          {errorMessage && (
+            <div className="p-2 bg-red-500/10 border border-red-500/20 rounded text-[11px] text-red-400">
+              {errorMessage}
+            </div>
+          )}
+          {mode === "REJECT_INCOMING" ? (
+            <div className="space-y-1.5">
+              <input
+                type="text"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="Motif de rejet obligatoire (min. 5 car.)..."
+                className="w-full bg-slate-900 border border-red-500/30 rounded-md px-2 py-1 text-[11px] text-white focus:outline-hidden"
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("IDLE");
+                    setReason("");
+                    setErrorMessage(null);
+                  }}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRejectIncoming}
+                  disabled={isProcessing}
+                  className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded font-medium text-[11px] transition disabled:opacity-50 cursor-pointer"
+                >
+                  Confirmer le rejet
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMessage(null);
+                  setMode("REJECT_INCOMING");
+                }}
+                disabled={isProcessing}
+                className="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-200 hover:text-red-300 rounded font-medium text-[11px] transition flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Rejeter</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleAcceptIncoming}
+                disabled={isProcessing}
+                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium text-[11px] transition flex items-center gap-1 shadow-sm shadow-emerald-600/20 disabled:opacity-50 cursor-pointer"
+              >
+                <Check className="w-3 h-3" />
+                <span>{isProcessing ? "Traitement..." : "Accepter"}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="pt-1.5 mt-1 border-t border-slate-900 text-[10px] text-amber-300/90">
+        {incomingScopeCheck.reason === "SELF_INITIATOR"
+          ? "🔒 Envoyé par vous — en attente d'acceptation du destinataire"
+          : `⏳ En attente de décision du responsable de ${transfer.destination_name}`}
+      </div>
+    );
+  }
+
+  // Step 1: Legacy Accounting Approval / Rejection directly on card
   if (isPendingApproval && scopeCheck) {
     if (scopeCheck.allowed) {
       return (

@@ -258,8 +258,42 @@ export interface InternalTransferReceiptEvent {
   resolution_reference?: string;
 }
 
+export type InternalTransferStatus =
+  | "DRAFT"
+  | "PENDING_APPROVAL"
+  | "PENDING_RECEIPT"
+  | "APPROVED"
+  | "EXECUTED"
+  | "ACCEPTED"
+  | "REJECTED"
+  | "FAILED"
+  | "EXPIRED";
+
+export interface InternalTransferLifecycleEvent {
+  from_status: InternalTransferStatus | "NONE";
+  to_status: InternalTransferStatus;
+  event_type:
+    | "TRANSFER_CREATED"
+    | "TRANSFER_SUBMITTED"
+    | "TRANSFER_ACCEPTED"
+    | "TRANSFER_REJECTED"
+    | "TRANSFER_APPROVED"
+    | "TRANSFER_EXECUTED"
+    | "TRANSFER_FAILED"
+    | "TRANSFER_EXPIRED"
+    | "SUPERVISED_RESOLUTION";
+  actor_id: string;
+  actor_name: string;
+  actor_role?: string;
+  timestamp: string;
+  reason?: string;
+  reference?: string;
+}
+
 export interface InternalTransfer {
   id: string; // e.g. trf_20261016_001
+  /** Human-readable unique transfer reference, e.g. TRF-20261221-AB12CD */
+  reference?: string;
   business_id: string;
   branch_id: string;
   source_type: TransferSourceType;
@@ -270,8 +304,17 @@ export interface InternalTransfer {
   destination_name: string;
   amount_cents: number;
   currency: CurrencyCode;
-  /** Accounting lifecycle status (strictly separated from physical receipt_status). */
-  status: "PENDING_APPROVAL" | "APPROVED" | "EXECUTED" | "REJECTED";
+  /** Accounting / destination-acceptance lifecycle status. */
+  status: InternalTransferStatus;
+  /** Workflow mode separating Gate 23 destination-acceptance transfers from legacy Maker-Checker transfers. */
+  workflow_mode?: "DESTINATION_ACCEPTANCE" | "LEGACY_MAKER_CHECKER";
+  /** Destination responsible identity resolved server-side at submission time. */
+  destination_owner_id?: string | null;
+  destination_owner_name?: string | null;
+  /** Reservation tracking on source container while awaiting destination decision. */
+  source_reserved_cents?: number;
+  reservation_status?: "NONE" | "RESERVED" | "SETTLED" | "RELEASED";
+  expires_at?: string | null;
   initiator_id: string;
   initiator_name: string;
   initiator_role?: string;
@@ -279,12 +322,21 @@ export interface InternalTransfer {
   approver_name?: string;
   executed_by_id?: string;
   executed_by_name?: string;
+  accepted_by_id?: string;
+  accepted_by_name?: string;
+  accepted_by_role?: string;
+  accepted_at?: string;
+  rejected_by_id?: string;
+  rejected_by_name?: string;
+  rejected_by_role?: string;
+  rejected_at?: string;
   rejection_reason?: string;
   description: string;
   created_at: string;
   approved_at?: string;
   executed_at?: string;
-  // Physical receipt workflow (specifically for SAFE -> TILL after accounting execution)
+  lifecycle_history?: InternalTransferLifecycleEvent[];
+  // Physical receipt workflow (legacy SAFE -> TILL post-execution step)
   receipt_status?: InternalTransferReceiptStatus;
   receipt_confirmed_by_id?: string;
   receipt_confirmed_by_name?: string;

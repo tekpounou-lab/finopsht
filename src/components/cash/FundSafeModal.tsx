@@ -247,13 +247,14 @@ export const FundSafeModal: React.FC<FundSafeModalProps> = ({
           fundingCategory: fundingMode,
           debitAccountCode: debitAcc.code,
           creditAccountCode: creditAcc.code,
+          requireDestinationAcceptance: true,
           idempotencyKey
         })
       });
 
       attemptKeyRef.current = null;
       toast.info(
-        `Demande d'alimentation de ${(amountCents / 100).toLocaleString()} ${safeCurrency} enregistrée (PENDING_APPROVAL) pour validation Maker-Checker.`
+        `Demande d'alimentation de ${(amountCents / 100).toLocaleString()} ${safeCurrency} enregistrée (En attente de réception) : le coffre destinataire ne sera crédité qu'après acceptation explicite.`
       );
 
       onFundSuccess();

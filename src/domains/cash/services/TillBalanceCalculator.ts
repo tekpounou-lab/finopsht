@@ -99,7 +99,7 @@ export function computeTillLedgerBalance(
     if (tr.source_id !== till.id) continue;
     if ((tr.currency || "HTG").toUpperCase() !== tillCurrency) continue;
     const st = String(tr.status || "").toUpperCase();
-    if (st === "PENDING_APPROVAL" || st === "PENDING") {
+    if (st === "PENDING_APPROVAL" || st === "PENDING" || st === "PENDING_RECEIPT") {
       reservedOutflowCents += Math.round(Number(tr.amount_cents || 0));
     }
   }

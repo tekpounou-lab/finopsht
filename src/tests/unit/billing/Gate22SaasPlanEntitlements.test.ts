@@ -3,7 +3,12 @@ import {
   DEFAULT_SUBSCRIPTION_PLANS,
   SubscriptionPlanDocument,
 } from "../../../constants/subscriptionPlans";
-import { ALL_SAAS_MODULE_IDS } from "../../../constants/saasModules";
+import {
+  ALL_SAAS_MODULE_IDS,
+  SAAS_MODULES,
+  getSaasModuleForTab,
+  normalizeSaasModuleId,
+} from "../../../constants/saasModules";
 import {
   resolveEffectiveEntitlements,
   checkModuleEntitlement,
@@ -690,5 +695,62 @@ describe("GATE 22 — FINOPS SaaS Plan Engine & Dynamic Module Entitlements", ()
     PermissionService.setEffectiveEntitlements(entRevoked);
     expect(PermissionService.hasModule("aiCfo")).toBe(false);
     expect(checkQuotaAllowance(entRevoked, "maxEmployees", 10, 1).allowed).toBe(true);
+  });
+
+  it("Caisses & Coffres (cashManagement) is a canonical SaaS module governed across catalog, aliases, UI tab, PermissionService & backend guard", async () => {
+    const def = SAAS_MODULES.find((m) => m.id === "cashManagement");
+    expect(def).toBeDefined();
+    expect(def?.label).toBe("Caisses & Coffres");
+    expect(def?.category).toBe("FINANCE");
+    expect(getSaasModuleForTab("cash")).toBe("cashManagement");
+
+    for (const alias of ["cash", "cash_management", "cashManagement", "caisses", "coffres", "tills", "safes", "treasury"]) {
+      expect(normalizeSaasModuleId(alias)).toBe("cashManagement");
+    }
+
+    // Default plan matrix: excluded from STARTER, included in PROFESSIONAL/BUSINESS/ENTERPRISE/CUSTOM/TRIAL
+    const byId = new Map(DEFAULT_SUBSCRIPTION_PLANS.map((p) => [p.id, p]));
+    expect(byId.get("STARTER")?.featuresEnabled).not.toContain("cashManagement");
+    for (const tier of ["PROFESSIONAL", "BUSINESS", "ENTERPRISE", "CUSTOM", "TRIAL"]) {
+      expect(byId.get(tier)?.featuresEnabled).toContain("cashManagement");
+    }
+
+    // STARTER tenant denied; PROFESSIONAL tenant allowed
+    seedTenant(db, "biz_cash_starter", "STARTER", "ACTIVE");
+    seedTenant(db, "biz_cash_pro", "PROFESSIONAL", "ACTIVE");
+    const starterOwner = makeTenantActor("biz_cash_starter", "OWNER");
+    const proOwner = makeTenantActor("biz_cash_pro", "OWNER");
+
+    const starterDenied = await enforceServerModuleEntitlement(db, starterOwner, "biz_cash_starter", "cashManagement");
+    expect(starterDenied.allowed).toBe(false);
+    expect(starterDenied.httpStatus).toBe(403);
+    expect(starterDenied.error).toBe("MODULE_NOT_ENTITLED");
+
+    PermissionService.init("OWNER", [], {} as any, "STARTER");
+    PermissionService.setEffectiveEntitlements(starterDenied.entitlements!);
+    expect(PermissionService.hasModule("cashManagement")).toBe(false);
+    expect(PermissionService.hasModule("cash")).toBe(false);
+    expect(PermissionService.hasModule("cash_management")).toBe(false);
+
+    const proAllowed = await enforceServerModuleEntitlement(db, proOwner, "biz_cash_pro", "cashManagement");
+    expect(proAllowed.allowed).toBe(true);
+    expect(proAllowed.httpStatus).toBe(200);
+
+    PermissionService.init("OWNER", [], {} as any, "PROFESSIONAL");
+    PermissionService.setEffectiveEntitlements(proAllowed.entitlements!);
+    expect(PermissionService.hasModule("cashManagement")).toBe(true);
+    expect(PermissionService.hasModule("cash")).toBe(true);
+    expect(PermissionService.hasModule("cash_management")).toBe(true);
+
+    // SUPER_ADMIN disables cashManagement on PROFESSIONAL -> immediately blocked in UI & backend
+    const proPlan = db.store.get("subscription_plans/PROFESSIONAL");
+    await savePlanCommercialServer(db, SUPER_ADMIN_ACTOR, {
+      ...proPlan,
+      featuresEnabled: proPlan.featuresEnabled.filter((m: string) => m !== "cashManagement"),
+      changePolicy: "IMMEDIATE",
+    });
+    const proDisabled = await enforceServerModuleEntitlement(db, proOwner, "biz_cash_pro", "cashManagement");
+    expect(proDisabled.allowed).toBe(false);
+    expect(proDisabled.httpStatus).toBe(403);
   });
 });

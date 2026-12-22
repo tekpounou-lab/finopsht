@@ -48,6 +48,7 @@ export interface FeatureMatrix {
   attendance: boolean;
   payroll: boolean;
   accounting: boolean;
+  cashManagement?: boolean;
   pos: boolean;
   hr: boolean;
   crm: boolean;
@@ -705,6 +706,7 @@ export const FeatureRepository = {
       attendance: Boolean(syncedMap.attendance),
       payroll: Boolean(syncedMap.payroll),
       accounting: Boolean(syncedMap.accounting),
+      cashManagement: Boolean(syncedMap.cashManagement),
       pos: Boolean(syncedMap.pos),
       hr: Boolean(syncedMap.hr),
       crm: Boolean(syncedMap.crm),

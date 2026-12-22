@@ -137,8 +137,11 @@ export const AUTHORIZED_REOPEN_ROLES = TILL_SUPERVISOR_ROLES;
 
 const TERMINAL_INTERNAL_TRANSFER_STATUSES = new Set<string>([
   "EXECUTED",
+  "ACCEPTED",
   "REJECTED",
-  "CANCELLED"
+  "CANCELLED",
+  "FAILED",
+  "EXPIRED"
 ]);
 
 const PENDING_CUSTOMER_TRANSFER_STATUSES = new Set<string>([
@@ -536,9 +539,11 @@ export function evaluateTillClosure(args: {
       }
       const statusUpper = String(trf.status || "").trim().toUpperCase();
       if (!TERMINAL_INTERNAL_TRANSFER_STATUSES.has(statusUpper)) {
+        const ref = (trf as any).reference || trf.id;
+        const amtLabel = `${(Math.round(Number(trf.amount_cents || 0)) / 100).toLocaleString()} ${trf.currency || till.currency}`;
         throw new FinopsException(
           "PENDING_TRANSFERS_BLOCKADE",
-          `Impossible de clôturer la caisse "${till.name}" : le transfert interne [${trf.id}] est encore en cours (statut : '${trf.status}').`
+          `Impossible de clôturer la caisse "${till.name}" : le transfert interne [${ref}] (${amtLabel}) est encore en attente (statut : '${trf.status}').`
         );
       }
       if (

@@ -10,6 +10,7 @@ export type SaasModuleId =
   | "attendance"
   | "payroll"
   | "accounting"
+  | "cashManagement"
   | "hr"
   | "bi"
   | "aiCfo"
@@ -61,6 +62,28 @@ export const SAAS_MODULES: readonly SaasModuleDefinition[] = [
     recommendedTier: "PROFESSIONAL",
     aliases: ["accounting", "ledger", "general_ledger", "generalledger", "grand_livre"],
     uiTabs: ["ledger"],
+  },
+  {
+    id: "cashManagement",
+    label: "Caisses & Coffres",
+    shortLabel: "Caisses & Coffres",
+    description: "Gestion des caisses, sessions caissiers, coffres-forts de succursale, transferts internes et réconciliation.",
+    category: "FINANCE",
+    recommendedTier: "PROFESSIONAL",
+    aliases: [
+      "cashmanagement",
+      "cash_management",
+      "cash-management",
+      "cash",
+      "caisse",
+      "caisses",
+      "coffre",
+      "coffres",
+      "tills",
+      "safes",
+      "treasury",
+    ],
+    uiTabs: ["cash"],
   },
   {
     id: "hr",
@@ -219,7 +242,7 @@ export function getSaasModuleDefinition(raw?: string | null): SaasModuleDefiniti
 
 /**
  * Resolves which canonical SaaS module governs a given Workspace UI tab (if any).
- * Operational base tabs like "settings", "employeeSpace", "documents", "cash", "organization"
+ * Operational base tabs like "settings", "employeeSpace", "documents", "organization"
  * return null unless explicitly gated at feature/quota level.
  */
 export function getSaasModuleForTab(tabId?: string | null): SaasModuleId | null {
