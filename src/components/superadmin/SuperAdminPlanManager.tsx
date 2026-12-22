@@ -115,8 +115,12 @@ export default function SuperAdminPlanManager({
 
   const handleToggleStatus = async (plan: SubscriptionPlanDocument) => {
     const newStatus = plan.status === "ACTIVE" ? "INACTIVE" : "ACTIVE";
-    await onSavePlan({ ...plan, status: newStatus, isPublished: newStatus === "ACTIVE" });
-    toast.success(`Forfait ${plan.name} passé à ${newStatus}.`);
+    try {
+      await onSavePlan({ ...plan, status: newStatus, isPublished: newStatus === "ACTIVE" });
+      toast.success(`Forfait ${plan.name} passé à ${newStatus}.`);
+    } catch (err: any) {
+      toast.error(err?.message || `Échec du changement de statut du forfait ${plan.name}.`);
+    }
   };
 
   const handleArchive = async (plan: SubscriptionPlanDocument) => {
@@ -125,17 +129,21 @@ export default function SuperAdminPlanManager({
         `Archiver le forfait "${plan.name}" ? Il ne sera plus proposé aux nouveaux clients, mais les abonnés existants conserveront leur accès contractuel.`
       )
     ) {
-      if (onArchivePlan) {
-        await onArchivePlan(plan.id);
-      } else {
-        await onSavePlan({
-          ...plan,
-          status: "ARCHIVED",
-          isPublished: false,
-          archivedAt: new Date().toISOString(),
-        });
+      try {
+        if (onArchivePlan) {
+          await onArchivePlan(plan.id);
+        } else {
+          await onSavePlan({
+            ...plan,
+            status: "ARCHIVED",
+            isPublished: false,
+            archivedAt: new Date().toISOString(),
+          });
+        }
+        toast.success(`Forfait ${plan.name} archivé en toute sécurité.`);
+      } catch (err: any) {
+        toast.error(err?.message || `Échec de l'archivage du forfait ${plan.name}.`);
       }
-      toast.success(`Forfait ${plan.name} archivé en toute sécurité.`);
     }
   };
 
