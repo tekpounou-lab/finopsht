@@ -162,6 +162,11 @@ vi.mock("../../../lib/firebaseAdmin", () => {
 });
 
 import { attendanceRouter } from "../../../routes/attendanceRoutes";
+import { getAdminFirestore } from "../../../lib/firebaseAdmin";
+import {
+  UNIQUE_SESSION_COOKIE_NAME,
+  UniqueSessionService
+} from "../../../domains/security/UniqueSessionService";
 import {
   BadgeAdminService,
   computeBadgeHmacSignature,
@@ -216,16 +221,20 @@ function seedUser(opts: {
   });
 }
 
+const mockSessionCookies = new Map<string, string>();
+
 describe("Gate 12 — Attendance Security, Anti-Spoofing, HMAC Badges & Justifications API", () => {
   let server: Server;
   let baseUrl: string;
 
   async function apiCall(method: "GET" | "POST", route: string, token: string, body?: any) {
+    const cookie = mockSessionCookies.get(token);
     const res = await fetch(`${baseUrl}${route}`, {
       method,
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`
+        Authorization: `Bearer ${token}`,
+        ...(cookie ? { Cookie: cookie } : {})
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {})
     });
@@ -240,6 +249,7 @@ describe("Gate 12 — Attendance Security, Anti-Spoofing, HMAC Badges & Justific
     vi.setSystemTime(new Date("2026-12-15T14:00:00.000Z")); // 09:00 America/Port-au-Prince
     mockAdminStore.clear();
     mockAuthTokens.clear();
+    mockSessionCookies.clear();
     vi.clearAllMocks();
 
     mockAdminStore.set(`businesses/${BIZ_ALPHA}`, { id: BIZ_ALPHA, name: "Alpha", status: "ACTIVE", ownerId: "owner_a" });
@@ -261,6 +271,19 @@ describe("Gate 12 — Attendance Security, Anti-Spoofing, HMAC Badges & Justific
     seedUser({ uid: "emp_a1", role: "EMPLOYEE", businessId: BIZ_ALPHA, branchId: "br_1" });
     seedUser({ uid: "emp_a2", role: "EMPLOYEE", businessId: BIZ_ALPHA, branchId: "br_2" });
     seedUser({ uid: "emp_b1", role: "EMPLOYEE", businessId: BIZ_BETA, branchId: "br_beta_1" });
+
+    // Claim real FTDS sessions (SHA-256 hashed in auth_sessions/{uid}) for every seeded token
+    const db = getAdminFirestore();
+    for (const [token, claim] of mockAuthTokens.entries()) {
+      const res = await UniqueSessionService.claimSession(
+        { uid: claim.uid, business_id: claim.business_id },
+        null,
+        { db, deviceId: `dev_${claim.uid}` }
+      );
+      if (res.ok && res.cookieSecret) {
+        mockSessionCookies.set(token, `${UNIQUE_SESSION_COOKIE_NAME}=${res.cookieSecret}`);
+      }
+    }
 
     mockVerifyIdToken.mockImplementation(async (token: string) => {
       const claim = mockAuthTokens.get(token);

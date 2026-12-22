@@ -269,6 +269,13 @@ vi.mock("../../../lib/firebaseAdmin", () => {
 
 import { attendanceRouter } from "../../../routes/attendanceRoutes";
 import { ServerAttendanceService } from "../../../domains/attendance/ServerAttendanceService";
+import { getAdminFirestore } from "../../../lib/firebaseAdmin";
+import {
+  UNIQUE_SESSION_COOKIE_NAME,
+  UniqueSessionService
+} from "../../../domains/security/UniqueSessionService";
+
+const mockSessionCookies = new Map<string, string>();
 
 const BIZ_ALPHA = "biz_alpha_gate";
 const BIZ_BETA = "biz_beta_gate";
@@ -287,11 +294,13 @@ describe("FINOPS ERP — FINAL VALIDATION GATE: Manual Attendance Override", () 
   }
 
   async function apiPost(pathUrl: string, token: string, body: Record<string, any>) {
+    const cookie = mockSessionCookies.get(token);
     const res = await fetch(`${baseUrl}${pathUrl}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`
+        Authorization: `Bearer ${token}`,
+        ...(cookie ? { Cookie: cookie } : {})
       },
       body: JSON.stringify(body)
     });
@@ -302,6 +311,7 @@ describe("FINOPS ERP — FINAL VALIDATION GATE: Manual Attendance Override", () 
   function seedBaseFixtures() {
     mockAdminStore.clear();
     mockAuthTokens.clear();
+    mockSessionCookies.clear();
     faultInjection.failWriteOnCollection = null;
     faultInjection.failReadOnCollection = null;
     faultInjection.errorCode = "permission-denied";
@@ -443,6 +453,21 @@ describe("FINOPS ERP — FINAL VALIDATION GATE: Manual Attendance Override", () 
 
   beforeEach(async () => {
     seedBaseFixtures();
+    const db = getAdminFirestore();
+    for (const [token, claim] of mockAuthTokens.entries()) {
+      const res = await UniqueSessionService.claimSession(
+        { uid: claim.uid, business_id: claim.business_id },
+        null,
+        { db, deviceId: `dev_${claim.uid}` }
+      );
+      if (res.ok && res.cookieSecret) {
+        mockSessionCookies.set(token, `${UNIQUE_SESSION_COOKIE_NAME}=${res.cookieSecret}`);
+      }
+    }
+    txMetrics.readAfterWriteViolations = 0;
+    txMetrics.lastWriteCount = 0;
+    txMetrics.maxDocBytes = 0;
+    txMetrics.employeeQueryReads = 0;
     mockVerifyIdToken.mockImplementation(async (token: string) => {
       const claims = mockAuthTokens.get(token);
       if (!claims) throw new Error("Invalid test token");

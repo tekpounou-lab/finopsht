@@ -25,6 +25,21 @@ import {
 } from "../../../modules/workflow/approval/serverAuthMiddleware";
 import { ServerTransferIntakeEngine } from "../../../domains/cash/services/ServerTransferIntakeEngine";
 import { createApp } from "../../../../server";
+import { getAdminFirestore } from "../../../lib/firebaseAdmin";
+import {
+  UNIQUE_SESSION_COOKIE_NAME,
+  UniqueSessionService
+} from "../../../domains/security/UniqueSessionService";
+
+const mockFtdsCookies = new Map<string, string>();
+function ftdsHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  const cookie = mockFtdsCookies.get(token);
+  return {
+    Authorization: `Bearer ${token}`,
+    ...(cookie ? { Cookie: cookie } : {}),
+    ...extra
+  };
+}
 
 const {
   mockUserDocs,
@@ -122,6 +137,34 @@ vi.mock("../../../lib/firebaseAdmin", () => {
           return;
         }
         mockFirestoreStore.delete(docPath);
+      },
+      collection: (subCollName: string) => {
+        const subPath = `${docPath}/${normalizePath(subCollName)}`;
+        return {
+          doc: (subDocId?: string) => {
+            const resolvedSubId = subDocId || `auto_${Math.random().toString(36).substring(2, 9)}`;
+            return getDocHelper(`${subPath}/${resolvedSubId}`);
+          },
+          add: async (data: any) => {
+            const resolvedSubId = `auto_${Math.random().toString(36).substring(2, 9)}`;
+            mockFirestoreStore.set(`${subPath}/${resolvedSubId}`, data);
+            return { id: resolvedSubId };
+          },
+          get: async () => ({
+            docs: getCollectionDocs(subPath)
+          }),
+          where: (field: string, op: string, value: any) => ({
+            get: async () => {
+              const all = getCollectionDocs(subPath);
+              const filtered = all.filter((d) => {
+                const data = d.data() || {};
+                if (op === "==") return data[field] === value;
+                return false;
+              });
+              return { docs: filtered };
+            }
+          })
+        };
       }
     };
   };
@@ -232,8 +275,25 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
   beforeEach(async () => {
     mockUserDocs.clear();
     mockFirestoreStore.clear();
+    mockFtdsCookies.clear();
     vi.clearAllMocks();
     vi.restoreAllMocks();
+
+    // Seed active ENTERPRISE subscriptions so ServerEntitlementGuard resolves cleanly
+    // without weakening any entitlement rules (tests target biz_tenant_alpha / biz_managed_target).
+    for (const bizId of ["biz_tenant_alpha", "biz_managed_target"]) {
+      mockFirestoreStore.set(`businesses/${bizId}`, {
+        id: bizId,
+        status: "ACTIVE",
+        plan: "ENTERPRISE"
+      });
+      mockFirestoreStore.set(`subscriptions/${bizId}`, {
+        business_id: bizId,
+        businessId: bizId,
+        plan: "ENTERPRISE",
+        status: "ACTIVE"
+      });
+    }
 
     verifyIdTokenSpy.mockImplementation(async (token: string, checkRevoked?: boolean) => {
       if (checkRevoked !== true) {
@@ -405,6 +465,29 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
 
       throw new Error("Unknown token signature");
     });
+
+    // Claim genuine FTDS sessions (real SHA-256 hash stored in auth_sessions/{uid})
+    const adminDb = getAdminFirestore();
+    const sessionTokens: Array<[string, { uid: string; business_id: string | null; role: string }]> = [
+      ["valid-superadmin-token", { uid: "superadmin_001", business_id: null, role: "SUPER_ADMIN" }],
+      ["superadmin-with-home-biz-token", { uid: "superadmin_home_002", business_id: "biz_superadmin_home", role: "SUPER_ADMIN" }],
+      ["valid-alpha-user-token", { uid: "user_alpha_001", business_id: "biz_tenant_alpha", role: "TELLER" }],
+      ["valid-alpha-owner-token", { uid: "owner_alpha_001", business_id: "biz_tenant_alpha", role: "OWNER" }],
+      ["valid-alpha-admin-token", { uid: "admin_alpha_001", business_id: "biz_tenant_alpha", role: "ADMIN" }],
+      ["valid-alpha-accountant-token", { uid: "accountant_alpha_001", business_id: "biz_tenant_alpha", role: "ACCOUNTANT" }],
+      ["valid-alpha-manager-token", { uid: "manager_alpha_001", business_id: "biz_tenant_alpha", role: "MANAGER" }],
+      ["valid-alpha-auditor-token", { uid: "auditor_alpha_001", business_id: "biz_tenant_alpha", role: "AUDITOR" }],
+      ["valid-alpha-employee-token", { uid: "employee_alpha_001", business_id: "biz_tenant_alpha", role: "EMPLOYEE" }]
+    ];
+    for (const [tok, actor] of sessionTokens) {
+      const claimRes = await UniqueSessionService.claimSession(actor, null, {
+        db: adminDb,
+        deviceId: `dev_${actor.uid}`
+      });
+      if (claimRes.ok && claimRes.cookieSecret) {
+        mockFtdsCookies.set(tok, `${UNIQUE_SESSION_COOKIE_NAME}=${claimRes.cookieSecret}`);
+      }
+    }
 
     // Mount the REAL server.ts Express application (no inline duplicated routes)
     const realServerApp = await createApp();
@@ -651,10 +734,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
       try {
         const response = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/intake`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             businessId: "biz_victim_beta",
             amountCents: 500000,
@@ -678,10 +758,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         for (const token of ["valid-alpha-auditor-token", "valid-alpha-employee-token"]) {
           const intakeRes = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/intake`, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`
-            },
+            headers: ftdsHeaders(token, { "Content-Type": "application/json" }),
             body: JSON.stringify({
               amountCents: 100000,
               currency: "HTG",
@@ -695,10 +772,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
 
           const payoutRes = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/payout`, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`
-            },
+            headers: ftdsHeaders(token, { "Content-Type": "application/json" }),
             body: JSON.stringify({
               transferId: "trf_001",
               tillId: "till_001",
@@ -723,10 +797,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // Missing business_id
         const missingBizRes = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/verify-log`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             log: {
               id: "log_001",
@@ -742,10 +813,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // Foreign tenant business_id
         const foreignRes = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/verify-log`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             log: {
               id: "log_002",
@@ -846,10 +914,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
       try {
         const res = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/payout`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             transferId: "trf_victim_beta",
             tillId: "till_alpha",
@@ -877,10 +942,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
       try {
         const intakeRes = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/intake`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             senderName: "Attacker",
             beneficiaryName: "Receiver",
@@ -899,10 +961,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // Also verify that providing tillId without sessionId is rejected and does not mutate till balance
         const partialTillRes = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/intake`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             senderName: "Attacker",
             beneficiaryName: "Receiver",
@@ -936,10 +995,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
       try {
         const res = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/intake`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             senderName: "Alice",
             beneficiaryName: "Bob",
@@ -973,11 +1029,10 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
       try {
         const response = await fetch(`http://127.0.0.1:${port}/api/cash/transfers/intake`, {
           method: "POST",
-          headers: {
+          headers: ftdsHeaders("superadmin-with-home-biz-token", {
             "Content-Type": "application/json",
-            Authorization: "Bearer superadmin-with-home-biz-token",
             "x-business-id": "biz_managed_target"
-          },
+          }),
           body: JSON.stringify({
             amountCents: 100000,
             currency: "HTG",
@@ -1058,10 +1113,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 1. Owner attempting to invite SUPER_ADMIN
         const saRes = await fetch(`http://127.0.0.1:${port}/api/invitations/send`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             businessId: "biz_tenant_alpha",
             email: "hacker@external.com",
@@ -1074,10 +1126,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 2. Owner attempting to send invitation for foreign tenant
         const crossTenantRes = await fetch(`http://127.0.0.1:${port}/api/invitations/send`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             businessId: "biz_victim_beta",
             email: "colleague@tenant-alpha.com",
@@ -1195,10 +1244,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 2. Creator (manager_alpha_001) attempting to spoof approver.id to bypass Maker-Checker -> 403 IDENTITY_SPOOFING_DETECTED
         const spoofRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/approve`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-manager-token"
-          },
+          headers: ftdsHeaders("valid-alpha-manager-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_prop_001",
             approver: { id: "owner_alpha_001", name: "Fake Owner", role: "OWNER" },
@@ -1211,10 +1257,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 3. Creator (manager_alpha_001) attempting self-approval -> 403 SEGREGATION_OF_DUTIES_VIOLATION
         const selfApproveRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/approve`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-manager-token"
-          },
+          headers: ftdsHeaders("valid-alpha-manager-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_prop_001",
             proposal: sampleProposal
@@ -1227,10 +1270,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 4. Cross-tenant repayment IDOR on rec_victim_beta -> 403 TENANT_ISOLATION_VIOLATION (zero mutation)
         const crossRepayRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/repayment`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_victim_beta",
             amountCents: 100000,
@@ -1245,10 +1285,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 5. Distinct Owner (owner_alpha_001) in same tenant approving -> 200 OK
         const validApproveRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/approve`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_prop_001",
             proposal: sampleProposal
@@ -1279,10 +1316,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 2. Non-Admin (TELLER) -> 403 FORBIDDEN_ROLE
         const tellerRes = await fetch(`http://127.0.0.1:${port}/api/maintenance/prune-snapshots`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({ retentionDays: 90 })
         });
         expect(tellerRes.status).toBe(403);
@@ -1291,10 +1325,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 3. Invalid retentionDays -> 400 INVALID_RETENTION_DAYS
         const badRetentionRes = await fetch(`http://127.0.0.1:${port}/api/maintenance/prune-snapshots`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({ retentionDays: -5 })
         });
         expect(badRetentionRes.status).toBe(400);
@@ -1621,10 +1652,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 2. POST /api/maintenance/prune-snapshots deletes expired alpha snapshots (root + subcollection) and preserves ANNUAL & beta
         const pruneRes = await fetch(`http://127.0.0.1:${port}/api/maintenance/prune-snapshots`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({ retentionDays: 90 })
         });
         expect(pruneRes.status).toBe(200);
@@ -1638,10 +1666,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 3. POST /api/maintenance/ssot-cleanup strips redundant fields on alpha only
         const ssotRes = await fetch(`http://127.0.0.1:${port}/api/maintenance/ssot-cleanup`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({})
         });
         expect(ssotRes.status).toBe(200);
@@ -1735,10 +1760,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 1. ADMIN role succeeds on POST /api/payroll/receivables/approve for legacy business_id receivable -> 200
         const adminApproveRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/approve`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-admin-token"
-          },
+          headers: ftdsHeaders("valid-alpha-admin-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_legacy_snake",
             proposal: legacySnakeProposal
@@ -1752,10 +1774,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 2. TELLER role is rejected on POST /api/payroll/receivables/repayment -> 403 FORBIDDEN_ROLE
         const tellerRepayRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/repayment`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-user-token"
-          },
+          headers: ftdsHeaders("valid-alpha-user-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_legacy_snake",
             amountCents: 50000,
@@ -1769,10 +1788,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
         // 3. ACCOUNTANT role succeeds on POST /api/payroll/receivables/repayment -> 200
         const accountantRepayRes = await fetch(`http://127.0.0.1:${port}/api/payroll/receivables/repayment`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-accountant-token"
-          },
+          headers: ftdsHeaders("valid-alpha-accountant-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             receivableId: "rec_legacy_snake",
             amountCents: 50000,
@@ -1820,10 +1836,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
       try {
         const res = await fetch(`http://127.0.0.1:${port}/api/approvals/payroll/initiate`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             businessId: "biz_tenant_alpha",
             cycleId: "cyc_001",
@@ -1843,10 +1856,7 @@ describe("Phase D1, D1.1 & D1.2: Authentication, Authorization, IDOR & Multi-Ten
 
         const decideRes = await fetch(`http://127.0.0.1:${port}/api/approvals/inst_001/decide`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer valid-alpha-owner-token"
-          },
+          headers: ftdsHeaders("valid-alpha-owner-token", { "Content-Type": "application/json" }),
           body: JSON.stringify({
             businessId: "biz_tenant_alpha",
             action: "APPROVE",
