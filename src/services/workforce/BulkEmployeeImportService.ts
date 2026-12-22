@@ -25,7 +25,9 @@ import {
   evaluateBulkImportActorPermissions,
   stripUndefinedFields
 } from "../../domains/organization/services/orgResolutionShared";
+import { auth } from "../../lib/firebase";
 import { EmployeeRepository } from "../../repositories/EmployeeRepository";
+import { BadgeRepository } from "../../repositories/BadgeRepository";
 import { EventBus } from "../../modules/runtime/EventBus";
 import { finopsEventOrchestrator } from "../finopsEventOrchestrator";
 import { CacheInvalidationService } from "../performance/CacheInvalidationService";
@@ -954,11 +956,12 @@ export class BulkEmployeeImportService {
       businessId: plan.businessId
     }));
 
+    const senderUid = (actor?.uid || auth?.currentUser?.uid || "").trim();
+
     for (const row of validRows) {
       const stableId = row.employeeId || (row.registrationId ? `emp_${row.registrationId}` : undefined);
       const empId = stableId || generateDeterministicImportId("emp", plan.businessId, row.email);
       const inviteId = generateDeterministicImportId("inv", plan.businessId, row.email);
-      const badgeId = row.registrationId ? `bad_${row.registrationId}` : `bad_${empId}`;
       const contractId = generateDeterministicImportId("con", plan.businessId, row.email);
 
       const profileFields = row.operational_profile
@@ -995,7 +998,6 @@ export class BulkEmployeeImportService {
         contractType: row.contractType,
         payRegime: row.payRegime,
         ...(row.hireDate ? { hireDate: row.hireDate } : {}),
-        badgeId,
         isActive: true,
         is_active: true,
         status: "ACTIVE",
@@ -1013,6 +1015,7 @@ export class BulkEmployeeImportService {
         employeeId: empId,
         business_id: plan.businessId,
         businessId: plan.businessId,
+        ...(senderUid ? { senderId: senderUid } : {}),
         email: row.email,
         normalizedEmail: row.email.toLowerCase().trim(),
         name: row.name,
@@ -1031,32 +1034,6 @@ export class BulkEmployeeImportService {
         invitedAt: new Date().toISOString()
       }) as Invitation;
 
-      const badgeSig = `HMAC::${btoa(empId + plan.businessId).substring(0, 16).toUpperCase()}`;
-      const badgePayload = {
-        badge_id: badgeId,
-        employee_id: empId,
-        business_id: plan.businessId,
-        branch_id: row.branchId,
-        department_id: row.departmentId,
-        role: row.role,
-        signature: badgeSig
-      };
-
-      const newBadge: EmployeeBadge = stripUndefinedFields({
-        id: badgeId,
-        employeeId: empId,
-        business_id: plan.businessId,
-        branchId: row.branchId,
-        branch_name: row.branchName,
-        departmentId: row.departmentId,
-        department_name: row.departmentName,
-        role: row.role,
-        status: "PENDING",
-        issuedAt: new Date().toISOString(),
-        signature: badgeSig,
-        qrPayload: JSON.stringify(badgePayload)
-      }) as EmployeeBadge;
-
       const newContract: EmployeeContract = stripUndefinedFields({
         id: contractId,
         employeeId: empId,
@@ -1072,7 +1049,6 @@ export class BulkEmployeeImportService {
 
       createdEmployees.push(newEmp);
       createdInvitations.push(newInvite);
-      createdBadges.push(newBadge);
       createdContracts.push(newContract);
       logs.push(`Préparation de ${row.name} (${row.position}) -> Succursale: ${row.branchName}, Département: ${row.departmentName}`);
     }
@@ -1084,7 +1060,7 @@ export class BulkEmployeeImportService {
       const batchResult = await EmployeeRepository.createBulkImportBatch(
         createdEmployees,
         createdInvitations,
-        createdBadges,
+        [],
         createdContracts,
         sanitizedBranches,
         sanitizedDepts
@@ -1095,6 +1071,63 @@ export class BulkEmployeeImportService {
         typeof (batchResult as any).committedEmployeesCount === "number"
           ? (batchResult as any).committedEmployeesCount
           : createdEmployees.length;
+
+      // Best-effort server-authoritative badge issuance after employees commit.
+      // employee_badges writes are Admin-SDK-only (/api/staff/badges/generate).
+      if (auth?.currentUser && createdEmployees.length > 0) {
+        const fatalTenantBadgeErrors = new Set([
+          "MODULE_NOT_ENTITLED",
+          "ENTITLEMENT_DENIED",
+          "FEATURE_DISABLED",
+          "BADGE_HMAC_SECRET_MISSING",
+          "BADGE_HMAC_SECRET_INVALID",
+          "UNAUTHORIZED",
+          "FORBIDDEN",
+          "PERMISSION_DENIED"
+        ]);
+        const badgeActor = {
+          id: senderUid || auth.currentUser.uid,
+          name: actor?.name || auth.currentUser.displayName || "Import RH",
+          role: String(actor?.role || "OWNER")
+        };
+        let badgeSkippedCount = 0;
+        let lastBadgeError = "";
+
+        for (let idx = 0; idx < createdEmployees.length; idx++) {
+          const emp = createdEmployees[idx];
+          try {
+            const issued = await BadgeRepository.generateBadge({
+              employeeId: emp.id,
+              businessId: plan.businessId,
+              branchId: emp.branchId || emp.branch_id || "BRANCH_DEFAULT",
+              departmentId: emp.departmentId || emp.department_id || "DEP_DEFAULT",
+              role: String(emp.role || "EMPLOYEE"),
+              type: "QR",
+              actor: badgeActor,
+              initialStatus: "PENDING"
+            });
+            createdBadges.push(stripUndefinedFields(issued) as EmployeeBadge);
+            emp.badgeId = issued.id;
+          } catch (badgeErr: any) {
+            const code = String(badgeErr?.code || "");
+            lastBadgeError = badgeErr?.message || code || "Erreur de génération de badge";
+            if (fatalTenantBadgeErrors.has(code)) {
+              badgeSkippedCount += createdEmployees.length - idx;
+              break;
+            }
+            badgeSkippedCount++;
+          }
+        }
+
+        if (badgeSkippedCount > 0) {
+          logs.push(
+            `Avertissement badges : ${createdBadges.length} badge(s) généré(s), ${badgeSkippedCount} en attente (${lastBadgeError}). Les employés ont bien été importés.`
+          );
+          console.warn(
+            `[BulkEmployeeImportService] Best-effort badge issuance incomplete: issued=${createdBadges.length}, skipped=${badgeSkippedCount}, lastError=${lastBadgeError}`
+          );
+        }
+      }
 
       for (const branch of sanitizedBranches) {
         EventBus.publish(EventBus.createEvent({

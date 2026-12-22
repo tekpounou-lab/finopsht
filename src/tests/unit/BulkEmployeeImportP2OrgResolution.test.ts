@@ -11,6 +11,8 @@ import {
 } from "../../services/workforce/BulkEmployeeImportService";
 import { BranchRepository, DepartmentRepository } from "../../repositories/organization";
 import { EmployeeRepository } from "../../repositories/EmployeeRepository";
+import { BadgeRepository } from "../../repositories/BadgeRepository";
+import { auth } from "../../lib/firebase";
 import { BranchNormalizer } from "../../domains/organization/services/BranchNormalizer";
 import { DepartmentNormalizer } from "../../domains/organization/services/DepartmentNormalizer";
 import { Branch, Department, Role } from "../../types";
@@ -683,9 +685,84 @@ describe("FINOPS Bulk Employee Import P2 — Organizational Resolution & RBAC", 
       expect(result.createdDepartments[0].branch_id).toBe(result.createdBranches[0].id);
 
       for (const e of result.createdEmployees) expect(hasUndefinedValue(e)).toBe(false);
-      for (const inv of result.createdInvitations) expect(hasUndefinedValue(inv)).toBe(false);
+      for (const inv of result.createdInvitations) {
+        expect(hasUndefinedValue(inv)).toBe(false);
+        expect(inv.senderId).toBe(OWNER_ACTOR.uid);
+      }
       for (const badge of result.createdBadges) expect(hasUndefinedValue(badge)).toBe(false);
       for (const con of result.createdContracts) expect(hasUndefinedValue(con)).toBe(false);
+
+      // Verify client batch never attempts to write forbidden employee_badges docs
+      expect(batchSpy.mock.calls[0][2]).toEqual([]);
+      expect(result.createdBadges).toEqual([]);
+    });
+
+    it("keeps employee import successful and logs a warning when server badge generation fails with a tenant-level error", async () => {
+      const existingBranch = makeBranch({ id: "br_existing", name: "Bureau Central", code: "SUC-001" });
+      const existingDept = makeDepartment({ id: "dep_existing", branch_id: "br_existing", name: "Barber Shop", code: "DEP-001" });
+      const rows = [
+        {
+          displayName: "Jean One",
+          email: "jean.one@finops.ht",
+          position: "Barber",
+          role: "EMPLOYEE",
+          branch_name: "Bureau Central",
+          department_name: "Barber Shop"
+        },
+        {
+          displayName: "Marie Two",
+          email: "marie.two@finops.ht",
+          position: "Barber",
+          role: "EMPLOYEE",
+          branch_name: "Bureau Central",
+          department_name: "Barber Shop"
+        }
+      ];
+
+      const plan = BulkEmployeeImportService.resolveImportPlan(
+        BIZ_ID,
+        rows,
+        [existingBranch],
+        [existingDept],
+        [],
+        { actor: OWNER_ACTOR }
+      );
+
+      const batchSpy = vi.spyOn(EmployeeRepository, "createBulkImportBatch").mockResolvedValueOnce({
+        committedBatches: 1,
+        totalBatches: 1,
+        committedEmployeesCount: 2,
+        metaCommitted: true
+      } as any);
+
+      const { finopsEventOrchestrator } = await import("../../services/finopsEventOrchestrator");
+      const orchSpy = vi.spyOn(finopsEventOrchestrator, "emit").mockResolvedValueOnce(undefined as any);
+      const prevUser = (auth as any).currentUser;
+      (auth as any).currentUser = {
+        uid: OWNER_ACTOR.uid,
+        displayName: "Owner P2",
+        getIdToken: vi.fn().mockResolvedValue("fake-token")
+      };
+      const entitlementErr: any = new Error("Module attendance non souscrit");
+      entitlementErr.code = "MODULE_NOT_ENTITLED";
+      const badgeSpy = vi.spyOn(BadgeRepository, "generateBadge").mockRejectedValue(entitlementErr);
+
+      try {
+        const res = await BulkEmployeeImportService.executeImportPlan(plan, OWNER_ACTOR);
+        expect(res.success).toBe(true);
+        expect(res.importedEmployeesCount).toBe(2);
+        // Stops early on fatal tenant-level error instead of firing N doomed requests
+        expect(badgeSpy).toHaveBeenCalledTimes(1);
+        expect(res.createdBadges).toEqual([]);
+        expect(res.logs.some((l) => l.includes("Avertissement badges"))).toBe(true);
+        expect(batchSpy.mock.calls[0][1].every((inv: any) => inv.senderId === OWNER_ACTOR.uid)).toBe(true);
+        expect(batchSpy.mock.calls[0][2]).toEqual([]);
+      } finally {
+        (auth as any).currentUser = prevUser;
+        orchSpy.mockRestore();
+        badgeSpy.mockRestore();
+        batchSpy.mockRestore();
+      }
     });
 
     it("reports accurate partial-batch failure progress without miscounting metadata batch as 45 employees", async () => {

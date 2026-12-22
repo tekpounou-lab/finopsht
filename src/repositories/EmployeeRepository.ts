@@ -1,4 +1,4 @@
-import { db } from "../lib/firebase";
+import { auth, db } from "../lib/firebase";
 import { 
   doc, 
   getDoc, 
@@ -1031,11 +1031,12 @@ export class EmployeeRepository {
     }
     metaCommitted = true;
 
-    // Phase 2: Sequential Employee Chunks (max 45 employees = max 181 ops per batch <= 200 safety limit)
+    // Phase 2: Sequential Employee Chunks (max 45 employees = max 135 ops per batch <= 200 safety limit)
+    // Note: employee_badges are strictly server-authoritative (firestore.rules denies all client writes)
+    // and are issued post-commit via POST /api/staff/badges/generate.
     for (let i = 0; i < totalEmployees; i += CHUNK_SIZE) {
       const empChunk = employees.slice(i, i + CHUNK_SIZE);
       const invChunk = invitations.slice(i, i + CHUNK_SIZE);
-      const badgeChunk = badges.slice(i, i + CHUNK_SIZE);
       const contractChunk = contracts.slice(i, i + CHUNK_SIZE);
 
       const batch = writeBatch(db);
@@ -1055,12 +1056,11 @@ export class EmployeeRepository {
       });
 
       invChunk.forEach(inv => {
-        batch.set(doc(db, "invitations", inv.id), stripUndefinedFields(inv));
-        batchOpCount++;
-      });
-
-      badgeChunk.forEach(badge => {
-        batch.set(doc(db, "employee_badges", badge.id), stripUndefinedFields(badge));
+        const normalizedInv = stripUndefinedFields({ ...inv });
+        if (!normalizedInv.senderId && auth?.currentUser?.uid) {
+          normalizedInv.senderId = auth.currentUser.uid;
+        }
+        batch.set(doc(db, "invitations", inv.id), normalizedInv);
         batchOpCount++;
       });
 
