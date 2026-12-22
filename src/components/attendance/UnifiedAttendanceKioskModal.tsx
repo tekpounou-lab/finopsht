@@ -34,6 +34,7 @@ import { getLocalIP } from "../../data";
 import { Monitor, Laptop, Globe, Cpu } from "lucide-react";
 import { auth } from "../../lib/firebase";
 import { TrustedDeviceClient } from "../../services/security/TrustedDeviceClient";
+import { isUncertainAttendanceError } from "../../hooks/useQRScanner";
 
 export interface UnifiedAttendanceKioskModalProps {
   isOpen: boolean;
@@ -151,6 +152,8 @@ export function UnifiedAttendanceKioskModal({
   }, [isOpen, current_business_id]);
 
   const lastScannedCodeRef = useRef<{ code: string; time: number }>({ code: "", time: 0 });
+  const isProcessingRef = useRef(false);
+  const pendingIdempotencyKeysRef = useRef<Map<string, string>>(new Map());
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Cleanly close modal and forcefully release all camera hardware resources
@@ -344,6 +347,11 @@ export function UnifiedAttendanceKioskModal({
         return;
       }
 
+      // Synchronous single-flight lock prevents duplicate triggers before React flushes state
+      if (isProcessingRef.current) {
+        return;
+      }
+
       // Debounce duplicate camera trigger within 2.5 seconds
       const nowTs = Date.now();
       if (lastScannedCodeRef.current.code === payloadToProcess && nowTs - lastScannedCodeRef.current.time < 2500) {
@@ -351,6 +359,7 @@ export function UnifiedAttendanceKioskModal({
       }
       lastScannedCodeRef.current = { code: payloadToProcess, time: nowTs };
 
+      isProcessingRef.current = true;
       setIsProcessing(true);
       setScannerFeedback({
         status: "scanning",
@@ -420,6 +429,7 @@ export function UnifiedAttendanceKioskModal({
                 : `Idantite pa rekonèt ("${employeeId.substring(0, 24)}"). Anplwaye pa jwenn nan sistèm nan.`,
           });
           setIsProcessing(false);
+          isProcessingRef.current = false;
           return;
         }
 
@@ -474,6 +484,7 @@ export function UnifiedAttendanceKioskModal({
             message: badgeSec.message || "Validation de sécurité du badge refusée.",
           });
           setIsProcessing(false);
+          isProcessingRef.current = false;
           return;
         }
 
@@ -529,6 +540,7 @@ export function UnifiedAttendanceKioskModal({
             message: authDecision.reason,
           });
           setIsProcessing(false);
+          isProcessingRef.current = false;
           return;
         }
 
@@ -542,6 +554,7 @@ export function UnifiedAttendanceKioskModal({
             message: lockErr.message || "Période de paie verrouillée.",
           });
           setIsProcessing(false);
+          isProcessingRef.current = false;
           return;
         }
 
@@ -575,11 +588,19 @@ export function UnifiedAttendanceKioskModal({
             return;
           }
 
+          const canonicalBizId = authDecision.canonicalBusinessId || emp.business_id || current_business_id;
+          const attemptKeyScope = `IN:${canonicalBizId}:${emp.id}:${dateStr}`;
+          let scanIdempotencyKey = pendingIdempotencyKeysRef.current.get(attemptKeyScope);
+          if (!scanIdempotencyKey) {
+            scanIdempotencyKey = `qr_in_${emp.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            pendingIdempotencyKeysRef.current.set(attemptKeyScope, scanIdempotencyKey);
+          }
+
           try {
             const isBadgeScan = attendanceMethod !== "MANUAL";
             const session = await AttendanceRepository.checkIn({
               employeeId: emp.id,
-              businessId: authDecision.canonicalBusinessId || emp.business_id || current_business_id,
+              businessId: canonicalBizId,
               branchId: emp.branchId || branchId || "BRANCH_DEFAULT",
               method: attendanceMethod,
               deviceId: devMeta.deviceId,
@@ -589,6 +610,7 @@ export function UnifiedAttendanceKioskModal({
               deviceTime: timeStr,
               deviceTimezone: devMeta.deviceTimezone,
               deviceInfo: devMeta.userAgent,
+              idempotencyKey: scanIdempotencyKey,
               ...(isBadgeScan
                 ? {
                     badgeId: scannedBadgeId || activeBadge?.id,
@@ -597,6 +619,7 @@ export function UnifiedAttendanceKioskModal({
                   }
                 : {})
             });
+            pendingIdempotencyKeysRef.current.delete(attemptKeyScope);
 
             const newRecord: AttendanceRecord = {
               id: session.sessionId || "att_" + Math.random().toString(36).substring(2, 9),
@@ -640,6 +663,9 @@ export function UnifiedAttendanceKioskModal({
             setScannedQrString("");
             setEmpSearchQuery("");
           } catch (err: any) {
+            if (!isUncertainAttendanceError(err)) {
+              pendingIdempotencyKeysRef.current.delete(attemptKeyScope);
+            }
             playBeep("error");
             setScannerFeedback({
               status: "error",
@@ -674,12 +700,20 @@ export function UnifiedAttendanceKioskModal({
             return;
           }
 
+          const canonicalBizIdOut = authDecision.canonicalBusinessId || emp.business_id || current_business_id;
+          const attemptKeyScopeOut = `OUT:${canonicalBizIdOut}:${emp.id}:${exists.id}`;
+          let scanIdempotencyKeyOut = pendingIdempotencyKeysRef.current.get(attemptKeyScopeOut);
+          if (!scanIdempotencyKeyOut) {
+            scanIdempotencyKeyOut = `qr_out_${emp.id}_${exists.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            pendingIdempotencyKeysRef.current.set(attemptKeyScopeOut, scanIdempotencyKeyOut);
+          }
+
           try {
             const isBadgeScan = attendanceMethod !== "MANUAL";
             const session = await AttendanceRepository.checkOut({
               sessionId: exists.id,
               employeeId: emp.id,
-              businessId: authDecision.canonicalBusinessId || emp.business_id || current_business_id,
+              businessId: canonicalBizIdOut,
               method: attendanceMethod,
               actor: repoActorPayload,
               deviceId: devMeta.deviceId,
@@ -687,6 +721,7 @@ export function UnifiedAttendanceKioskModal({
               deviceTime: timeStr,
               deviceTimezone: devMeta.deviceTimezone,
               deviceInfo: devMeta.userAgent,
+              idempotencyKey: scanIdempotencyKeyOut,
               ...(isBadgeScan
                 ? {
                     badgeId: scannedBadgeId || activeBadge?.id,
@@ -695,6 +730,7 @@ export function UnifiedAttendanceKioskModal({
                   }
                 : {})
             });
+            pendingIdempotencyKeysRef.current.delete(attemptKeyScopeOut);
 
             const totalHours = session?.totalMinutes ? Number((session.totalMinutes / 60).toFixed(2)) : 8;
             let updatedRecToSave: AttendanceRecord | null = null;
@@ -740,6 +776,9 @@ export function UnifiedAttendanceKioskModal({
             setScannedQrString("");
             setEmpSearchQuery("");
           } catch (err: any) {
+            if (!isUncertainAttendanceError(err)) {
+              pendingIdempotencyKeysRef.current.delete(attemptKeyScopeOut);
+            }
             playBeep("error");
             setScannerFeedback({
               status: "error",
@@ -754,6 +793,7 @@ export function UnifiedAttendanceKioskModal({
           message: globalErr?.message || "Erreur de traitement du pointage.",
         });
       } finally {
+        isProcessingRef.current = false;
         setIsProcessing(false);
       }
     },

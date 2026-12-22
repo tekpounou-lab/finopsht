@@ -48,6 +48,23 @@ export default function CameraQrScanner({
   const isMountedRef = useRef(true);
   const lastScannedTimeRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const onScanSuccessRef = useRef(onScanSuccess);
+  const onScanErrorRef = useRef(onScanError);
+  const barcodeDetectorRef = useRef<any | null>(null);
+  const scanSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const availableDevicesRef = useRef<MediaDeviceInfo[]>([]);
+
+  useEffect(() => {
+    onScanSuccessRef.current = onScanSuccess;
+  }, [onScanSuccess]);
+
+  useEffect(() => {
+    onScanErrorRef.current = onScanError;
+  }, [onScanError]);
+
+  useEffect(() => {
+    availableDevicesRef.current = availableDevices;
+  }, [availableDevices]);
 
   // Stop current active media stream safely and release camera hardware
   const stopStream = useCallback(() => {
@@ -87,39 +104,45 @@ export default function CameraQrScanner({
     setIsTorchOn(false);
   }, []);
 
-  // Handle scanned decoded text
+  // Handle scanned decoded text using stable ref so parent re-renders NEVER restart the camera stream
   const handleDecoded = useCallback((decodedText: string) => {
+    const cleanText = decodedText ? decodedText.trim() : "";
+    if (!cleanText || !isMountedRef.current) return;
+
     const now = Date.now();
     // Debounce duplicate triggers within 2 seconds
     if (now - lastScannedTimeRef.current < 2000) return;
     lastScannedTimeRef.current = now;
 
-    if (decodedText && decodedText.trim() && isMountedRef.current) {
-      setFileScanSuccess("Badge QR identifié !");
-      setTimeout(() => {
-        if (isMountedRef.current) setFileScanSuccess(null);
-      }, 1800);
-      onScanSuccess(decodedText.trim());
+    setFileScanSuccess("Badge QR identifié !");
+    if (scanSuccessTimerRef.current) {
+      clearTimeout(scanSuccessTimerRef.current);
     }
-  }, [onScanSuccess]);
+    scanSuccessTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setFileScanSuccess(null);
+    }, 1800);
+    onScanSuccessRef.current(cleanText);
+  }, []);
 
-  // Frame scanner loop using BarcodeDetector API + jsQR fallback
+  // Frame scanner loop using cached BarcodeDetector API + jsQR fallback
   const scanVideoFrame = useCallback(() => {
     if (!isMountedRef.current) return;
     const video = videoRef.current;
-    
+
     if (video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.paused && !video.ended) {
       const videoWidth = video.videoWidth;
       const videoHeight = video.videoHeight;
 
       if (videoWidth > 0 && videoHeight > 0) {
-        // Fast path: Hardware BarcodeDetector if supported
+        // Fast path: Hardware BarcodeDetector (instantiated once per mount, never 60x/sec)
         if (typeof (window as any).BarcodeDetector !== "undefined") {
           try {
-            const barcodeDetector = new (window as any).BarcodeDetector({ formats: ["qr_code"] });
-            barcodeDetector.detect(video)
+            if (!barcodeDetectorRef.current) {
+              barcodeDetectorRef.current = new (window as any).BarcodeDetector({ formats: ["qr_code"] });
+            }
+            barcodeDetectorRef.current.detect(video)
               .then((barcodes: any[]) => {
-                if (barcodes && barcodes.length > 0 && barcodes[0]?.rawValue) {
+                if (isMountedRef.current && barcodes && barcodes.length > 0 && barcodes[0]?.rawValue) {
                   handleDecoded(barcodes[0].rawValue);
                 }
               })
@@ -202,13 +225,13 @@ export default function CameraQrScanner({
               setFileScanSuccess("QR Code détecté avec succès !");
               handleDecoded(code.data.trim());
             } else {
-              if (onScanError) {
-                onScanError("Aucun QR code lisible trouvé sur cette image. Veuillez utiliser une photo plus nette.");
+              if (onScanErrorRef.current) {
+                onScanErrorRef.current("Aucun QR code lisible trouvé sur cette image. Veuillez utiliser une photo plus nette.");
               }
             }
           } catch (err: any) {
-            if (onScanError) {
-              onScanError(err?.message || "Erreur de décodage de l'image.");
+            if (onScanErrorRef.current) {
+              onScanErrorRef.current(err?.message || "Erreur de décodage de l'image.");
             }
           } finally {
             setIsFileScanning(false);
@@ -337,7 +360,7 @@ export default function CameraQrScanner({
 
       // 3. Build resilient camera constraints
       let stream: MediaStream | null = null;
-      let usedDevice = availableDevices[selectedDeviceIndex];
+      let usedDevice = availableDevicesRef.current[selectedDeviceIndex];
 
       const constraintAttempts: MediaStreamConstraints[] = [];
 
@@ -461,9 +484,13 @@ export default function CameraQrScanner({
 
     return () => {
       isMountedRef.current = false;
+      if (scanSuccessTimerRef.current) {
+        clearTimeout(scanSuccessTimerRef.current);
+        scanSuccessTimerRef.current = null;
+      }
       stopStream();
     };
-  }, [retryTrigger, selectedDeviceIndex, scanVideoFrame, stopStream]);
+  }, [retryTrigger, selectedDeviceIndex, stopStream, scanVideoFrame]);
 
   return (
     <div className="w-full flex flex-col items-center gap-3">
