@@ -772,6 +772,7 @@ class PermissionServiceClass {
     }
 
     // 2. Fail-closed on inactive/expired/suspended/blocked subscription states
+    //    Keep "settings" accessible to OWNER so the company owner can renew/manage the tenant subscription.
     const upperStatus = String(this.subscriptionStatus || "").toUpperCase();
     if (
       upperStatus === "EXPIRED" ||
@@ -779,6 +780,9 @@ class PermissionServiceClass {
       upperStatus === "INACTIVE" ||
       upperStatus === "BLOCKED"
     ) {
+      if (modLower === "settings" && (this.activeRole === "OWNER" || this.activeRole === "OWNER_ADMIN")) {
+        return true;
+      }
       return false;
     }
 

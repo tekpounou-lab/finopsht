@@ -56,6 +56,9 @@ interface CFOReport {
     estimated_monthly_profit: number;
     forecast_justification: string;
   };
+  degradedMode?: boolean;
+  source?: "GEMINI_AI" | "DETERMINISTIC_FALLBACK" | string;
+  modelUsed?: string;
 }
 
 interface Message {
@@ -173,6 +176,11 @@ export default function CfoSidebar({ isOpen, onClose, currentBusiness, currentBr
       fr: "Risque de Dépassement",
       ht: "Risk depase bidjè",
       en: "Budget Overrun Risk"
+    },
+    degradedBadge: {
+      fr: "Analyse déterministe — mode dégradé",
+      ht: "Analiz detèminis — mòd degrade",
+      en: "Deterministic analysis — degraded mode"
     },
     presetAudits: [
       {
@@ -421,6 +429,16 @@ export default function CfoSidebar({ isOpen, onClose, currentBusiness, currentBr
                       {/* AI Report Data Renderer */}
                       {!isUser && msg.report && (
                         <div className="mt-4 pt-4 border-t border-slate-800/80 space-y-3" id="cfo-analysis-cards">
+                          {(msg.report.degradedMode === true || msg.report.source === "DETERMINISTIC_FALLBACK") && (
+                            <div
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] font-bold text-amber-300 flex items-center gap-1.5"
+                              role="status"
+                              data-testid="cfo-sidebar-degraded-badge"
+                            >
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>{dict.degradedBadge[currentLang]}</span>
+                            </div>
+                          )}
                           
                           {/* 1. Health Score Ring & Highlight Metrics */}
                           <div className="bg-slate-950/40 rounded-xl p-3 border border-slate-800/50">

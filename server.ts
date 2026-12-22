@@ -174,48 +174,126 @@ function getCleanErrorMessage(error: any): string {
   return typeof error === "string" ? error : (error.message || error.toString());
 }
 
+export const CFO_GEMINI_MODELS = [
+  "gemini-flash-lite-latest",
+  "gemini-3.1-flash-lite",
+  "gemini-flash-latest",
+] as const;
+export const CFO_ANALYZE_TIME_BUDGET_MS = 7500;
+export const CFO_NARRATIVE_TIME_BUDGET_MS = 7500;
+
+function createAbortError(reason: string): Error {
+  try {
+    return new DOMException(reason, "AbortError");
+  } catch {
+    const err = new Error(reason);
+    err.name = "AbortError";
+    return err;
+  }
+}
+
+async function runWithAbortDeadline<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  remainingMs: number,
+  reason = "CFO_TIME_BUDGET_EXCEEDED"
+): Promise<T> {
+  if (remainingMs <= 0) {
+    throw createAbortError(reason);
+  }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const abortErr = createAbortError(reason);
+      controller.abort(abortErr);
+      reject(abortErr);
+    }, remainingMs);
+  });
+  try {
+    return await Promise.race([fn(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Exponential backoff retry helper specifically designed to handle rate-limiting (429 / Quota Exhaustion) & 503 Service Unavailable / High Demand
-async function executeWithBackoff<T>(
-  fn: (modelName?: string) => Promise<T>,
+export async function executeWithBackoff<T>(
+  fn: (modelName?: string, abortSignal?: AbortSignal) => Promise<T>,
   retries = 2,
   delay = 800,
-  fallbackModels: string[] = []
+  fallbackModels: readonly string[] = [],
+  deadlineMs?: number
 ): Promise<T> {
   const currentModel = fallbackModels[0];
+  const remainingBeforeAttempt = deadlineMs !== undefined ? deadlineMs - Date.now() : undefined;
+  if (remainingBeforeAttempt !== undefined && remainingBeforeAttempt <= 0) {
+    throw createAbortError("CFO_TIME_BUDGET_EXCEEDED");
+  }
   try {
+    if (remainingBeforeAttempt !== undefined) {
+      return await runWithAbortDeadline(
+        (signal) => fn(currentModel, signal),
+        remainingBeforeAttempt
+      );
+    }
     return await fn(currentModel);
   } catch (error: any) {
-    const errorMsg = String(error.message || error).toLowerCase();
-    const isTransientError = 
-      error.status === 429 || 
-      error.statusCode === 429 ||
-      error.status === 503 ||
-      error.statusCode === 503 ||
-      error.status === 500 ||
-      error.status === 502 ||
-      error.status === 504 ||
-      errorMsg.includes("429") || 
+    const errorMsg = String(error?.message || error).toLowerCase();
+    if (
+      errorMsg.includes("cfo_time_budget_exceeded") ||
+      (deadlineMs !== undefined && Date.now() >= deadlineMs)
+    ) {
+      throw error;
+    }
+
+    const isTransientError =
+      error?.status === 429 ||
+      error?.statusCode === 429 ||
+      error?.status === 503 ||
+      error?.statusCode === 503 ||
+      error?.status === 404 ||
+      error?.statusCode === 404 ||
+      error?.status === 500 ||
+      error?.statusCode === 500 ||
+      error?.status === 502 ||
+      error?.statusCode === 502 ||
+      error?.status === 504 ||
+      error?.statusCode === 504 ||
+      errorMsg.includes("429") ||
       errorMsg.includes("503") ||
+      errorMsg.includes("no longer available") ||
       errorMsg.includes("unavailable") ||
       errorMsg.includes("high demand") ||
       errorMsg.includes("temporary") ||
       errorMsg.includes("overloaded") ||
-      errorMsg.includes("quota") || 
+      errorMsg.includes("quota") ||
       errorMsg.includes("exhausted") ||
       errorMsg.includes("rate limit") ||
       errorMsg.includes("too many requests") ||
       errorMsg.includes("try again later");
 
-    const isSpendCap = 
-      errorMsg.includes("spending cap") || 
-      errorMsg.includes("spend cap") || 
+    const isSpendCap =
+      errorMsg.includes("spending cap") ||
+      errorMsg.includes("spend cap") ||
       errorMsg.includes("billing");
 
     if (isTransientError && !isSpendCap && retries > 0) {
       const nextFallbackModels = fallbackModels.length > 1 ? fallbackModels.slice(1) : fallbackModels;
-      console.info(`[Gemini API] Retrying request with model '${nextFallbackModels[0] || 'gemini-2.5-flash'}'... (${retries} retries left)`);
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      return executeWithBackoff(fn, retries - 1, Math.round(delay * 1.5), nextFallbackModels);
+      if (deadlineMs !== undefined) {
+        const remainingForBackoff = deadlineMs - Date.now();
+        if (remainingForBackoff <= 250) {
+          throw createAbortError("CFO_TIME_BUDGET_EXCEEDED");
+        }
+        const boundedDelay = Math.min(delay, remainingForBackoff - 200);
+        console.info(`[Gemini API] Retrying request with model '${nextFallbackModels[0] || CFO_GEMINI_MODELS[0]}'... (${retries} retries left, ${Math.round(remainingForBackoff)}ms budget left)`);
+        if (boundedDelay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, boundedDelay));
+        }
+      } else {
+        console.info(`[Gemini API] Retrying request with model '${nextFallbackModels[0] || CFO_GEMINI_MODELS[0]}'... (${retries} retries left)`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      return executeWithBackoff(fn, retries - 1, Math.round(delay * 1.5), nextFallbackModels, deadlineMs);
     }
     throw error;
   }
@@ -631,7 +709,12 @@ export async function createApp() {
           (typeof req.body?.business_id === "string" ? req.body.business_id.trim() : "") ||
           (typeof req.query?.businessId === "string" ? req.query.businessId.trim() : "");
         if (!businessId || isInvalidTenantId(businessId)) {
-          return next();
+          return res.status(403).json({
+            success: false,
+            error: "MISSING_TENANT_CONTEXT",
+            code: "MISSING_TENANT_CONTEXT",
+            message: "Contexte d'entreprise (business_id) requis pour vérifier l'abonnement du tenant."
+          });
         }
         const check = await enforceServerModuleEntitlement(
           getAdminFirestore(),
@@ -4535,7 +4618,12 @@ export async function createApp() {
           security_level: evaluation.securityLevel
         });
 
-        return res.json(fallback);
+        return res.json({
+          ...fallback,
+          degradedMode: true,
+          source: "DETERMINISTIC_FALLBACK",
+          modelUsed: "DETERMINISTIC_FALLBACK",
+        });
       }
 
       // Defensively clean and compress raw lists to prevent huge prompt text payloads
@@ -4629,31 +4717,35 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
       let success = false;
       let finalParsedData: any = null;
       let lastError: any = null;
+      let modelUsed: string = CFO_GEMINI_MODELS[0];
+      const deadlineMs = Date.now() + CFO_ANALYZE_TIME_BUDGET_MS;
 
-      while (attempts < 3 && !success) {
+      while (attempts < 2 && !success && Date.now() < deadlineMs) {
         attempts++;
         try {
-          if (attempts > 1) {
-            await new Promise((resolve) => setTimeout(resolve, 1000 * (attempts - 1)));
-          }
           const attemptPrompt = prompt + (attempts > 1 
             ? `\n\n(IMPORTANT RETRY INSTRUCTION: The previous attempt failed validation/parsing with error: "${lastError?.message || 'Invalid JSON'}".\nEnsure your response is absolutely valid JSON matching the exact schema with no trailing commas, no missing quotes, and no extra brackets.)`
             : "");
 
           const response = await executeWithBackoff(
-            (modelOverride) =>
-              ai!.models.generateContent({
-                model: modelOverride || "gemini-2.5-flash",
+            (modelOverride, abortSignal) => {
+              const targetModel = modelOverride || CFO_GEMINI_MODELS[0];
+              modelUsed = targetModel;
+              return ai!.models.generateContent({
+                model: targetModel,
                 contents: attemptPrompt,
                 config: {
                   responseMimeType: "application/json",
                   responseSchema: cfoGeminiSchema,
                   temperature: 0.2,
+                  abortSignal,
                 },
-              }),
-            2,
-            800,
-            ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"]
+              });
+            },
+            1,
+            300,
+            CFO_GEMINI_MODELS,
+            deadlineMs
           );
 
           let responseText = response.text?.trim() || "{}";
@@ -4753,10 +4845,13 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
             errMsg.includes("503") ||
             errMsg.includes("unavailable") ||
             errMsg.includes("high demand") ||
+            errMsg.includes("cfo_time_budget_exceeded") ||
+            errMsg.includes("abort") ||
+            errMsg.includes("timeout") ||
             errMsg.includes("overloaded");
 
           if (isNetworkOrQuotaError) {
-            console.info("[AI CFO Analysis] Transient rate limit or network event encountered. Activating local FinancialRatioEngine deterministic analysis.");
+            console.info("[AI CFO Analysis] Transient rate limit, timeout, or network event encountered. Activating local FinancialRatioEngine deterministic analysis.");
             break;
           }
           console.info(`[AI CFO Analysis Attempt ${attempts} Retry]: ${getCleanErrorMessage(error)}`);
@@ -4787,9 +4882,14 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
           security_level: evaluation.securityLevel
         });
 
-        res.json(finalParsedData);
+        res.json({
+          ...finalParsedData,
+          degradedMode: false,
+          source: "GEMINI_AI",
+          modelUsed,
+        });
       } else {
-        throw lastError || new Error("Failed to generate valid JSON meeting the schema requirements after 3 attempts.");
+        throw lastError || new Error("Failed to generate valid JSON meeting the schema requirements within the CFO time budget.");
       }
 
     } catch (error: any) {
@@ -4841,6 +4941,7 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
           ...fallbackPayload,
           degradedMode: true,
           source: "DETERMINISTIC_FALLBACK",
+          modelUsed: "DETERMINISTIC_FALLBACK",
         });
       } catch (fatalError: any) {
         console.error("Fatal unhandled error in /api/cfo/analyze:", fatalError);
@@ -4993,14 +5094,16 @@ Schema:
         throw new Error("Gemini AI client is not initialized.");
       }
 
+      const narrativeDeadlineMs = Date.now() + CFO_NARRATIVE_TIME_BUDGET_MS;
       const response = await executeWithBackoff(
-        (modelOverride) =>
+        (modelOverride, abortSignal) =>
           ai!.models.generateContent({
-            model: modelOverride || "gemini-2.5-flash",
+            model: modelOverride || CFO_GEMINI_MODELS[0],
             contents: prompt,
             config: {
               responseMimeType: "application/json",
               temperature: 0.3,
+              abortSignal,
               responseSchema: {
                 type: Type.OBJECT,
                 properties: {
@@ -5013,9 +5116,10 @@ Schema:
               }
             }
           }),
-        2,
-        800,
-        ["gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"]
+        1,
+        300,
+        CFO_GEMINI_MODELS,
+        narrativeDeadlineMs
       );
 
       const responseText = response.text?.trim() || "{}";

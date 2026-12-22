@@ -59,12 +59,15 @@ export const Authorize: React.FC<AuthorizeProps> = ({
     }
     
     if (state === "ENTERPRISE_ONLY" || fallbackMode === "upgrade_banner") {
+      const role = String(PermissionService.getRole() || "").toUpperCase();
+      const isSubscriptionOwner = role === "OWNER" || role === "SUPER_ADMIN";
       return (
         <div className="p-6 bg-slate-900/60 border border-dashed border-amber-500/30 rounded-xl flex flex-col items-center justify-center text-center max-w-lg mx-auto">
           <Sparkles className="h-10 w-10 text-amber-400 mb-3" />
           <h3 className="font-semibold text-slate-100 tracking-tight">Module Non Inclus</h3>
           <p className="text-sm text-slate-400 mt-1 max-w-sm">
-            Le module <strong className="text-slate-200">{moduleLabel}</strong> n'est pas inclus dans votre forfait actuel ({planLabel}).
+            Le module <strong className="text-slate-200">{moduleLabel}</strong> n'est pas inclus dans le forfait actuel de votre entreprise ({planLabel}).
+            {!isSubscriptionOwner && " Contactez le propriétaire (OWNER) de votre entreprise. Aucun abonnement individuel n'est requis."}
           </p>
         </div>
       );
@@ -127,16 +130,21 @@ export const Authorize: React.FC<AuthorizeProps> = ({
         return <>{customFallback}</>;
       }
 
+      const role = String(PermissionService.getRole() || "").toUpperCase();
+      const isSubscriptionOwner = role === "OWNER" || role === "SUPER_ADMIN";
       return (
         <div className="p-6 bg-rose-50 border border-rose-200 rounded-xl flex flex-col items-center justify-center text-center max-w-md mx-auto">
           <AlertCircle className="h-8 w-8 text-rose-600 mb-2" />
           <h3 className="font-semibold text-rose-900 tracking-tight">Limite de licence atteinte</h3>
           <p className="text-xs text-rose-700 mt-1">
-            {limitRes.message || `La limite d'utilisation de ${limitCheck.key} pour votre forfait a été dépassée.`}
+            {limitRes.message || `La limite d'utilisation de ${limitCheck.key} pour le forfait de votre entreprise a été dépassée.`}
+            {!isSubscriptionOwner && " Contactez le propriétaire (OWNER) de votre entreprise. Aucun abonnement individuel n'est requis."}
           </p>
-          <button className="mt-4 px-4 py-1.5 bg-rose-600 text-white rounded-lg text-xs font-medium hover:bg-rose-700 transition">
-            Mettre à niveau mon abonnement
-          </button>
+          {isSubscriptionOwner && (
+            <button className="mt-4 px-4 py-1.5 bg-rose-600 text-white rounded-lg text-xs font-medium hover:bg-rose-700 transition">
+              Gérer l'abonnement de l'entreprise
+            </button>
+          )}
         </div>
       );
     }

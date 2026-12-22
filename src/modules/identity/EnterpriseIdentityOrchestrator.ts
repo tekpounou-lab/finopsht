@@ -1190,7 +1190,15 @@ export class EnterpriseIdentityOrchestrator {
       return "SUPER_ADMIN";
     }
 
-    if (accStatus === "SUSPENDED" || (profile as any)?.status === "SUSPENDED") {
+    const inactiveStatuses = new Set(["SUSPENDED", "DISABLED", "INACTIVE", "REVOKED", "BLOCKED", "TERMINATED"]);
+    const normalizedAccStatus = String(accStatus || "").trim().toUpperCase();
+    const normalizedProfileStatus = String((profile as any)?.status || "").trim().toUpperCase();
+    const normalizedEmpStatus = String(employee?.status || "").trim().toUpperCase();
+    if (
+      inactiveStatuses.has(normalizedAccStatus) ||
+      inactiveStatuses.has(normalizedProfileStatus) ||
+      inactiveStatuses.has(normalizedEmpStatus)
+    ) {
       return "SUSPENDED";
     }
 

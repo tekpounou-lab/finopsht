@@ -30,6 +30,9 @@ export interface CFOReport {
     security_level: string;
     masked_fields?: string[];
   };
+  degradedMode?: boolean;
+  source?: "GEMINI_AI" | "DETERMINISTIC_FALLBACK" | string;
+  modelUsed?: string;
 }
 
 export interface AICFOChatMessage {
@@ -232,7 +235,10 @@ export class AICFOChatService {
         role: userContext.role,
         permission_result: "ALLOW_LOCAL_FALLBACK",
         security_level: "INTERNAL"
-      }
+      },
+      degradedMode: true,
+      source: "DETERMINISTIC_FALLBACK",
+      modelUsed: "DETERMINISTIC_FALLBACK"
     };
   }
 }
