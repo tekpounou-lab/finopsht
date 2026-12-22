@@ -131,9 +131,11 @@ import { transferRouter } from "../../../routes/transferRoutes";
 import { ServerInternalTransferEngine } from "../../../domains/cash/services/ServerInternalTransferEngine";
 import {
   ApprovalQueueWidget,
+  TransferCardActionControls,
   canActorApproveTransferInScope,
   resolveApprovalQueueAuthorization
 } from "../../../components/cash/ApprovalQueueWidget";
+import { resolveActorLinkedEmployeeIdentity } from "../../../components/cash/CashConsole";
 import { PermissionService } from "../../../services/PermissionService";
 import { CashManagementRepository } from "../../../repositories/CashManagementRepository";
 import * as resilientFirestoreModule from "../../../utils/resilientFirestore";
@@ -956,4 +958,140 @@ describe("Gate 21C — Workflow d'autorisation des transferts vers une caisse (1
     expect(after[0].status).toBe("EXECUTED");
     expect(after[0].receipt_status).toBe("PENDING_RECEIPT");
   });
+
+  // =========================================================================
+  // SCÉNARIO 13 : Résolution d'identité & succursale du caissier destinataire
+  // =========================================================================
+  it("13. Resolves destination teller employeeId and branch_id even when directory listing is restricted", () => {
+    // Case A: employees array is empty (EmployeeRepository.canListAll === false) but FinanceLedger passes currentUser.employeeId
+    const resolvedFromProp = resolveActorLinkedEmployeeIdentity({
+      currentUser: {
+        id: "uid_teller_1",
+        employeeId: "emp_teller_1",
+        name: "Jean Caissier",
+        role: "JUNIOR_TELLER",
+        email: "teller1@finops.ht"
+      },
+      employees: []
+    });
+    expect(resolvedFromProp.ids.has("uid_teller_1")).toBe(true);
+    expect(resolvedFromProp.ids.has("emp_teller_1")).toBe(true);
+
+    // Case B: branch_id only exists on the linked employee document (absent on users/{uid})
+    const resolvedFromEmp = resolveActorLinkedEmployeeIdentity({
+      currentUser: {
+        id: "uid_teller_1",
+        name: "Jean Caissier",
+        role: "JUNIOR_TELLER",
+        email: "teller1@finops.ht"
+      },
+      employees: [
+        {
+          id: "emp_teller_1",
+          firebase_uid: "uid_teller_1",
+          email: "teller1@finops.ht",
+          name: "Jean Caissier",
+          role: "JUNIOR_TELLER",
+          branch_id: BRANCH_1,
+          status: "ACTIVE",
+          operational_profile: "teller"
+        } as any
+      ]
+    });
+    expect(resolvedFromEmp.ids.has("emp_teller_1")).toBe(true);
+    expect(resolvedFromEmp.branchId).toBe(BRANCH_1);
+    expect(resolvedFromEmp.hasInactiveRecord).toBe(false);
+    expect(resolvedFromEmp.hasIncompatibleProfile).toBe(false);
+  });
+
+  // =========================================================================
+  // SCÉNARIO 14 : Boutons d'action inline sur la carte de transfert historique
+  // =========================================================================
+  it("14. TransferCardActionControls renders inline accept/reject for approvers and confirm/refuse physical receipt strictly for destination teller", () => {
+    const pendingTransfer: InternalTransfer = {
+      id: "trf_card_pending",
+      business_id: BIZ_A,
+      branch_id: BRANCH_1,
+      source_type: "SAFE",
+      source_id: "safe_br1_htg",
+      source_name: "Coffre Succursale",
+      destination_type: "TILL",
+      destination_id: "till_br1_htg",
+      destination_name: "Caisse Guichet 01",
+      amount_cents: 50_000,
+      currency: "HTG",
+      status: "PENDING_APPROVAL",
+      initiator_id: "uid_head_teller",
+      initiator_name: "Chef Caissier",
+      initiator_role: "HEAD_TELLER",
+      description: "Approvisionnement caisse",
+      created_at: "2026-12-21T10:00:00.000Z"
+    };
+
+    // 1. Authorized MANAGER (not initiator, same branch) sees inline Accept & Reject buttons on the card
+    PermissionService.init(
+      "MANAGER",
+      ["transfer.approve", "transfer.reject", "cash.supervise", "cash.transfer"],
+      {} as any,
+      "ENTERPRISE",
+      "ACTIVE",
+      BIZ_A
+    );
+    const managerCardHtml = renderToStaticMarkup(
+      React.createElement(TransferCardActionControls, {
+        transfer: pendingTransfer,
+        currentUser: { id: "uid_mgr_br1", name: "Manager", role: "MANAGER", branch_id: BRANCH_1 },
+        assignedTillIds: [],
+        onTransferUpdated: () => {}
+      })
+    );
+    expect(managerCardHtml).toContain("Accepter le transfert");
+    expect(managerCardHtml).toContain("Rejeter le transfert");
+
+    // 2. Destination teller on PENDING_APPROVAL does NOT get accounting buttons, sees clear Step 1 explanation
+    PermissionService.init("JUNIOR_TELLER", ["cash.operate"], {} as any, "ENTERPRISE", "ACTIVE", BIZ_A);
+    const tellerPendingCardHtml = renderToStaticMarkup(
+      React.createElement(TransferCardActionControls, {
+        transfer: pendingTransfer,
+        currentUser: { id: "uid_teller_1", name: "Jean Caissier", role: "JUNIOR_TELLER", branch_id: BRANCH_1 },
+        assignedTillIds: ["till_br1_htg"],
+        onTransferUpdated: () => {}
+      })
+    );
+    expect(tellerPendingCardHtml).not.toContain("Accepter le transfert");
+    expect(tellerPendingCardHtml).not.toContain("Rejeter le transfert");
+    expect(tellerPendingCardHtml).toContain("Étape 1");
+
+    // 3. Once EXECUTED + PENDING_RECEIPT, destination teller sees inline Confirm & Refuse physical receipt buttons directly on the card
+    const executedPendingReceipt: InternalTransfer = {
+      ...pendingTransfer,
+      id: "trf_card_exec_rcpt",
+      status: "EXECUTED",
+      receipt_status: "PENDING_RECEIPT",
+      approver_id: "uid_mgr_br1",
+      approver_name: "Manager"
+    };
+    const tellerReceiptCardHtml = renderToStaticMarkup(
+      React.createElement(TransferCardActionControls, {
+        transfer: executedPendingReceipt,
+        currentUser: { id: "uid_teller_1", name: "Jean Caissier", role: "JUNIOR_TELLER", branch_id: BRANCH_1 },
+        assignedTillIds: ["till_br1_htg"],
+        onTransferUpdated: () => {}
+      })
+    );
+    expect(tellerReceiptCardHtml).toContain("Confirmer la réception");
+    expect(tellerReceiptCardHtml).toContain("Signaler un refus physique");
+
+    // 4. Other teller (not assigned to destination till) does NOT see receipt buttons
+    const otherTellerCardHtml = renderToStaticMarkup(
+      React.createElement(TransferCardActionControls, {
+        transfer: executedPendingReceipt,
+        currentUser: { id: "uid_teller_2", name: "Autre Caissier", role: "JUNIOR_TELLER", branch_id: BRANCH_1 },
+        assignedTillIds: ["till_other"],
+        onTransferUpdated: () => {}
+      })
+    );
+    expect(otherTellerCardHtml).toBe("");
+  });
 });
+

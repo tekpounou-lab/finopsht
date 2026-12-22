@@ -1,6 +1,15 @@
 import { FeatureMatrix } from "../repositories";
 import { finopsEventOrchestrator } from "./finopsEventOrchestrator";
 import { auth } from "../lib/firebase";
+import { normalizeSaasModuleId } from "../constants/saasModules";
+import { DEFAULT_SUBSCRIPTION_PLANS } from "../constants/subscriptionPlans";
+import {
+  EffectiveTenantEntitlements,
+  QuotaKey,
+  checkModuleEntitlement,
+  checkQuotaAllowance,
+  normalizeCanonicalPlanId,
+} from "./billing/SaaSEntitlementEngine";
 
 export type FeatureFlagState = "ENABLED" | "DISABLED" | "BETA" | "ENTERPRISE_ONLY" | "HIDDEN" | "COMING_SOON" | "DEPRECATED";
 
@@ -605,6 +614,7 @@ class PermissionServiceClass {
   // Subscription parameters
   private subscriptionPlan: "TRIAL" | "STARTER" | "PROFESSIONAL" | "BUSINESS" | "ENTERPRISE" | "FREE_TIER" | string = "STARTER";
   private subscriptionStatus: "ACTIVE" | "EXPIRED" | "TRIAL" | "GRACE_PERIOD" | "BLOCKED" | "NONE" | "PENDING" | string = "ACTIVE";
+  private effectiveEntitlements: EffectiveTenantEntitlements | null = null;
 
   // Dynamic admin-configured role-to-module authorization matrix
   private roleModuleMatrix: Record<string, Record<string, boolean>> = DEFAULT_SYSTEM_ROLE_MODULE_MATRIX;
@@ -642,14 +652,27 @@ class PermissionServiceClass {
     subscriptionPlan?: "TRIAL" | "STARTER" | "PROFESSIONAL" | "BUSINESS" | "ENTERPRISE" | "FREE_TIER" | string,
     subscriptionStatus?: "ACTIVE" | "EXPIRED" | "TRIAL" | "GRACE_PERIOD" | "BLOCKED" | "NONE" | "PENDING" | string,
     businessId?: string | null,
-    roleModuleMatrix?: Record<string, Record<string, boolean>>
+    roleModuleMatrix?: Record<string, Record<string, boolean>>,
+    effectiveEntitlements?: EffectiveTenantEntitlements | null
   ) {
     this.activeRole = (role && typeof role === "string" && role.trim()) ? role.trim().toUpperCase() : "UNASSIGNED";
     this.permissions = (permissions || []).map(p => p.toLowerCase());
     this.features = features || {};
-    this.subscriptionPlan = subscriptionPlan || "STARTER";
-    this.subscriptionStatus = subscriptionStatus || "ACTIVE";
+    this.subscriptionPlan = (subscriptionPlan || effectiveEntitlements?.planId || "STARTER").toUpperCase();
+    this.subscriptionStatus = (subscriptionStatus || effectiveEntitlements?.status || "ACTIVE").toUpperCase();
     this.businessId = businessId || null;
+    if (effectiveEntitlements !== undefined) {
+      this.effectiveEntitlements = effectiveEntitlements;
+    } else {
+      // Clear stale effectiveEntitlements if caller explicitly re-inits without them for a different tenant/plan
+      if (
+        this.effectiveEntitlements &&
+        (this.effectiveEntitlements.businessId !== this.businessId ||
+          normalizeCanonicalPlanId(this.effectiveEntitlements.planId) !== normalizeCanonicalPlanId(this.subscriptionPlan))
+      ) {
+        this.effectiveEntitlements = null;
+      }
+    }
     this.roleModuleMatrix = roleModuleMatrix && Object.keys(roleModuleMatrix).length > 0 
       ? roleModuleMatrix 
       : DEFAULT_SYSTEM_ROLE_MODULE_MATRIX;
@@ -671,6 +694,112 @@ class PermissionServiceClass {
     }
 
     this.notifyListeners();
+  }
+
+  /**
+   * Hydrates authoritative live EffectiveTenantEntitlements directly from SaaSEntitlementEngine / Server API
+   * and triggers reactive UI refresh across Sidebar, DashboardShell, and RouteGuards.
+   */
+  public setEffectiveEntitlements(entitlements: EffectiveTenantEntitlements | null): void {
+    this.effectiveEntitlements = entitlements;
+    if (entitlements) {
+      if (entitlements.planId) this.subscriptionPlan = entitlements.planId.toUpperCase();
+      if (entitlements.status) this.subscriptionStatus = entitlements.status.toUpperCase();
+      // Mirror canonical module flags into this.features for backward compatibility
+      const nextFeatures: Record<string, boolean> = { ...(this.features as any) };
+      for (const [k, v] of Object.entries(entitlements.modules)) {
+        nextFeatures[k] = v;
+        nextFeatures[k.toLowerCase()] = v;
+      }
+      nextFeatures.ledger = Boolean(entitlements.modules.accounting);
+      nextFeatures.aicfo = Boolean(entitlements.modules.aiCfo);
+      nextFeatures.ai_cfo = Boolean(entitlements.modules.aiCfo);
+      nextFeatures.multi_branch = Boolean(entitlements.modules.multiBranch);
+      nextFeatures.commission_engine = Boolean(entitlements.modules.commissionEngine);
+      nextFeatures.audit_vault = Boolean(entitlements.modules.auditVault);
+      nextFeatures.custom_sla = Boolean(entitlements.modules.customSla);
+      nextFeatures.disaster_recovery = Boolean(entitlements.modules.disasterRecovery);
+      this.features = nextFeatures as any;
+    }
+    this.capabilityCache = {};
+    this.notifyListeners();
+  }
+
+  public getEffectiveEntitlements(): EffectiveTenantEntitlements | null {
+    return this.effectiveEntitlements;
+  }
+
+  /**
+   * Resolves explicit boolean flag in this.features for a module or its canonical aliases.
+   * Returns boolean when explicitly configured, or undefined when not specified.
+   */
+  private lookupExplicitFeatureFlag(moduleName: string): boolean | undefined {
+    if (!this.features || Object.keys(this.features).length === 0) return undefined;
+    const rawMap = this.features as Record<string, unknown>;
+    const lower = moduleName.toLowerCase();
+    const canonical = normalizeSaasModuleId(moduleName);
+
+    const candidates: string[] = [moduleName, lower];
+    if (canonical) {
+      candidates.push(canonical, canonical.toLowerCase());
+      if (canonical === "aiCfo") candidates.push("aiCfo", "aicfo", "ai_cfo");
+      if (canonical === "accounting") candidates.push("accounting", "ledger");
+      if (canonical === "multiBranch") candidates.push("multiBranch", "multi_branch", "multibranch");
+      if (canonical === "commissionEngine") candidates.push("commissionEngine", "commission_engine", "crm", "pos");
+      if (canonical === "auditVault") candidates.push("auditVault", "audit_vault", "forensic_hash_verifier");
+      if (canonical === "customSla") candidates.push("customSla", "custom_sla", "dedicatedSupport");
+      if (canonical === "disasterRecovery") candidates.push("disasterRecovery", "disaster_recovery");
+    }
+
+    for (const key of candidates) {
+      if (typeof rawMap[key] === "boolean") {
+        return rawMap[key] as boolean;
+      }
+    }
+    return undefined;
+  }
+
+  private isModuleAllowedBySubscription(moduleName: string): boolean {
+    const modLower = moduleName.toLowerCase();
+    const canonicalMod = normalizeSaasModuleId(moduleName);
+
+    // 1. Authoritative EffectiveTenantEntitlements (Gate 22 SSOT) takes 100% precedence
+    if (this.effectiveEntitlements && canonicalMod) {
+      return checkModuleEntitlement(this.effectiveEntitlements, canonicalMod).allowed;
+    }
+
+    // 2. Fail-closed on inactive/expired/suspended/blocked subscription states
+    const upperStatus = String(this.subscriptionStatus || "").toUpperCase();
+    if (
+      upperStatus === "EXPIRED" ||
+      upperStatus === "SUSPENDED" ||
+      upperStatus === "INACTIVE" ||
+      upperStatus === "BLOCKED"
+    ) {
+      return false;
+    }
+
+    // 3. Respect explicit feature matrix flags (both true and false!) so SUPER_ADMIN plan edits & overrides apply dynamically
+    const explicitFlag = this.lookupExplicitFeatureFlag(moduleName);
+    if (explicitFlag !== undefined) {
+      return explicitFlag;
+    }
+
+    // 4. Fallback to canonical DEFAULT_SUBSCRIPTION_PLANS ONLY when neither effectiveEntitlements nor explicit feature flag exists
+    const normPlan = normalizeCanonicalPlanId(this.subscriptionPlan);
+    const defaultPlan = DEFAULT_SUBSCRIPTION_PLANS.find(
+      (p) => normalizeCanonicalPlanId(p.id) === normPlan
+    );
+    if (defaultPlan && canonicalMod) {
+      return defaultPlan.featuresEnabled.some((f) => normalizeSaasModuleId(f) === canonicalMod);
+    }
+
+    // Legacy fallback for unmapped operational tabs (e.g. cash, documents, settings, employeeSpace)
+    if (this.subscriptionPlan === "STARTER" && ["aicfo", "bi", "accounting", "ledger"].includes(modLower)) {
+      return false;
+    }
+
+    return true;
   }
 
   /**
@@ -1264,7 +1393,7 @@ class PermissionServiceClass {
   }
 
   /**
-   * Checks if a high-fidelity workspace module is activated for the tenant, factoring in Subscription barriers.
+   * Checks if a high-fidelity workspace module is activated for the tenant, factoring in dynamic Subscription entitlements.
    */
   public hasModule(moduleName: string): boolean {
     if (!moduleName) return false;
@@ -1280,25 +1409,7 @@ class PermissionServiceClass {
       return true;
     }
 
-    // STRICT INVARIANT ADV-17B-02: Enforce subscription modules access limits for all tenant roles (including OWNER)
-    if (this.subscriptionPlan === "STARTER") {
-      // Starter Plan is restricted from AI CFO, Business Intelligence (Executive BI), and advanced ledger/accounting systems
-      if (["aicfo", "bi", "accounting", "ledger"].includes(modLower)) {
-        return false;
-      }
-    }
-
-    // STRICT INVARIANT ADV-17B-02: Feature matrix flags apply to all tenant roles (including OWNER)
-    if (this.features && Object.keys(this.features).length > 0) {
-      const featVal = this.features[modLower as keyof FeatureMatrix] ?? 
-        (modLower === "aicfo" ? (this.features as any).aiCfo : undefined) ??
-        (modLower === "ledger" ? this.features.accounting : undefined);
-      if (featVal === false) {
-        return false;
-      }
-    }
-
-    return true;
+    return this.isModuleAllowedBySubscription(moduleName);
   }
 
   /**
@@ -1327,7 +1438,7 @@ class PermissionServiceClass {
 
   /**
    * Evaluates if a given role is authorized to access a specific ERP module.
-   * Considers explicit Admin customizations from roleModuleMatrix, subscription gates, and standard role defaults.
+   * Considers explicit Admin customizations from roleModuleMatrix, dynamic subscription entitlements, and standard role defaults.
    */
   public hasRoleModuleAccess(roleOrCurrent?: string, moduleId?: string): boolean {
     if (!moduleId) return false;
@@ -1343,21 +1454,9 @@ class PermissionServiceClass {
       return false;
     }
 
-    // 3. STRICT INVARIANT ADV-17B-02: Subscription plan restrictions apply to ALL tenant roles (including OWNER)
-    if (this.subscriptionPlan === "STARTER") {
-      if (["aicfo", "bi", "accounting", "ledger"].includes(modLower)) {
-        return false;
-      }
-    }
-
-    // 4. STRICT INVARIANT ADV-17B-02: Global feature availability check (must be active for tenant)
-    if (this.features && Object.keys(this.features).length > 0) {
-      const featVal = this.features[modLower as keyof FeatureMatrix] ?? 
-        (modLower === "aicfo" ? (this.features as any).aiCfo : undefined) ??
-        (modLower === "ledger" ? this.features.accounting : undefined);
-      if (featVal === false) {
-        return false;
-      }
+    // 3. Dynamic SaaS Plan & Entitlement gate applies to ALL tenant roles (including OWNER)
+    if (!this.isModuleAllowedBySubscription(moduleId)) {
+      return false;
     }
 
     // 5. Business OWNER possesses sovereign access over enabled business modules
@@ -1439,61 +1538,90 @@ class PermissionServiceClass {
   }
 
   /**
-   * Evaluates dynamic feature states including beta, enterprise only, and custom statuses.
+   * Evaluates dynamic feature states from effective entitlements.
    */
   public getFeatureState(moduleName: string): FeatureFlagState {
-    const modLower = moduleName.toLowerCase();
-    
-    if (modLower === "aicfo") {
-      if (this.subscriptionPlan === "STARTER") return "ENTERPRISE_ONLY";
-      return "BETA";
+    if (this.activeRole === "SUPER_ADMIN") return "ENABLED";
+    if (!this.hasModule(moduleName)) {
+      const upperStatus = String(this.subscriptionStatus || "").toUpperCase();
+      if (upperStatus === "EXPIRED" || upperStatus === "SUSPENDED" || upperStatus === "INACTIVE" || upperStatus === "BLOCKED") {
+        return "DISABLED";
+      }
+      return "ENTERPRISE_ONLY";
     }
-
-    if (modLower === "bi") {
-      if (this.subscriptionPlan === "STARTER") return "ENTERPRISE_ONLY";
-      return "ENABLED";
-    }
-
-    const isEnabled = !!this.features[modLower as keyof FeatureMatrix];
-    if (!isEnabled) {
-      return "DISABLED";
-    }
-
     return "ENABLED";
   }
 
   /**
-   * Validates platform resource limits according to subscriptions to prevent crashes and display upgrade recommendations.
+   * Validates platform resource limits dynamically against EffectiveTenantEntitlements quotas.
+   * Falls back to canonical plan defaults only when effectiveEntitlements has not yet been hydrated.
    */
-  public checkLimit(limitKey: "employees" | "branches" | "users" | "storage" | "payroll_cycles", currentCount: number): LicenseCheckResult {
-    let limit = Infinity;
-    
-    // Hard limits per Subscription Level
-    if (this.subscriptionPlan === "STARTER") {
-      switch (limitKey) {
-        case "employees": limit = 5; break;
-        case "branches": limit = 1; break;
-        case "users": limit = 2; break;
-        case "storage": limit = 5; break; // 5 GB
-        case "payroll_cycles": limit = 2; break;
+  public checkLimit(limitKey: "employees" | "branches" | "users" | "storage" | "transactions" | "payroll_cycles", currentCount: number): LicenseCheckResult {
+    if (this.activeRole === "SUPER_ADMIN") {
+      return { exceeded: false, limit: Infinity, usage: currentCount };
+    }
+
+    // 1. Authoritative dynamic quotas from EffectiveTenantEntitlements
+    if (this.effectiveEntitlements) {
+      const quotaMap: Partial<Record<typeof limitKey, QuotaKey>> = {
+        employees: "maxEmployees",
+        users: "maxEmployees",
+        branches: "maxBranches",
+        storage: "storageMb",
+        transactions: "maxMonthlyTransactions",
+      };
+      const mappedQuota = quotaMap[limitKey];
+      if (mappedQuota) {
+        const res = checkQuotaAllowance(this.effectiveEntitlements, mappedQuota, currentCount, 1);
+        const exceeded = !res.allowed;
+        if (exceeded && this.businessId) {
+          try {
+            finopsEventOrchestrator.emit("LICENSE", this.businessId, {
+              action: "LICENSE_LIMIT_REACHED",
+              limitKey,
+              limit: res.limit,
+              currentCount,
+              plan: this.subscriptionPlan
+            });
+          } catch {}
+        }
+        return {
+          exceeded,
+          limit: res.limit,
+          usage: currentCount,
+          message: exceeded ? res.reason : undefined,
+        };
       }
-    } else if (this.subscriptionPlan === "PROFESSIONAL" || this.subscriptionPlan === "TRIAL") {
+    }
+
+    // 2. Fallback to DEFAULT_SUBSCRIPTION_PLANS
+    const normPlan = normalizeCanonicalPlanId(this.subscriptionPlan);
+    const matchedDefault = DEFAULT_SUBSCRIPTION_PLANS.find(
+      (p) => normalizeCanonicalPlanId(p.id) === normPlan
+    );
+
+    let limit = Infinity;
+    if (matchedDefault) {
       switch (limitKey) {
-        case "employees": limit = 25; break;
-        case "branches": limit = 3; break;
-        case "users": limit = 5; break;
-        case "storage": limit = 50; break; // 50 GB
-        case "payroll_cycles": limit = 10; break;
+        case "employees":
+        case "users":
+          limit = matchedDefault.quotas?.maxEmployees ?? matchedDefault.userLimit;
+          break;
+        case "branches":
+          limit = matchedDefault.quotas?.maxBranches ?? matchedDefault.maxBranches ?? 1;
+          break;
+        case "storage":
+          limit = matchedDefault.quotas?.storageMb ?? matchedDefault.maxStorageMB ?? 1000;
+          break;
+        case "transactions":
+          limit = matchedDefault.quotas?.maxMonthlyTransactions ?? matchedDefault.maxTransactions ?? 1000;
+          break;
+        case "payroll_cycles":
+          limit = normPlan === "STARTER" ? 12 : 999;
+          break;
       }
     } else {
-      // ENTERPRISE or BUSINESS
-      switch (limitKey) {
-        case "employees": limit = 1000; break;
-        case "branches": limit = 100; break;
-        case "users": limit = 100; break;
-        case "storage": limit = 1000; break; // 1 TB
-        case "payroll_cycles": limit = 999; break;
-      }
+      limit = 10;
     }
 
     const exceeded = currentCount >= limit;
@@ -1517,7 +1645,7 @@ class PermissionServiceClass {
       limit,
       usage: currentCount,
       message: exceeded 
-        ? `L'utilisation actuelle (${currentCount}) dépasse la limite autorisée (${limit}) pour le forfait ${this.subscriptionPlan}. Veuillez passer à la version supérieure.`
+        ? `L'utilisation actuelle (${currentCount}) atteint ou dépasse la limite autorisée (${limit}) pour le forfait ${this.subscriptionPlan}. Les données existantes sont préservées ; veuillez passer à la version supérieure pour ajouter de nouveaux éléments.`
         : undefined
     };
   }
@@ -1598,6 +1726,7 @@ class PermissionServiceClass {
     this.businessId = null;
     this.subscriptionPlan = "STARTER";
     this.subscriptionStatus = "ACTIVE";
+    this.effectiveEntitlements = null;
     this.roleModuleMatrix = {};
     this.capabilityCache = {};
     this.notifyListeners();

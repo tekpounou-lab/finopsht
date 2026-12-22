@@ -1,7 +1,9 @@
 import {
   DEFAULT_SUBSCRIPTION_PLANS,
   SubscriptionPlanDocument,
+  TenantCommercialOverrides,
 } from "../../constants/subscriptionPlans";
+import { normalizeSaasModuleId } from "../../constants/saasModules";
 
 export type NormalizedSubscriptionStatus =
   | "ACTIVE"
@@ -11,6 +13,7 @@ export type NormalizedSubscriptionStatus =
   | "GRACE_PERIOD"
   | "SUSPENDED"
   | "EXPIRED"
+  | "INACTIVE"
   | "UNKNOWN";
 
 export interface SubscriptionSourceInput {
@@ -18,6 +21,7 @@ export interface SubscriptionSourceInput {
   businessDoc?: Record<string, any> | null;
   businessSettings?: Record<string, any> | null;
   plans?: SubscriptionPlanDocument[];
+  commercialOverrides?: TenantCommercialOverrides | null;
 }
 
 export interface ResolvedPlanSummary {
@@ -61,6 +65,7 @@ const VALID_STATUSES = new Set<NormalizedSubscriptionStatus>([
   "GRACE_PERIOD",
   "SUSPENDED",
   "EXPIRED",
+  "INACTIVE",
 ]);
 
 const PLAN_ALIAS_MAP: Record<string, string> = {
@@ -71,6 +76,7 @@ const PLAN_ALIAS_MAP: Record<string, string> = {
   FREE: "FREE",
   TRIAL: "TRIAL",
   BUSINESS: "BUSINESS",
+  ADVANCED: "BUSINESS",
   ENTERPRISE: "ENTERPRISE",
   CUSTOM: "CUSTOM",
 };
@@ -80,6 +86,7 @@ const FEATURE_KEY_ALIASES: Record<string, string> = {
   attendance: "attendance",
   hr: "hr",
   accounting: "accounting",
+  ledger: "accounting",
   bi: "bi",
   inventory: "inventory",
   ai_cfo: "aiCfo",
@@ -94,6 +101,10 @@ const FEATURE_KEY_ALIASES: Record<string, string> = {
   whitelabel: "whiteLabel",
   audit_vault: "auditVault",
   auditvault: "auditVault",
+  custom_sla: "customSla",
+  customsla: "customSla",
+  dedicated_support: "customSla",
+  dedicatedsupport: "customSla",
   disaster_recovery: "disasterRecovery",
   disasterrecovery: "disasterRecovery",
 };
@@ -109,6 +120,8 @@ export function normalizeFeatureKey(raw?: string | null): string {
   if (typeof raw !== "string") return "";
   const cleaned = raw.trim();
   if (!cleaned) return "";
+  const canonicalSaas = normalizeSaasModuleId(cleaned);
+  if (canonicalSaas) return canonicalSaas;
   return FEATURE_KEY_ALIASES[cleaned.toLowerCase()] || cleaned;
 }
 
@@ -362,18 +375,24 @@ export function resolveSubscriptionViewModel(
     status === "GRACE_PERIOD" ||
     hasDistinctPendingChange;
 
+  const catalogActivePlan = findPlanInCatalog(activeCode, plans);
+  const useLiveCatalog =
+    Boolean(catalogActivePlan) &&
+    subDoc?.entitlementPolicy !== "NEXT_RENEWAL" &&
+    catalogActivePlan?.changePolicy !== "NEXT_RENEWAL";
+
   const activePlan = hasActiveEntitlement
     ? buildPlanSummary(rawActivePlanCandidate || activeCode, plans, {
-        // Only trust allowedLimits.maxEmployees / featuresEnabled if they belong to the active plan
-        // (and NOT a stale fallback when plan was upgraded/changed)
-        userLimit:
-          status === "ACTIVE" || status === "TRIAL"
-            ? subDoc?.allowedLimits?.maxEmployees ?? bizSub?.userLimit ?? settingsSub?.userLimit
-            : undefined,
-        featuresEnabled:
-          status === "ACTIVE" || status === "TRIAL"
-            ? subDoc?.allowedLimits?.featuresEnabled
-            : undefined,
+        userLimit: useLiveCatalog
+          ? subDoc?.customUserLimit ?? catalogActivePlan?.quotas?.maxEmployees ?? catalogActivePlan?.userLimit
+          : status === "ACTIVE" || status === "TRIAL"
+          ? subDoc?.allowedLimits?.maxEmployees ?? bizSub?.userLimit ?? settingsSub?.userLimit
+          : undefined,
+        featuresEnabled: useLiveCatalog
+          ? catalogActivePlan?.featuresEnabled
+          : status === "ACTIVE" || status === "TRIAL"
+          ? subDoc?.planSnapshot?.featuresEnabled ?? subDoc?.allowedLimits?.featuresEnabled
+          : undefined,
         currency: subDoc?.currency ?? bizSub?.currency ?? null,
         billingCycle: subDoc?.billingCycle ?? bizSub?.billingCycle ?? null,
       })
@@ -387,16 +406,38 @@ export function resolveSubscriptionViewModel(
       if (norm) grantedFeatures.add(norm);
     }
 
-    // Apply explicit Super Admin boolean overrides from businessSettings.featureFlags when present
-    const rawOverrides = settings?.featureFlags;
-    if (rawOverrides && typeof rawOverrides === "object" && !Array.isArray(rawOverrides)) {
-      for (const [key, val] of Object.entries(rawOverrides)) {
+    // Apply purchased add-on modules if present
+    if (Array.isArray(subDoc?.addonModules)) {
+      for (const addonMod of subDoc.addonModules) {
+        const norm = normalizeFeatureKey(addonMod);
+        if (norm) grantedFeatures.add(norm);
+      }
+    }
+
+    // Apply explicit Super Admin commercial overrides (highest priority)
+    const explicitOverrides = input.commercialOverrides?.modules;
+    if (explicitOverrides && typeof explicitOverrides === "object") {
+      const nowMs = Date.now();
+      for (const [key, entry] of Object.entries(explicitOverrides)) {
+        if (!entry || typeof entry.enabled !== "boolean") continue;
+        if (entry.expiresAt && Date.parse(entry.expiresAt) < nowMs) continue;
         const normKey = normalizeFeatureKey(key);
         if (!normKey) continue;
-        if (val === true) {
-          grantedFeatures.add(normKey);
-        } else if (val === false) {
-          grantedFeatures.delete(normKey);
+        if (entry.enabled) grantedFeatures.add(normKey);
+        else grantedFeatures.delete(normKey);
+      }
+    } else {
+      // Backward-compatible fallback: apply explicit boolean map from businessSettings.featureFlags when no commercialOverrides.modules object is supplied
+      const rawOverrides = settings?.featureFlags;
+      if (rawOverrides && typeof rawOverrides === "object" && !Array.isArray(rawOverrides)) {
+        for (const [key, val] of Object.entries(rawOverrides)) {
+          const normKey = normalizeFeatureKey(key);
+          if (!normKey) continue;
+          if (val === true) {
+            grantedFeatures.add(normKey);
+          } else if (val === false) {
+            grantedFeatures.delete(normKey);
+          }
         }
       }
     }

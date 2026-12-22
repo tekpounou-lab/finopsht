@@ -207,28 +207,72 @@ export class ServerProvisioningService {
 
         const rawPlan = options.plan || options.selectedPlan || "STARTER";
         const planCandidate = (rawPlan || "").trim().toUpperCase();
-        const SUPPORTED_PLANS = ["STARTER", "PROFESSIONAL", "BUSINESS", "ENTERPRISE", "FREE_TIER", "CUSTOM", "TRIAL"];
-        const targetPlan = SUPPORTED_PLANS.includes(planCandidate) ? planCandidate : "STARTER";
+        const { DEFAULT_SUBSCRIPTION_PLANS } = await import("../../constants/subscriptionPlans");
+        const { normalizeSaasModuleList } = await import("../../constants/saasModules");
+        const { buildFeatureFlagsFromPlanModules } = await import("../billing/SaaSEntitlementEngine");
+
+        let resolvedPlanDoc: any = null;
+        if (planCandidate) {
+          const catalogSnap = await transaction.get(db.doc(`subscription_plans/${planCandidate}`));
+          if (catalogSnap.exists) {
+            resolvedPlanDoc = { id: catalogSnap.id, ...(catalogSnap.data() as any) };
+          } else {
+            resolvedPlanDoc =
+              DEFAULT_SUBSCRIPTION_PLANS.find((p) => p.id.toUpperCase() === planCandidate) || null;
+          }
+        }
+        if (!resolvedPlanDoc) {
+          resolvedPlanDoc = DEFAULT_SUBSCRIPTION_PLANS.find((p) => p.id === "STARTER")!;
+        }
+
+        const targetPlan = String(resolvedPlanDoc.id || "STARTER").toUpperCase();
+        const planFeatures = normalizeSaasModuleList(
+          resolvedPlanDoc.featuresEnabled || ["attendance", "payroll", "hr"]
+        );
+        const planUserLimit = Number(resolvedPlanDoc.quotas?.maxEmployees ?? resolvedPlanDoc.userLimit ?? 10);
+        const planMaxBranches = Number(resolvedPlanDoc.quotas?.maxBranches ?? resolvedPlanDoc.maxBranches ?? 1);
+        const planMaxTx = Number(resolvedPlanDoc.quotas?.maxMonthlyTransactions ?? resolvedPlanDoc.maxTransactions ?? 1000);
+        const planStorageMb = Number(resolvedPlanDoc.quotas?.storageMb ?? resolvedPlanDoc.maxStorageMB ?? 1000);
+        const syncedFeatureFlags = buildFeatureFlagsFromPlanModules(planFeatures);
 
         const subscription = {
           businessId: businessId,
+          business_id: businessId,
           plan: targetPlan,
-          status: "ACTIVE",
+          planName: resolvedPlanDoc.name || targetPlan,
+          planVersion: Number(resolvedPlanDoc.version ?? 1),
+          entitlementPolicy: resolvedPlanDoc.changePolicy === "NEXT_RENEWAL" ? "NEXT_RENEWAL" : "IMMEDIATE",
+          planSnapshot: {
+            id: targetPlan,
+            name: resolvedPlanDoc.name || targetPlan,
+            version: Number(resolvedPlanDoc.version ?? 1),
+            priceUsd: Number(resolvedPlanDoc.priceUsd ?? resolvedPlanDoc.price ?? 0),
+            priceHtg: Number(resolvedPlanDoc.priceHtg ?? 0),
+            featuresEnabled: planFeatures,
+            quotas: {
+              maxEmployees: planUserLimit,
+              maxBranches: planMaxBranches,
+              maxMonthlyTransactions: planMaxTx,
+              storageMb: planStorageMb,
+            },
+          },
+          status: targetPlan === "TRIAL" ? "TRIAL" : "ACTIVE",
           expiresAt: null,
-          seats: 100,
+          seats: planUserLimit,
           allowedLimits: {
-            maxEmployees: 100,
-            maxTransactions: 10000,
-            featuresEnabled: ["attendance", "payroll", "hr", "accounting", "bi", "aiCfo"]
+            maxEmployees: planUserLimit,
+            maxBranches: planMaxBranches,
+            maxTransactions: planMaxTx,
+            storageMb: planStorageMb,
+            featuresEnabled: planFeatures
           },
           updatedAt: now
         };
 
         const featureFlags = {
           businessId: businessId,
-          ai_cfo: true,
-          advanced_payroll: true,
-          multi_branch: true,
+          business_id: businessId,
+          ...syncedFeatureFlags,
           updatedAt: now
         };
 

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { 
   Users, 
   DollarSign, 
@@ -15,15 +15,22 @@ import {
   ShieldCheck, 
   Layers, 
   Sliders, 
-  Trash2,
+  Archive,
   Search,
-  ArrowUpRight,
-  Zap,
+  History,
   Activity,
-  CheckCircle,
   AlertCircle
 } from "lucide-react";
-import { SubscriptionPlanDocument } from "../../repositories/SubscriptionPlanRepository";
+import {
+  SubscriptionPlanDocument,
+  SubscriptionPlanRepository,
+} from "../../repositories/SubscriptionPlanRepository";
+import { PlanCommercialAuditEntry } from "../../constants/subscriptionPlans";
+import {
+  ALL_SAAS_MODULE_IDS,
+  getSaasModuleDefinition,
+  normalizeSaasModuleList,
+} from "../../constants/saasModules";
 import PlanEditorModal from "./PlanEditorModal";
 import TenantFeatureOverrideModal from "./TenantFeatureOverrideModal";
 import { SubscriptionAuditService, SubscriptionAuditReport } from "../../services/billing/SubscriptionAuditService";
@@ -36,6 +43,7 @@ interface SuperAdminPlanManagerProps {
   allUsers: any[];
   onSavePlan: (plan: SubscriptionPlanDocument) => Promise<void>;
   onDeletePlan: (planId: string) => Promise<void>;
+  onArchivePlan?: (planId: string) => Promise<void>;
   onSeedDefaults: () => Promise<void>;
   onAssignTenantPlan?: (companyId: string, planId: string) => Promise<void>;
 }
@@ -47,17 +55,38 @@ export default function SuperAdminPlanManager({
   allUsers,
   onSavePlan,
   onDeletePlan,
+  onArchivePlan,
   onSeedDefaults,
   onAssignTenantPlan
 }: SuperAdminPlanManagerProps) {
-  const [subTab, setSubTab] = useState<"catalog" | "subscriptions" | "audit">("catalog");
+  const [subTab, setSubTab] = useState<"catalog" | "subscriptions" | "history" | "audit">("catalog");
   const [selectedPlanForEdit, setSelectedPlanForEdit] = useState<SubscriptionPlanDocument | null>(null);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [overrideTenant, setOverrideTenant] = useState<any | null>(null);
   const [searchFilter, setSearchFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE">("ALL");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE" | "ARCHIVED">("ALL");
   const [auditReport, setAuditReport] = useState<SubscriptionAuditReport | null>(null);
   const [isAuditing, setIsAuditing] = useState(false);
+  const [commercialLogs, setCommercialLogs] = useState<PlanCommercialAuditEntry[]>([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  const loadCommercialLogs = useCallback(async () => {
+    setLoadingLogs(true);
+    try {
+      const logs = await SubscriptionPlanRepository.getCommercialAuditLogs(50);
+      setCommercialLogs(logs);
+    } catch (err) {
+      console.warn("Failed to load commercial audit logs:", err);
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subTab === "history") {
+      loadCommercialLogs();
+    }
+  }, [subTab, loadCommercialLogs]);
 
   const handleRunAudit = async () => {
     try {
@@ -86,14 +115,27 @@ export default function SuperAdminPlanManager({
 
   const handleToggleStatus = async (plan: SubscriptionPlanDocument) => {
     const newStatus = plan.status === "ACTIVE" ? "INACTIVE" : "ACTIVE";
-    await onSavePlan({ ...plan, status: newStatus });
+    await onSavePlan({ ...plan, status: newStatus, isPublished: newStatus === "ACTIVE" });
     toast.success(`Forfait ${plan.name} passé à ${newStatus}.`);
   };
 
-  const handleDelete = async (planId: string) => {
-    if (window.confirm("Êtes-vous certain de vouloir supprimer ce forfait du catalogue Firestore ?")) {
-      await onDeletePlan(planId);
-      toast.success("Forfait supprimé avec succès.");
+  const handleArchive = async (plan: SubscriptionPlanDocument) => {
+    if (
+      window.confirm(
+        `Archiver le forfait "${plan.name}" ? Il ne sera plus proposé aux nouveaux clients, mais les abonnés existants conserveront leur accès contractuel.`
+      )
+    ) {
+      if (onArchivePlan) {
+        await onArchivePlan(plan.id);
+      } else {
+        await onSavePlan({
+          ...plan,
+          status: "ARCHIVED",
+          isPublished: false,
+          archivedAt: new Date().toISOString(),
+        });
+      }
+      toast.success(`Forfait ${plan.name} archivé en toute sécurité.`);
     }
   };
 
@@ -174,6 +216,17 @@ export default function SuperAdminPlanManager({
           }`}
         >
           Licences & Souscriptions Tenants ({companies.length})
+        </button>
+        <button
+          onClick={() => setSubTab("history")}
+          className={`px-3.5 py-1.5 rounded-lg transition font-bold flex items-center gap-1.5 ${
+            subTab === "history"
+              ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+              : "text-slate-400 hover:text-slate-200 hover:bg-slate-900"
+          }`}
+        >
+          <History className="w-3.5 h-3.5 text-cyan-400" />
+          <span>Historique Commercial</span>
         </button>
         <button
           onClick={() => {
@@ -266,8 +319,8 @@ export default function SuperAdminPlanManager({
               />
             </div>
 
-            <div className="flex gap-2 w-full sm:w-auto">
-              {(["ALL", "ACTIVE", "INACTIVE"] as const).map((st) => (
+            <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+              {(["ALL", "ACTIVE", "INACTIVE", "ARCHIVED"] as const).map((st) => (
                 <button
                   key={st}
                   onClick={() => setStatusFilter(st)}
@@ -277,7 +330,13 @@ export default function SuperAdminPlanManager({
                       : "bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-200"
                   }`}
                 >
-                  {st === "ALL" ? "Tous les forfaits" : st === "ACTIVE" ? "Actifs" : "Inactifs"}
+                  {st === "ALL"
+                    ? "Tous"
+                    : st === "ACTIVE"
+                    ? "Actifs"
+                    : st === "INACTIVE"
+                    ? "Inactifs"
+                    : "Archivés"}
                 </button>
               ))}
             </div>
@@ -305,16 +364,26 @@ export default function SuperAdminPlanManager({
                   <div className="flex justify-between items-start mb-3">
                     <div className="flex flex-wrap gap-1.5 items-center">
                       <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-300">
-                        {plan.code || plan.id}
+                        {plan.code || plan.id} · v{plan.version || 1}
                       </span>
                       {plan.badgeText && (
                         <span className="text-[10px] font-sans font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
                           {plan.badgeText}
                         </span>
                       )}
+                      {plan.changePolicy === "NEXT_RENEWAL" && (
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-indigo-950/60 text-indigo-300 border border-indigo-500/30">
+                          RENOUVELLEMENT
+                        </span>
+                      )}
                       {plan.status === "INACTIVE" && (
-                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-rose-950/60 text-rose-400 border border-rose-500/20">
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-500/30">
                           DÉSACTIVÉ
+                        </span>
+                      )}
+                      {plan.status === "ARCHIVED" && (
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-rose-950/60 text-rose-400 border border-rose-500/30">
+                          ARCHIVÉ
                         </span>
                       )}
                     </div>
@@ -341,13 +410,15 @@ export default function SuperAdminPlanManager({
                         </div>
                         <div>
                           <span className="text-xs font-mono font-bold text-slate-200 block">
-                            {plan.userLimit} Collaborateurs
+                            {plan.quotas?.maxEmployees ?? plan.userLimit} Collaborateurs
                           </span>
-                          <span className="text-[10px] text-slate-400 font-mono">Quota d'inscriptions inclus</span>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {plan.quotas?.maxBranches ?? plan.maxBranches ?? 1} succ. · {(plan.quotas?.maxMonthlyTransactions ?? plan.maxTransactions ?? 1000).toLocaleString()} tx/m
+                          </span>
                         </div>
                       </div>
                       <span className="text-[11px] font-mono font-bold text-cyan-400 bg-cyan-950/60 border border-cyan-500/30 px-2 py-1 rounded-lg">
-                        {plan.userLimit} MAX
+                        {plan.quotas?.maxEmployees ?? plan.userLimit} MAX
                       </span>
                     </div>
 
@@ -368,6 +439,38 @@ export default function SuperAdminPlanManager({
                         </div>
                       )}
                     </div>
+
+                    {/* Included Canonical Modules */}
+                    {(() => {
+                      const mods = normalizeSaasModuleList(plan.featuresEnabled || []);
+                      return (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex justify-between items-center">
+                            <span className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">
+                              Modules inclus :
+                            </span>
+                            <span className="text-[10px] font-mono font-bold text-cyan-400">
+                              {mods.length} / {ALL_SAAS_MODULE_IDS.length}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {mods.slice(0, 6).map((mId) => (
+                              <span
+                                key={mId}
+                                className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cyan-950/40 text-cyan-300 border border-cyan-500/20"
+                              >
+                                {getSaasModuleDefinition(mId)?.shortLabel || mId}
+                              </span>
+                            ))}
+                            {mods.length > 6 && (
+                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-800">
+                                +{mods.length - 6} autres
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Gateways Ready Badges */}
                     <div className="space-y-1.5 pt-1">
@@ -399,18 +502,18 @@ export default function SuperAdminPlanManager({
                     <button
                       onClick={() => handleToggleStatus(plan)}
                       className="p-1.5 text-slate-400 hover:text-slate-200 bg-slate-950 border border-slate-850 hover:border-slate-700 rounded-xl transition"
-                      title={plan.status === "ACTIVE" ? "Désactiver ce forfait" : "Activer ce forfait"}
+                      title={plan.status === "ACTIVE" ? "Désactiver ce forfait" : "Réactiver ce forfait"}
                     >
                       <Sliders className="w-3.5 h-3.5" />
                     </button>
 
-                    {plan.id !== "STARTER" && plan.id !== "PROFESSIONAL" && plan.id !== "BUSINESS" && plan.id !== "ENTERPRISE" && (
+                    {plan.status !== "ARCHIVED" && (
                       <button
-                        onClick={() => handleDelete(plan.id)}
-                        className="p-1.5 text-rose-400 hover:text-rose-300 bg-slate-950 border border-slate-850 hover:border-rose-500/30 rounded-xl transition"
-                        title="Supprimer ce forfait"
+                        onClick={() => handleArchive(plan)}
+                        className="p-1.5 text-amber-400 hover:text-amber-300 bg-slate-950 border border-slate-850 hover:border-amber-500/30 rounded-xl transition"
+                        title="Archiver ce forfait (préserve les abonnés existants)"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Archive className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
@@ -616,6 +719,75 @@ export default function SuperAdminPlanManager({
         </div>
       )}
 
+      {/* Commercial Audit History View */}
+      {subTab === "history" && (
+        <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6 space-y-4 animate-fade-in">
+          <div className="flex justify-between items-center border-b border-slate-800 pb-4">
+            <div>
+              <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                <History className="w-5 h-5 text-cyan-400" />
+                Historique d'Audit Commercial (Forfaits & Surcharges)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Journal immuable des créations, modifications de modules/tarifs, archivages et surcharges clients.
+              </p>
+            </div>
+            <button
+              onClick={loadCommercialLogs}
+              disabled={loadingLogs}
+              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-mono text-xs font-bold rounded-xl transition"
+            >
+              {loadingLogs ? "Actualisation..." : "Actualiser"}
+            </button>
+          </div>
+
+          {loadingLogs ? (
+            <div className="py-8 text-center text-xs font-mono text-slate-400">
+              Chargement de l'historique commercial...
+            </div>
+          ) : commercialLogs.length === 0 ? (
+            <div className="py-8 text-center text-xs font-mono text-slate-500">
+              Aucune modification commerciale enregistrée pour le moment.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {commercialLogs.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-mono"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-bold text-[10px]">
+                        {entry.action}
+                      </span>
+                      <span className="text-slate-200 font-bold">
+                        {entry.entityId}
+                      </span>
+                      <span className="text-[10px] text-amber-300">
+                        {entry.entityType}
+                      </span>
+                      {entry.changePolicy && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-500/30">
+                          {entry.changePolicy}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-slate-300 font-sans text-xs">
+                      {entry.summary}
+                    </p>
+                  </div>
+                  <div className="text-right text-[10px] text-slate-400 shrink-0">
+                    <div>{entry.actorEmail || entry.actorUid}</div>
+                    <div>{new Date(entry.timestamp).toLocaleString()}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Plan Editor Modal */}
       <PlanEditorModal
         isOpen={isEditorOpen}
@@ -629,6 +801,7 @@ export default function SuperAdminPlanManager({
         isOpen={!!overrideTenant}
         onClose={() => setOverrideTenant(null)}
         tenant={overrideTenant}
+        plans={plans}
       />
     </div>
   );

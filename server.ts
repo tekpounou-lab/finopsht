@@ -69,6 +69,15 @@ import {
   extractRawOperationalProfileFromRecord,
   validateRoleOperationalProfileCompatibility
 } from "./src/domains/rbac/operationalProfilePolicy";
+import { SaasModuleId, normalizeSaasModuleList } from "./src/constants/saasModules";
+import {
+  resolveTenantEntitlementsServer,
+  enforceServerModuleEntitlement,
+  enforceServerQuotaAllowance,
+  savePlanCommercialServer,
+  archivePlanCommercialServer,
+  updateTenantOverridesServer,
+} from "./src/services/billing/ServerEntitlementGuard";
 
 const PROFILE_SECURITY_ERROR_CODES = new Set<string>([
   "FORBIDDEN_OPERATIONAL_PROFILE",
@@ -584,6 +593,70 @@ export async function createApp() {
 
     return user.business_id;
   }
+
+  // Gate 22: Server-authoritative SaaS Module Entitlement Middleware (Fail-Closed)
+  const requireModuleEntitlement = (moduleId: SaasModuleId) => {
+    return async (
+      req: AuthenticatedRequest,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      try {
+        if (!req.user) {
+          return res.status(401).json({
+            success: false,
+            error: "UNAUTHORIZED",
+            message: "Authentication required."
+          });
+        }
+        const role = String(req.user.role || "").trim().toUpperCase();
+        if (req.user.isSuperAdmin || role === "SUPER_ADMIN") {
+          return next();
+        }
+        const businessId =
+          req.user.business_id ||
+          (req.user as any).businessId ||
+          (typeof req.body?.businessId === "string" ? req.body.businessId.trim() : "") ||
+          (typeof req.body?.business_id === "string" ? req.body.business_id.trim() : "") ||
+          (typeof req.query?.businessId === "string" ? req.query.businessId.trim() : "");
+        if (!businessId || isInvalidTenantId(businessId)) {
+          return next();
+        }
+        const check = await enforceServerModuleEntitlement(
+          getAdminFirestore(),
+          {
+            uid: req.user.uid,
+            email: req.user.email || "",
+            role,
+            businessId,
+            isSuperAdmin: req.user.isSuperAdmin
+          },
+          businessId,
+          moduleId
+        );
+        if (!check.allowed) {
+          return res.status(check.httpStatus).json({
+            success: false,
+            error: check.error || "MODULE_NOT_ENTITLED",
+            code: check.error || "MODULE_NOT_ENTITLED",
+            moduleId: check.moduleId,
+            planId: check.entitlements?.planId || null,
+            subscriptionStatus: check.entitlements?.status || null,
+            message: check.message
+          });
+        }
+        return next();
+      } catch (err: any) {
+        console.error(`[EntitlementGuard:${moduleId}] Verification failed:`, err);
+        return res.status(403).json({
+          success: false,
+          error: "ENTITLEMENT_CHECK_FAILED",
+          code: "ENTITLEMENT_CHECK_FAILED",
+          message: "Impossible de vérifier les droits d'abonnement pour ce module."
+        });
+      }
+    };
+  };
 
   const MAINTENANCE_ADMIN_ROLES = new Set(["OWNER", "ADMIN", "SUPER_ADMIN"]);
   const INTEGRITY_VALIDATION_ROLES = new Set([
@@ -1951,6 +2024,45 @@ export async function createApp() {
         isSuperAdmin: req.user.isSuperAdmin
       };
 
+      // Gate 22: Non-destructive employee seat quota enforcement (blocks new invitations over quota without touching existing data)
+      if (!req.user.isSuperAdmin && senderRole !== "SUPER_ADMIN") {
+        try {
+          const adminDb = getAdminFirestore();
+          const empSnap = await adminDb
+            .collection("employees")
+            .where("business_id", "==", businessId)
+            .get();
+          const activeCount = empSnap.docs.filter((d) => {
+            const data = d.data() as any;
+            return data?.status !== "TERMINATED" && data?.isActive !== false;
+          }).length;
+          const quotaCheck = await enforceServerQuotaAllowance(
+            adminDb,
+            {
+              uid: req.user.uid,
+              email: req.user.email || "",
+              role: senderRole,
+              businessId,
+              isSuperAdmin: req.user.isSuperAdmin
+            },
+            businessId,
+            "maxEmployees",
+            activeCount,
+            1
+          );
+          if (!quotaCheck.allowed) {
+            return res.status(quotaCheck.httpStatus).json({
+              success: false,
+              error: quotaCheck.error || "QUOTA_EXCEEDED",
+              code: quotaCheck.error || "QUOTA_EXCEEDED",
+              message: quotaCheck.message
+            });
+          }
+        } catch (quotaErr) {
+          console.warn("[/api/invitations/send] Quota check warning:", quotaErr);
+        }
+      }
+
       const result = await InvitationService.sendInvitationWithDetails(
         businessId,
         String(email).trim(),
@@ -2633,10 +2745,12 @@ export async function createApp() {
     }
   );
 
-  // API endpoint: Get Subscription Plans (Admin SDK with read-only defaults fallback)
+  // API endpoint: Get Subscription Plans (Admin SDK with read-only defaults fallback; supports ?publishedOnly=true)
   app.get("/api/subscriptions/plans", async (req, res) => {
     try {
       const { DEFAULT_SUBSCRIPTION_PLANS } = await import("./src/constants/subscriptionPlans");
+      const publishedOnly =
+        String(req.query?.publishedOnly || "").toLowerCase() === "true";
       let plans = [...DEFAULT_SUBSCRIPTION_PLANS].sort((a, b) => a.priceUsd - b.priceUsd);
 
       try {
@@ -2646,13 +2760,42 @@ export async function createApp() {
           plans = snap.docs
             .map((d) => {
               const data = d.data() as any;
+              const priceUsd = data.priceUsd ?? data.price ?? 0;
+              const priceHtg = data.priceHtg ?? Math.round(priceUsd * 131);
+              const userLimit = data.quotas?.maxEmployees ?? data.userLimit ?? 10;
+              const maxBranches = data.quotas?.maxBranches ?? data.maxBranches ?? 1;
+              const maxTransactions =
+                data.quotas?.maxMonthlyTransactions ?? data.maxTransactions ?? 1000;
+              const maxStorageMB =
+                data.quotas?.storageMb ?? data.maxStorageMB ?? 1000;
+              const status = data.status || "ACTIVE";
               return {
                 ...data,
                 id: d.id,
-                priceUsd: data.priceUsd ?? data.price ?? 0,
-                priceHtg: data.priceHtg ?? ((data.price || 0) * 131),
-                userLimit: data.userLimit ?? 10,
-                supportedGateways: data.supportedGateways ?? ["stripe", "moncash", "natcash", "bank_transfer"]
+                code: data.code || d.id,
+                priceUsd,
+                priceHtg,
+                userLimit,
+                maxBranches,
+                maxTransactions,
+                maxStorageMB,
+                quotas: {
+                  maxEmployees: userLimit,
+                  maxBranches,
+                  maxMonthlyTransactions: maxTransactions,
+                  storageMb: maxStorageMB,
+                },
+                featuresEnabled: normalizeSaasModuleList(data.featuresEnabled || []),
+                status,
+                isPublished: data.isPublished ?? status === "ACTIVE",
+                changePolicy: data.changePolicy || "IMMEDIATE",
+                version: Number(data.version || 1),
+                supportedGateways: data.supportedGateways ?? [
+                  "stripe",
+                  "moncash",
+                  "natcash",
+                  "bank_transfer"
+                ]
               };
             })
             .sort((a, b) => a.priceUsd - b.priceUsd);
@@ -2661,12 +2804,211 @@ export async function createApp() {
         // Local preview without service-account IAM cleanly falls back to DEFAULT_SUBSCRIPTION_PLANS
       }
 
+      if (publishedOnly) {
+        plans = plans.filter(
+          (p) => p.status === "ACTIVE" && p.isPublished !== false
+        );
+      }
+
       res.json({ success: true, plans });
     } catch (error: any) {
       console.error("[Subscription Plans API] Error:", error);
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to fetch plans." });
     }
   });
+
+  // Gate 22: Resolve live EffectiveTenantEntitlements for authenticated tenant (or target tenant for SUPER_ADMIN)
+  app.get("/api/subscriptions/entitlements", authenticateToken, async (req: AuthenticatedRequest, res) => {
+    try {
+      const requestedBizId =
+        typeof req.query?.businessId === "string" ? req.query.businessId.trim() : undefined;
+      const businessId = resolveServerRouteTenant(req, res, requestedBizId);
+      if (!businessId) return;
+
+      const forceRefresh =
+        String(req.query?.forceRefresh || "").toLowerCase() === "true";
+      const entitlements = await resolveTenantEntitlementsServer(
+        getAdminFirestore(),
+        businessId,
+        { bypassCache: forceRefresh }
+      );
+      return res.status(200).json({ success: true, entitlements });
+    } catch (error: any) {
+      console.error("[Subscription Entitlements API] Error:", error);
+      return res.status(500).json({
+        success: false,
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Impossible de résoudre les droits d'abonnement."
+      });
+    }
+  });
+
+  // Gate 22: SuperAdmin Commercial Plan Governance Endpoints
+  app.put(
+    "/api/superadmin/plans/:planId",
+    authenticateToken,
+    requireSuperAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const planPayload = {
+          ...(req.body || {}),
+          id: req.params.planId || req.body?.id
+        };
+        const result = await savePlanCommercialServer(
+          getAdminFirestore(),
+          {
+            uid: req.user!.uid,
+            email: req.user!.email || "",
+            name: (req.user as any).name || req.user!.email || "Super Admin",
+            role: String(req.user!.role || "SUPER_ADMIN"),
+            isSuperAdmin: true
+          },
+          planPayload
+        );
+        return res.status(result.httpStatus).json(result.body);
+      } catch (error: any) {
+        console.error("[SuperAdmin Plan Save API] Error:", error);
+        return res.status(500).json({
+          success: false,
+          error: "INTERNAL_SERVER_ERROR",
+          message: "Échec de la sauvegarde du forfait commercial."
+        });
+      }
+    }
+  );
+
+  app.post(
+    "/api/superadmin/plans/:planId/archive",
+    authenticateToken,
+    requireSuperAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await archivePlanCommercialServer(
+          getAdminFirestore(),
+          {
+            uid: req.user!.uid,
+            email: req.user!.email || "",
+            name: (req.user as any).name || req.user!.email || "Super Admin",
+            role: String(req.user!.role || "SUPER_ADMIN"),
+            isSuperAdmin: true
+          },
+          req.params.planId
+        );
+        return res.status(result.httpStatus).json(result.body);
+      } catch (error: any) {
+        console.error("[SuperAdmin Plan Archive API] Error:", error);
+        return res.status(500).json({
+          success: false,
+          error: "INTERNAL_SERVER_ERROR",
+          message: "Échec de l'archivage du forfait."
+        });
+      }
+    }
+  );
+
+  app.get(
+    "/api/superadmin/plans/audit-logs",
+    authenticateToken,
+    requireSuperAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const limitNum = Math.min(200, Math.max(1, Number(req.query?.limit) || 50));
+        const adminDb = getAdminFirestore();
+        const snap = await adminDb.collection("plan_audit_logs").get();
+        const logs = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as any) }))
+          .sort((a, b) =>
+            String(b.timestamp || "").localeCompare(String(a.timestamp || ""))
+          )
+          .slice(0, limitNum);
+        return res.status(200).json({ success: true, logs });
+      } catch (error: any) {
+        console.error("[SuperAdmin Plan Audit Logs API] Error:", error);
+        return res.status(500).json({
+          success: false,
+          error: "INTERNAL_SERVER_ERROR",
+          message: "Impossible de charger l'historique commercial."
+        });
+      }
+    }
+  );
+
+  app.get(
+    "/api/superadmin/tenants/:businessId/overrides",
+    authenticateToken,
+    requireSuperAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const businessId = String(req.params.businessId || "").trim();
+        if (!businessId || isInvalidTenantId(businessId)) {
+          return res.status(400).json({
+            success: false,
+            error: "INVALID_TENANT_ID",
+            message: "Identifiant d'entreprise invalide."
+          });
+        }
+        const adminDb = getAdminFirestore();
+        const [modernSnap, entitlements] = await Promise.all([
+          adminDb
+            .collection("businesses")
+            .doc(businessId)
+            .collection("settings")
+            .doc("features")
+            .get(),
+          resolveTenantEntitlementsServer(adminDb, businessId, {
+            bypassCache: true
+          })
+        ]);
+        const overrides = modernSnap.exists
+          ? (modernSnap.data() as any)?.commercialOverrides || null
+          : null;
+        return res.status(200).json({
+          success: true,
+          businessId,
+          overrides,
+          entitlements
+        });
+      } catch (error: any) {
+        console.error("[SuperAdmin Tenant Overrides Read API] Error:", error);
+        return res.status(500).json({
+          success: false,
+          error: "INTERNAL_SERVER_ERROR",
+          message: "Impossible de charger les surcharges commerciales du tenant."
+        });
+      }
+    }
+  );
+
+  app.put(
+    "/api/superadmin/tenants/:businessId/overrides",
+    authenticateToken,
+    requireSuperAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const businessId = String(req.params.businessId || "").trim();
+        const result = await updateTenantOverridesServer(
+          getAdminFirestore(),
+          {
+            uid: req.user!.uid,
+            email: req.user!.email || "",
+            name: (req.user as any).name || req.user!.email || "Super Admin",
+            role: String(req.user!.role || "SUPER_ADMIN"),
+            isSuperAdmin: true
+          },
+          businessId,
+          req.body || {}
+        );
+        return res.status(result.httpStatus).json(result.body);
+      } catch (error: any) {
+        console.error("[SuperAdmin Tenant Overrides Update API] Error:", error);
+        return res.status(500).json({
+          success: false,
+          error: "INTERNAL_SERVER_ERROR",
+          message: "Échec de la mise à jour des surcharges commerciales."
+        });
+      }
+    }
+  );
 
   // API endpoint: Select / Assign Subscription Plan (Authoritative Admin SDK SSOT for OWNER & SUPER_ADMIN)
   app.post("/api/subscriptions/select-plan", authenticateToken, async (req: AuthenticatedRequest, res) => {
@@ -2718,7 +3060,7 @@ export async function createApp() {
   });
 
   // API endpoints: Employee Overpayment Receivables & Recovery Workflow (POST-ENG-05)
-  app.get("/api/payroll/receivables", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/payroll/receivables", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.query.businessId as string);
       if (!businessId) return;
@@ -2749,7 +3091,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/payroll/receivables/approve", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/receivables/approve", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const { receivableId, businessId: bodyBizId, approver, approvalReason } = req.body || {};
       if (!receivableId || typeof receivableId !== "string") {
@@ -2841,7 +3183,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/payroll/receivables/repayment", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/receivables/repayment", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const { receivableId, businessId: bodyBizId, amount, amountCents, paymentMethod, method, recordedBy, notes } = req.body || {};
       const numericAmount =
@@ -3044,7 +3386,7 @@ export async function createApp() {
   };
 
   // P0-2.1: Backend-owned General Ledger Entry Creation
-  app.post("/api/ledger/entries", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.createLedgerEntry({
         adminDb: getAdminFirestore(),
@@ -3069,7 +3411,7 @@ export async function createApp() {
   });
 
   // P0-2.1: Backend-owned General Ledger Bulk Import
-  app.post("/api/ledger/bulk-import", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/bulk-import", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.bulkImportLedgerEntries({
         adminDb: getAdminFirestore(),
@@ -3119,7 +3461,7 @@ export async function createApp() {
   });
 
   // P0-2.1: Backend-owned Atomic Ledger Reversal
-  app.post("/api/ledger/entries/:txId/reverse", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries/:txId/reverse", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.reverseLedgerEntry({
         adminDb: getAdminFirestore(),
@@ -3171,7 +3513,7 @@ export async function createApp() {
   });
 
   // LOT B: General Ledger Periodic Close & Reopen (Server-authoritative)
-  app.get("/api/accounting/periods", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/accounting/periods", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.query.businessId as string);
       if (!businessId) return;
@@ -3183,7 +3525,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/accounting/periods/:periodKey/close", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/periods/:periodKey/close", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
@@ -3208,7 +3550,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/accounting/periods/:periodKey/reopen", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/periods/:periodKey/reopen", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
@@ -3415,7 +3757,7 @@ export async function createApp() {
   });
 
   // Backend-owned Persistent Bank Reconciliation (Draft Save + Reference Verification)
-  app.post("/api/accounting/bank-reconciliations", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/bank-reconciliations", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BankReconciliationAdminService.saveReconciliation({
         adminDb: getAdminFirestore(),
@@ -3440,7 +3782,7 @@ export async function createApp() {
   });
 
   // Backend-owned Bank Reconciliation Finalization & Lock
-  app.post("/api/accounting/bank-reconciliations/:reconciliationId/finalize", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/bank-reconciliations/:reconciliationId/finalize", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BankReconciliationAdminService.finalizeReconciliation({
         adminDb: getAdminFirestore(),
@@ -3516,7 +3858,7 @@ export async function createApp() {
   });
 
   // Sprint 11: Backend-owned Financial Anomaly Alert Status Persistence & Audit
-  app.post("/api/analytics/alerts/status", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/analytics/alerts/status", authenticateToken, requireModuleEntitlement("bi"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await FinancialAlertAdminService.updateAlertStatus({
         adminDb: getAdminFirestore(),
@@ -3541,7 +3883,7 @@ export async function createApp() {
   });
 
   // BADGE-05: Backend-owned Atomic Employee Badge Generation / Activation / Rotation / Lookup / Revocation
-  app.post("/api/staff/badges/generate", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/generate", authenticateToken, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.generateOrGetBadge({
         adminDb: getAdminFirestore(),
@@ -3570,7 +3912,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/staff/badges/:badgeId/activate", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/:badgeId/activate", authenticateToken, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.activateBadge({
         adminDb: getAdminFirestore(),
@@ -3628,7 +3970,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/staff/badges/verify", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/verify", authenticateToken, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.verifyBadgePayload({
         adminDb: getAdminFirestore(),
@@ -3655,7 +3997,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/staff/badges/:badgeId/revoke", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/:badgeId/revoke", authenticateToken, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.revokeBadge({
         adminDb: getAdminFirestore(),
@@ -3681,7 +4023,7 @@ export async function createApp() {
   });
 
   // P0-2.12: Backend-owned Atomic Payroll Cycle Sealing
-  app.post("/api/payroll/cycles/:cycleId/seal", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/cycles/:cycleId/seal", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await PayrollSealingAdminService.sealPayrollCycle({
         adminDb: getAdminFirestore(),
@@ -3716,7 +4058,7 @@ export async function createApp() {
   });
 
   // P0-2.11: Backend-owned Atomic Payroll Cycle Reversal
-  app.post("/api/payroll/cycles/:cycleId/reverse", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/cycles/:cycleId/reverse", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await PayrollReversalAdminService.reversePayrollCycle({
         adminDb: getAdminFirestore(),
@@ -3814,7 +4156,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/workspace/sales", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/workspace/sales", authenticateToken, requireModuleEntitlement("commissionEngine"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await WorkspaceOperationsAdminService.createWorkspaceCommercialTransaction({
         adminDb: getAdminFirestore(),
@@ -3954,7 +4296,7 @@ export async function createApp() {
     }
   );
 
-  app.get("/api/payroll/tax-policy", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/payroll/tax-policy", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const requestedBiz =
         typeof req.query?.businessId === "string"
@@ -3977,7 +4319,7 @@ export async function createApp() {
     }
   });
 
-  app.put("/api/payroll/tax-policy", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.put("/api/payroll/tax-policy", authenticateToken, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await WorkspaceOperationsAdminService.updatePayrollTaxGovernance({
         adminDb: getAdminFirestore(),
@@ -3998,7 +4340,7 @@ export async function createApp() {
   });
 
   // API endpoint: AI CFO Insights utilizing Gemini 3.5 Flash & Role-Based Governance (D1.1-R-03 Hardened)
-  app.post("/api/cfo/analyze", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cfo/analyze", authenticateToken, requireModuleEntitlement("aiCfo"), async (req: AuthenticatedRequest, res) => {
     let resolvedUserContext: IdentityUserContext | undefined;
     let userQuestion: string = "";
     let evaluation: any = undefined;
@@ -4449,7 +4791,7 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
   });
 
   // Server-authoritative Governance Data Export (RBAC + Tenant Isolation + Mandatory Admin SDK Audit)
-  app.post("/api/governance/export", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/governance/export", authenticateToken, requireModuleEntitlement("auditVault"), async (req: AuthenticatedRequest, res) => {
     try {
       const requestedBizId = req.body?.businessId ?? req.body?.business_id;
       const businessId = resolveServerRouteTenant(req, res, requestedBizId);
@@ -4482,7 +4824,7 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
   });
 
   // Dedicated endpoint to generate 3-paragraph executive narratives with semantic formatting and NO technical IDs (D1.1-R-03 Hardened)
-  app.post("/api/cfo/narrative", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cfo/narrative", authenticateToken, requireModuleEntitlement("aiCfo"), async (req: AuthenticatedRequest, res) => {
     try {
       const { snapshot, business, branch, userContext } = req.body || {};
 

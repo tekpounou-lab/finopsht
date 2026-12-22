@@ -1,4 +1,4 @@
-import React, { useMemo, useEffect } from "react";
+import React, { useMemo, useEffect, useState } from "react";
 import { Role } from "../../../types";
 import {
   LayoutDashboard,
@@ -29,6 +29,8 @@ import {
 import { normalizeTab, NavigationBadgeCounts } from "../hooks/useNavigation";
 import { SidebarCategory, NavCategory } from "./SidebarCategory";
 import { useSidebarState } from "../../../hooks/useSidebarState";
+import { PermissionService } from "../../../services/PermissionService";
+import { getSaasModuleForTab } from "../../../constants/saasModules";
 
 interface SidebarProps {
   activeTab: string;
@@ -131,17 +133,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
   ], [badgeCounts]);
 
-  // Filter Categories and Items according to current user's Role
+  // Subscribe to live PermissionService entitlement updates
+  const [entitlementVersion, setEntitlementVersion] = useState(0);
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setEntitlementVersion((v) => v + 1);
+    });
+  }, []);
+
+  // Filter Categories and Items according to current user's Role AND active SaaS Module Entitlements
   // Empty categories (0 matching items) are automatically omitted!
   const visibleCategories = useMemo(() => {
     const roleStr = String(currentRole || "").trim().toUpperCase();
+    const permRole = PermissionService.getRole();
+    const hasEntitlementContext =
+      Boolean(permRole) &&
+      permRole !== "UNASSIGNED" &&
+      roleStr !== "SUPER_ADMIN" &&
+      Boolean(PermissionService.getEffectiveEntitlements() || PermissionService.getSubscriptionPlan());
+
     return allCategories
       .map((cat) => ({
         ...cat,
-        items: cat.items.filter((item) => Boolean(roleStr) && item.roles.includes(roleStr)),
+        items: cat.items.filter((item) => {
+          if (!roleStr || !item.roles.includes(roleStr)) return false;
+          if (hasEntitlementContext) {
+            const saasModule = getSaasModuleForTab(item.id);
+            if (saasModule && !PermissionService.hasModule(saasModule)) {
+              return false;
+            }
+          }
+          return true;
+        }),
       }))
       .filter((cat) => cat.items.length > 0);
-  }, [allCategories, currentRole]);
+  }, [allCategories, currentRole, entitlementVersion]);
 
   // Auto-expand category if active tab is inside a currently collapsed category
   useEffect(() => {

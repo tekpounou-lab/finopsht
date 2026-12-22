@@ -1,15 +1,72 @@
 import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
 import { auth, db, handleFirestoreError, isDeterministicFirestoreError, OperationType } from "../lib/firebase";
 import { ForensicLogRepository } from "./ForensicLogRepository";
-
+import { normalizeSaasModuleList } from "../constants/saasModules";
 import {
   PaymentGatewayType,
+  PlanCommercialAuditEntry,
   SubscriptionPlanDocument,
+  TenantCommercialOverrides,
   DEFAULT_SUBSCRIPTION_PLANS
 } from "../constants/subscriptionPlans";
 
-export type { PaymentGatewayType, SubscriptionPlanDocument };
+export type { PaymentGatewayType, SubscriptionPlanDocument, PlanCommercialAuditEntry, TenantCommercialOverrides };
 export { DEFAULT_SUBSCRIPTION_PLANS };
+
+function hydratePlanDefaults(id: string, data: Partial<SubscriptionPlanDocument>): SubscriptionPlanDocument {
+  const priceUsd = Number(data.pricing?.monthlyUsd ?? data.priceUsd ?? data.price ?? 0);
+  const priceHtg = Number(data.pricing?.monthlyHtg ?? data.priceHtg ?? Math.round(priceUsd * 131));
+  const maxEmployees = Number(data.quotas?.maxEmployees ?? data.userLimit ?? 10);
+  const maxBranches = Number(data.quotas?.maxBranches ?? data.maxBranches ?? 1);
+  const maxTransactions = Number(data.quotas?.maxMonthlyTransactions ?? data.maxTransactions ?? 1000);
+  const maxStorageMB = Number(data.quotas?.storageMb ?? data.maxStorageMB ?? 1000);
+  const qDisc = Number(data.pricing?.quarterlyDiscountPct ?? 5);
+  const aDisc = Number(data.pricing?.annualDiscountPct ?? 15);
+  const status: "ACTIVE" | "INACTIVE" | "ARCHIVED" =
+    data.status === "INACTIVE" || data.status === "ARCHIVED" ? data.status : "ACTIVE";
+
+  return {
+    ...(data as SubscriptionPlanDocument),
+    id,
+    code: data.code || id,
+    name: data.name || `Forfait ${id}`,
+    description: data.description || "",
+    price: priceUsd,
+    currency: data.currency || "USD",
+    priceUsd,
+    priceHtg,
+    billingCycle: data.billingCycle || "MONTHLY",
+    userLimit: maxEmployees,
+    maxBranches,
+    maxTransactions,
+    maxStorageMB,
+    featuresEnabled: Array.isArray(data.featuresEnabled)
+      ? normalizeSaasModuleList(data.featuresEnabled)
+      : ["attendance", "payroll", "hr"],
+    status,
+    isPublished: status === "ACTIVE" ? data.isPublished !== false : false,
+    version: Number(data.version || 1),
+    changePolicy: data.changePolicy === "NEXT_RENEWAL" ? "NEXT_RENEWAL" : "IMMEDIATE",
+    pricing: {
+      monthlyUsd: priceUsd,
+      monthlyHtg: priceHtg,
+      quarterlyDiscountPct: qDisc,
+      annualDiscountPct: aDisc,
+      quarterlyUsd: data.pricing?.quarterlyUsd ?? Math.round(priceUsd * 3 * (1 - qDisc / 100)),
+      quarterlyHtg: data.pricing?.quarterlyHtg ?? Math.round(priceHtg * 3 * (1 - qDisc / 100)),
+      annualUsd: data.pricing?.annualUsd ?? Math.round(priceUsd * 12 * (1 - aDisc / 100)),
+      annualHtg: data.pricing?.annualHtg ?? Math.round(priceHtg * 12 * (1 - aDisc / 100)),
+    },
+    quotas: {
+      maxEmployees,
+      maxBranches,
+      maxMonthlyTransactions: maxTransactions,
+      storageMb: maxStorageMB,
+      ...(data.quotas?.moduleLimits ? { moduleLimits: data.quotas.moduleLimits } : {}),
+    },
+    supportedGateways: data.supportedGateways ?? ["stripe", "moncash", "natcash", "bank_transfer"],
+  };
+}
 
 export class SubscriptionPlanRepository {
   private static collectionName = "subscription_plans";
@@ -43,40 +100,61 @@ export class SubscriptionPlanRepository {
 
   /**
    * Fetches all subscription plans stored in Firestore `subscription_plans`.
-   * Falls back read-only to DEFAULT_SUBSCRIPTION_PLANS when collection is empty without performing unauthorized client writes.
+   * Falls back read-only to `/api/subscriptions/plans` or DEFAULT_SUBSCRIPTION_PLANS when unseeded.
    */
-  static async getAllPlans(): Promise<SubscriptionPlanDocument[]> {
+  static async getAllPlans(options?: { publishedOnly?: boolean }): Promise<SubscriptionPlanDocument[]> {
+    const filterAndSort = (list: SubscriptionPlanDocument[]) => {
+      const filtered = options?.publishedOnly
+        ? list.filter((p) => p.status === "ACTIVE" && p.isPublished !== false)
+        : list;
+      return filtered.sort((a, b) => a.priceUsd - b.priceUsd);
+    };
+
     try {
       const snap = await getDocs(collection(db, this.collectionName));
-      if (snap.empty) {
-        return [...DEFAULT_SUBSCRIPTION_PLANS].sort((a, b) => a.priceUsd - b.priceUsd);
-      }
-
-      const plans: SubscriptionPlanDocument[] = [];
-      snap.forEach((d) => {
-        const data = d.data() as SubscriptionPlanDocument;
-        plans.push({
-          ...data,
-          id: d.id,
-          priceUsd: data.priceUsd ?? data.price ?? 0,
-          priceHtg: data.priceHtg ?? ((data.price || 0) * 131),
-          userLimit: data.userLimit ?? 10,
-          supportedGateways: data.supportedGateways ?? ["stripe", "moncash", "natcash", "bank_transfer"]
+      if (!snap.empty) {
+        const plans: SubscriptionPlanDocument[] = [];
+        snap.forEach((d) => {
+          plans.push(hydratePlanDefaults(d.id, d.data() as SubscriptionPlanDocument));
         });
-      });
-
-      // Sort by price ascending
-      plans.sort((a, b) => a.priceUsd - b.priceUsd);
-
-      return plans;
+        return filterAndSort(plans);
+      }
     } catch (error) {
       if (isDeterministicFirestoreError(error)) {
         console.error("[SubscriptionPlanRepository] Deterministic Firestore error fetching subscription_plans:", error);
         throw error;
       }
-      console.warn("[SubscriptionPlanRepository] Transient/offline error fetching subscription_plans, fallback to defaults:", error);
-      return [...DEFAULT_SUBSCRIPTION_PLANS].sort((a, b) => a.priceUsd - b.priceUsd);
+      console.warn("[SubscriptionPlanRepository] Transient/offline Firestore read, trying API fallback:", error);
     }
+
+    // Secondary fallback: public server API (handles unauthenticated PricingPage or offline-protected environments)
+    if (typeof fetch === "function") {
+      try {
+        const url = options?.publishedOnly
+          ? "/api/subscriptions/plans?publishedOnly=true"
+          : "/api/subscriptions/plans";
+        const res = await fetch(url);
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && Array.isArray(data.plans) && data.plans.length > 0) {
+            return filterAndSort(
+              data.plans.map((p: any) => hydratePlanDefaults(p.id || p.code, p))
+            );
+          }
+        }
+      } catch {
+        // Silent fallback to DEFAULT_SUBSCRIPTION_PLANS
+      }
+    }
+
+    return filterAndSort([...DEFAULT_SUBSCRIPTION_PLANS]);
+  }
+
+  /**
+   * Convenience helper returning ONLY active & published plans for client pricing & selection UIs.
+   */
+  static async getPublishedPlans(): Promise<SubscriptionPlanDocument[]> {
+    return this.getAllPlans({ publishedOnly: true });
   }
 
   /**
@@ -90,61 +168,89 @@ export class SubscriptionPlanRepository {
     try {
       const docSnap = await getDoc(doc(db, this.collectionName, safePlanId));
       if (docSnap.exists()) {
-        const data = docSnap.data() as SubscriptionPlanDocument;
-        return {
-          ...data,
-          id: docSnap.id,
-          priceUsd: data.priceUsd ?? data.price ?? 0,
-          priceHtg: data.priceHtg ?? ((data.price || 0) * 131),
-          userLimit: data.userLimit ?? 10
-        };
+        return hydratePlanDefaults(docSnap.id, docSnap.data() as SubscriptionPlanDocument);
       }
-      return DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === safePlanId) || null;
+      const def = DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === safePlanId);
+      return def ? hydratePlanDefaults(def.id, def) : null;
     } catch (error) {
       if (isDeterministicFirestoreError(error)) {
         console.error(`[SubscriptionPlanRepository] Deterministic Firestore error fetching plan ${safePlanId}:`, error);
         throw error;
       }
       console.warn(`[SubscriptionPlanRepository] Transient/offline error fetching plan ${safePlanId}:`, error);
-      return DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === safePlanId) || null;
+      const def = DEFAULT_SUBSCRIPTION_PLANS.find(p => p.id === safePlanId);
+      return def ? hydratePlanDefaults(def.id, def) : null;
     }
   }
 
   /**
-   * Creates or updates a subscription plan in Firestore `subscription_plans` with forensic audit logging.
+   * Creates or updates a subscription plan via authoritative SUPER_ADMIN server endpoint
+   * (with version increment, changePolicy, commercial audit log & cache invalidation),
+   * falling back to direct Firestore SUPER_ADMIN write if server API is unreachable.
    */
   static async savePlan(
     plan: SubscriptionPlanDocument,
     actor?: { uid: string; email: string; name: string }
-  ): Promise<void> {
+  ): Promise<SubscriptionPlanDocument> {
+    const planId = (plan.id || plan.code || `PLAN_${Date.now()}`).trim().toUpperCase();
+    const sanitizedPlan = hydratePlanDefaults(planId, plan);
+
+    // 1. Prefer authoritative server endpoint so server cache & plan_audit_logs stay 100% synchronized
+    if (typeof fetch === "function" && auth?.currentUser && typeof auth.currentUser.getIdToken === "function") {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await fetch(`/api/superadmin/plans/${encodeURIComponent(planId)}`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(sanitizedPlan),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && data?.plan) {
+            const { FeatureResolver } = await import("../services/FeatureResolver");
+            FeatureResolver.clearCache();
+            return hydratePlanDefaults(data.plan.id || planId, data.plan);
+          }
+        } else if (res.status === 400 || res.status === 401 || res.status === 403) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.message || `Échec sauvegarde forfait (HTTP ${res.status})`);
+        }
+      } catch (apiErr: any) {
+        if (apiErr?.message && /Permission refusée|obligatoire|positifs/i.test(apiErr.message)) {
+          throw apiErr;
+        }
+        // Network/preview fallback to direct Firestore SUPER_ADMIN write
+      }
+    }
+
     try {
-      const planId = plan.id || plan.code || `PLAN_${Date.now()}`;
-      const sanitizedPlan: SubscriptionPlanDocument = {
-        ...plan,
-        id: planId,
-        price: Number(plan.priceUsd ?? plan.price ?? 0),
-        priceUsd: Number(plan.priceUsd ?? plan.price ?? 0),
-        priceHtg: Number(plan.priceHtg ?? (Number(plan.priceUsd || 0) * 131)),
-        userLimit: Number(plan.userLimit || 10),
-        maxTransactions: Number(plan.maxTransactions || 1000),
-        maxBranches: Number(plan.maxBranches || 1),
-        maxStorageMB: Number(plan.maxStorageMB || 1000),
-        extraUserPriceUsd: Number(plan.extraUserPriceUsd || 0),
-        extraUserPriceHtg: Number(plan.extraUserPriceHtg || 0),
-        supportedGateways: plan.supportedGateways || ["stripe", "moncash", "natcash", "bank_transfer"]
+      const docRef = doc(db, this.collectionName, planId);
+      const existingSnap = await getDoc(docRef).catch(() => null);
+      const prevPlan = existingSnap && existingSnap.exists() ? (existingSnap.data() as SubscriptionPlanDocument) : null;
+      const nextVersion = prevPlan ? Number(prevPlan.version || 1) + 1 : 1;
+      const persistedPlan: SubscriptionPlanDocument = {
+        ...sanitizedPlan,
+        version: nextVersion,
+        lastModifiedBy: actor ? { uid: actor.uid, email: actor.email, name: actor.name } : undefined,
       };
 
-      const docRef = doc(db, this.collectionName, planId);
       await setDoc(docRef, {
-        ...sanitizedPlan,
+        ...persistedPlan,
         updatedAt: serverTimestamp()
       }, { merge: true });
 
-      // Forensic Audit Log
+      // Clear local feature/entitlement caches globally
+      const { FeatureResolver } = await import("../services/FeatureResolver");
+      FeatureResolver.clearCache();
+
+      // Forensic Audit Log with before & after state
       if (actor) {
         const forensic = await ForensicLogRepository.createAndSignLog({
           business_id: "GLOBAL_SUPERADMIN",
-          action: "UPDATE_SUBSCRIPTION_PLAN",
+          action: prevPlan ? "PLAN_UPDATED" : "PLAN_CREATED",
           userId: actor.uid,
           actorId: actor.uid,
           userName: actor.name || "Super Admin",
@@ -153,18 +259,87 @@ export class SubscriptionPlanRepository {
           timestamp: new Date().toISOString(),
           ipAddress: "127.0.0.1",
           userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "Node/SuperAdmin",
-          details: `Plan ${sanitizedPlan.name} (${planId}) mis à jour : Limite ${sanitizedPlan.userLimit} collaborateurs, $${sanitizedPlan.priceUsd}/mois (${sanitizedPlan.priceHtg} HTG). Passerelles: ${sanitizedPlan.supportedGateways?.join(", ")}`,
-          afterState: JSON.stringify(sanitizedPlan)
+          details: `Plan ${persistedPlan.name} (${planId} v${nextVersion}, politique ${persistedPlan.changePolicy}) mis à jour : ${persistedPlan.featuresEnabled.length} modules, limite ${persistedPlan.userLimit} collaborateurs, $${persistedPlan.priceUsd}/mois (${persistedPlan.priceHtg} HTG).`,
+          beforeState: prevPlan ? JSON.stringify(prevPlan) : undefined,
+          afterState: JSON.stringify(persistedPlan)
         });
         await ForensicLogRepository.writeForensicLog(forensic);
       }
+
+      return persistedPlan;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${this.collectionName}/${plan.id}`);
+      throw error;
     }
   }
 
   /**
-   * Deletes or archives a subscription plan.
+   * Safely archives a subscription plan (hides from new clients while preserving existing & historical subscriptions).
+   */
+  static async archivePlan(
+    planId: string,
+    actor?: { uid: string; email: string; name: string }
+  ): Promise<void> {
+    if (typeof planId !== "string" || !planId.trim()) {
+      throw new TypeError(`[SubscriptionPlanRepository.archivePlan] Invalid "planId".`);
+    }
+    const safePlanId = planId.trim().toUpperCase();
+
+    if (typeof fetch === "function" && auth?.currentUser && typeof auth.currentUser.getIdToken === "function") {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await fetch(`/api/superadmin/plans/${encodeURIComponent(safePlanId)}/archive`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const { FeatureResolver } = await import("../services/FeatureResolver");
+          FeatureResolver.clearCache();
+          return;
+        }
+      } catch {
+        // Fall through to direct Firestore archive
+      }
+    }
+
+    const existing = await this.getPlanById(safePlanId);
+    if (!existing) return;
+    await this.savePlan(
+      {
+        ...existing,
+        status: "ARCHIVED",
+        isPublished: false,
+        archivedAt: new Date().toISOString(),
+      },
+      actor
+    );
+  }
+
+  /**
+   * Fetches commercial plan & override audit history (Super Admin).
+   */
+  static async getCommercialAuditLogs(limitCount: number = 50): Promise<PlanCommercialAuditEntry[]> {
+    if (typeof fetch === "function" && auth?.currentUser && typeof auth.currentUser.getIdToken === "function") {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await fetch(`/api/superadmin/plans/audit-logs?limit=${limitCount}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && Array.isArray(data.logs)) {
+            return data.logs;
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    return [];
+  }
+
+  /**
+   * Deletes a subscription plan (prefer archivePlan for plans with existing/historical subscribers).
    */
   static async deletePlan(
     planId: string,
@@ -199,4 +374,3 @@ export class SubscriptionPlanRepository {
     }
   }
 }
-

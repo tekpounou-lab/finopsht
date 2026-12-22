@@ -3,6 +3,9 @@ import {
   DEFAULT_SUBSCRIPTION_PLANS,
   SubscriptionPlanDocument,
 } from "../../constants/subscriptionPlans";
+import { normalizeSaasModuleList } from "../../constants/saasModules";
+import { buildFeatureFlagsFromPlanModules } from "./SaaSEntitlementEngine";
+import { invalidateServerEntitlementCache } from "./ServerEntitlementGuard";
 
 export type SubscriptionLifecycleStatus =
   | "ACTIVE"
@@ -60,19 +63,7 @@ function resolveBillingDays(cycle?: string): number {
 }
 
 function buildFeatureFlagsFromPlan(featuresEnabled: string[]): Record<string, boolean> {
-  const set = new Set((featuresEnabled || []).map((f) => String(f)));
-  return {
-    attendance: set.has("attendance"),
-    payroll: set.has("payroll"),
-    hr: set.has("hr"),
-    accounting: set.has("accounting"),
-    bi: set.has("bi"),
-    aiCfo: set.has("aiCfo"),
-    multiBranch: set.has("multiBranch"),
-    commissionEngine: set.has("commissionEngine"),
-    whiteLabel: set.has("whiteLabel"),
-    apiAccess: set.has("apiAccess"),
-  };
+  return buildFeatureFlagsFromPlanModules(featuresEnabled);
 }
 
 function sanitizeIdempotencyKey(raw?: string): string | null {
@@ -211,17 +202,21 @@ export async function selectSubscriptionPlanServer(
     };
   }
 
-  const priceUsd = Number(planDoc.priceUsd ?? planDoc.price ?? 0);
-  const priceHtg = Number(planDoc.priceHtg ?? priceUsd * 131);
+  const priceUsd = Number(planDoc.pricing?.monthlyUsd ?? planDoc.priceUsd ?? planDoc.price ?? 0);
+  const priceHtg = Number(planDoc.pricing?.monthlyHtg ?? planDoc.priceHtg ?? priceUsd * 131);
   const userLimit =
     isSuperAdmin && typeof request.customUserLimit === "number" && request.customUserLimit > 0
       ? Math.floor(request.customUserLimit)
-      : Number(planDoc.userLimit ?? 10);
-  const maxTransactions = Number(planDoc.maxTransactions ?? 5000);
-  const featuresEnabled = Array.isArray(planDoc.featuresEnabled) && planDoc.featuresEnabled.length > 0
-    ? planDoc.featuresEnabled
+      : Number(planDoc.quotas?.maxEmployees ?? planDoc.userLimit ?? 10);
+  const maxBranches = Number(planDoc.quotas?.maxBranches ?? planDoc.maxBranches ?? 1);
+  const maxTransactions = Number(planDoc.quotas?.maxMonthlyTransactions ?? planDoc.maxTransactions ?? 5000);
+  const storageMb = Number(planDoc.quotas?.storageMb ?? planDoc.maxStorageMB ?? 1000);
+  const featuresEnabled = Array.isArray(planDoc.featuresEnabled)
+    ? normalizeSaasModuleList(planDoc.featuresEnabled)
     : ["attendance", "payroll", "hr"];
   const billingDays = resolveBillingDays(planDoc.billingCycle);
+  const planVersion = Number(planDoc.version ?? 1);
+  const entitlementPolicy = planDoc.changePolicy === "NEXT_RENEWAL" ? "NEXT_RENEWAL" : "IMMEDIATE";
 
   // Honest activation policy: NEVER mark a paid plan ACTIVE for OWNER without verified payment confirmation
   const isFreePlan = priceUsd <= 0;
@@ -239,6 +234,7 @@ export async function selectSubscriptionPlanServer(
   const subRef = adminDb.collection("subscriptions").doc(targetBusinessId);
   const settingsRef = adminDb.collection("business_settings").doc(targetBusinessId);
   const featuresRef = adminDb.collection("features").doc(targetBusinessId);
+  const modernFeaturesRef = bizRef.collection("settings").doc("features");
   const snapshotRef = adminDb.collection("business_snapshots").doc(targetBusinessId);
   const idempRef = bizRef.collection("subscription_idempotency").doc(idempotencyKey);
   const forensicLogId = `flog_sub_${crypto.randomBytes(6).toString("hex")}`;
@@ -249,7 +245,7 @@ export async function selectSubscriptionPlanServer(
   const endDateIso = addDaysIso(now, billingDays);
 
   // 7. Atomic Firestore transaction (all reads before writes)
-  return await adminDb.runTransaction<SelectPlanResult>(async (tx) => {
+  const txResult = await adminDb.runTransaction<SelectPlanResult>(async (tx) => {
     const [idempSnap, bizSnap, subSnap, snapshotSnap] = await Promise.all([
       tx.get(idempRef),
       tx.get(bizRef),
@@ -317,12 +313,32 @@ export async function selectSubscriptionPlanServer(
 
     const syncedFeatureFlags = buildFeatureFlagsFromPlan(featuresEnabled);
 
+    const planSnapshot = {
+      id: rawPlanId,
+      name: planDoc!.name,
+      version: planVersion,
+      priceUsd,
+      priceHtg,
+      billingCycle: planDoc!.billingCycle || "MONTHLY",
+      featuresEnabled,
+      quotas: {
+        maxEmployees: userLimit,
+        maxBranches,
+        maxMonthlyTransactions: maxTransactions,
+        storageMb,
+      },
+      capturedAt: nowIso,
+    };
+
     const subscriptionRecord: Record<string, any> = shouldActivateImmediately
       ? {
           business_id: targetBusinessId,
           businessId: targetBusinessId,
           plan: rawPlanId,
           planName: planDoc!.name,
+          planVersion,
+          entitlementPolicy,
+          planSnapshot,
           status: "ACTIVE",
           paymentStatus: isSuperAdmin ? "ADMIN_GRANTED" : "FREE_TIER",
           paymentReference: request.paymentReference || null,
@@ -334,9 +350,14 @@ export async function selectSubscriptionPlanServer(
           endDate: endDateIso,
           activatedAt: nowIso,
           pendingPlanId: null,
+          ...(isSuperAdmin && typeof request.customUserLimit === "number" && request.customUserLimit > 0
+            ? { customUserLimit: Math.floor(request.customUserLimit) }
+            : {}),
           allowedLimits: {
             maxEmployees: userLimit,
+            maxBranches,
             maxTransactions,
+            storageMb,
             featuresEnabled,
           },
           updatedAt: nowIso,
@@ -358,7 +379,9 @@ export async function selectSubscriptionPlanServer(
           requestedAt: nowIso,
           allowedLimits: existingSub.allowedLimits || {
             maxEmployees: Number(bizData.seats || 10),
+            maxBranches: 1,
             maxTransactions: 1000,
+            storageMb: 1000,
             featuresEnabled: ["attendance", "payroll", "hr"],
           },
           updatedAt: nowIso,
@@ -375,8 +398,12 @@ export async function selectSubscriptionPlanServer(
           seats: userLimit,
           subscription: {
             plan: rawPlanId,
+            planVersion,
             status: "ACTIVE",
             userLimit,
+            maxBranches,
+            maxTransactions,
+            storageMb,
             startDate: nowIso,
             endDate: endDateIso,
             pendingPlanId: null,
@@ -393,6 +420,16 @@ export async function selectSubscriptionPlanServer(
           business_id: targetBusinessId,
           businessId: targetBusinessId,
           ...syncedFeatureFlags,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+
+      tx.set(
+        modernFeaturesRef,
+        {
+          businessId: targetBusinessId,
+          features: syncedFeatureFlags,
           updatedAt: nowIso,
         },
         { merge: true }
@@ -505,4 +542,9 @@ export async function selectSubscriptionPlanServer(
       body: responseBody,
     };
   });
+
+  if (txResult.httpStatus === 200) {
+    invalidateServerEntitlementCache(targetBusinessId);
+  }
+  return txResult;
 }

@@ -84,7 +84,7 @@ export default function FinanceLedger({
 }: FinanceLedgerProps) {
   const { language } = useI18n();
   const tText = useTranslate();
-  const { user: authUser } = useAuth();
+  const { user: authUser, dbEmployee, identity } = useAuth();
 
   const roleUpper = normalizeRole(currentRole);
   const isTellerRole = isBranchScopedTellerRole(roleUpper) || roleUpper === 'MASTER_HEAD_TELLER';
@@ -125,12 +125,29 @@ export default function FinanceLedger({
   const currentEmployee = React.useMemo(() => {
     const uid = authUser?.uid || auth.currentUser?.uid;
     const email = (authUser?.email || auth.currentUser?.email || '').toLowerCase().trim();
-    return employees.find(
+    const matched = employees.find(
       (e) =>
         (uid && (e.firebase_uid === uid || (e as any).uid === uid || e.id === uid)) ||
         (email && (e.email || '').toLowerCase().trim() === email)
     );
-  }, [employees, authUser]);
+    if (matched) return matched;
+    const fallbackEmp = (dbEmployee || identity?.employee || null) as Employee | null;
+    if (fallbackEmp && (!current_business_id || !fallbackEmp.business_id || fallbackEmp.business_id === current_business_id)) {
+      return fallbackEmp;
+    }
+    return undefined;
+  }, [employees, authUser, dbEmployee, identity?.employee, current_business_id]);
+
+  const cashConsoleEmployees = React.useMemo(() => {
+    if (!currentEmployee) return employees;
+    const exists = employees.some((e) => e && e.id === currentEmployee.id);
+    return exists ? employees : [currentEmployee, ...employees];
+  }, [employees, currentEmployee]);
+
+  const resolvedCashBranchId =
+    currentBranchId ||
+    String((currentEmployee as any)?.branch_id || (currentEmployee as any)?.branchId || '').trim() ||
+    '';
 
   const currentEmployeeProfileInfo = React.useMemo(
     () =>
@@ -766,15 +783,16 @@ export default function FinanceLedger({
       <div className="flex flex-col flex-1 min-h-0 gap-4 font-sans animate-in fade-in w-full">
         <CashConsole
           businessId={current_business_id}
-          branchId={currentBranchId || ""}
+          branchId={resolvedCashBranchId}
           currentUser={{
             id: authUser?.uid || auth.currentUser?.uid || "user_current",
+            employeeId: currentEmployee?.id || undefined,
             name: authUser?.displayName || currentEmployee?.name || currentBusiness?.name || "Responsable Caisse",
             role: currentRole,
             email: authUser?.email || auth.currentUser?.email || currentEmployee?.email || undefined,
-            branch_id: currentBranchId || undefined
+            branch_id: resolvedCashBranchId || undefined
           }}
-          employees={employees}
+          employees={cashConsoleEmployees}
           branches={branches.filter((b) => b.business_id === current_business_id)}
           departments={departments}
         />
@@ -991,15 +1009,16 @@ export default function FinanceLedger({
       ) : currentView === 'CASH_MANAGEMENT' ? (
         <CashConsole
           businessId={current_business_id}
-          branchId={currentBranchId || ""}
+          branchId={resolvedCashBranchId}
           currentUser={{
             id: authUser?.uid || auth.currentUser?.uid || "user_current",
+            employeeId: currentEmployee?.id || undefined,
             name: authUser?.displayName || currentEmployee?.name || currentBusiness?.name || "Responsable Caisse",
             role: currentRole,
             email: authUser?.email || auth.currentUser?.email || currentEmployee?.email || undefined,
-            branch_id: currentBranchId || undefined
+            branch_id: resolvedCashBranchId || undefined
           }}
-          employees={employees}
+          employees={cashConsoleEmployees}
           branches={branches.filter((b) => b.business_id === current_business_id)}
           departments={departments}
         />

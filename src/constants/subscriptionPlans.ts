@@ -4,6 +4,78 @@
 
 export type PaymentGatewayType = "stripe" | "moncash" | "natcash" | "bank_transfer";
 
+export type PlanChangePolicy = "IMMEDIATE" | "NEXT_RENEWAL";
+
+export type BillingCycleType = "MONTHLY" | "QUARTERLY" | "ANNUAL";
+
+export interface PlanQuotas {
+  maxEmployees: number;
+  maxBranches: number;
+  maxMonthlyTransactions: number;
+  storageMb: number;
+  moduleLimits?: Record<string, number>;
+}
+
+export interface PlanPricingConfig {
+  monthlyUsd: number;
+  monthlyHtg: number;
+  quarterlyUsd?: number;
+  quarterlyHtg?: number;
+  annualUsd?: number;
+  annualHtg?: number;
+  quarterlyDiscountPct?: number;
+  annualDiscountPct?: number;
+}
+
+export interface PlanAddonDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  priceUsd: number;
+  priceHtg: number;
+  moduleId?: string;
+}
+
+export interface TenantModuleOverrideEntry {
+  enabled: boolean;
+  reason?: string;
+  grantedByUid: string;
+  grantedByEmail: string;
+  grantedAt: string;
+  expiresAt?: string | null;
+}
+
+export interface TenantCommercialOverrides {
+  businessId: string;
+  modules: Record<string, TenantModuleOverrideEntry>;
+  quotas?: Partial<PlanQuotas>;
+  updatedAt: string;
+  updatedByUid?: string;
+  updatedByEmail?: string;
+}
+
+export interface PlanCommercialAuditEntry {
+  id: string;
+  entityType: "PLAN" | "TENANT_OVERRIDE";
+  entityId: string;
+  action:
+    | "PLAN_CREATED"
+    | "PLAN_UPDATED"
+    | "PLAN_DEACTIVATED"
+    | "PLAN_ARCHIVED"
+    | "PLAN_PUBLISHED"
+    | "OVERRIDE_UPDATED"
+    | "OVERRIDE_REVOKED";
+  changePolicy?: PlanChangePolicy;
+  actorUid: string;
+  actorEmail: string;
+  actorName?: string;
+  timestamp: string;
+  summary: string;
+  beforeValues: Record<string, any> | null;
+  afterValues: Record<string, any> | null;
+}
+
 export interface SubscriptionPlanDocument {
   id: string;
   code: string;
@@ -14,7 +86,7 @@ export interface SubscriptionPlanDocument {
   priceHtg: number;
   extraUserPriceUsd?: number;
   extraUserPriceHtg?: number;
-  billingCycle: "MONTHLY" | "ANNUAL" | "QUARTERLY";
+  billingCycle: BillingCycleType;
   userLimit: number;
   maxBranches?: number;
   maxTransactions: number;
@@ -22,9 +94,23 @@ export interface SubscriptionPlanDocument {
   description: string;
   featuresEnabled: string[];
   status: "ACTIVE" | "INACTIVE" | "ARCHIVED";
+  isPublished?: boolean;
   isPopular?: boolean;
   badgeText?: string;
   trialDays?: number;
+
+  // Gate 22 Commercial Governance Fields (100% backward-compatible)
+  version?: number;
+  changePolicy?: PlanChangePolicy;
+  pricing?: PlanPricingConfig;
+  quotas?: PlanQuotas;
+  addons?: PlanAddonDefinition[];
+  archivedAt?: string | null;
+  lastModifiedBy?: {
+    uid: string;
+    email: string;
+    name?: string;
+  };
 
   supportedGateways?: PaymentGatewayType[];
   stripePriceId?: string;
@@ -57,6 +143,25 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlanDocument[] = [
     description: "Idéal pour les TPE et startups débutant avec la paie et le pointage QR.",
     featuresEnabled: ["attendance", "payroll", "hr"],
     status: "ACTIVE",
+    isPublished: true,
+    version: 1,
+    changePolicy: "IMMEDIATE",
+    pricing: {
+      monthlyUsd: 49,
+      monthlyHtg: 6400,
+      quarterlyDiscountPct: 5,
+      annualDiscountPct: 15,
+      quarterlyUsd: Math.round(49 * 3 * 0.95),
+      quarterlyHtg: Math.round(6400 * 3 * 0.95),
+      annualUsd: Math.round(49 * 12 * 0.85),
+      annualHtg: Math.round(6400 * 12 * 0.85),
+    },
+    quotas: {
+      maxEmployees: 10,
+      maxBranches: 1,
+      maxMonthlyTransactions: 1000,
+      storageMb: 1000,
+    },
     supportedGateways: ["stripe", "moncash", "natcash", "bank_transfer"],
     stripePriceId: "price_starter_usd_49",
     stripeProductId: "prod_finops_starter",
@@ -83,8 +188,27 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlanDocument[] = [
     description: "Pour les PME en croissance : paie avancée, congés, comptabilité double-entrée et reporting.",
     featuresEnabled: ["attendance", "payroll", "hr", "accounting", "bi"],
     status: "ACTIVE",
+    isPublished: true,
     isPopular: true,
     badgeText: "Plus Populaire",
+    version: 1,
+    changePolicy: "IMMEDIATE",
+    pricing: {
+      monthlyUsd: 149,
+      monthlyHtg: 19500,
+      quarterlyDiscountPct: 5,
+      annualDiscountPct: 15,
+      quarterlyUsd: Math.round(149 * 3 * 0.95),
+      quarterlyHtg: Math.round(19500 * 3 * 0.95),
+      annualUsd: Math.round(149 * 12 * 0.85),
+      annualHtg: Math.round(19500 * 12 * 0.85),
+    },
+    quotas: {
+      maxEmployees: 50,
+      maxBranches: 3,
+      maxMonthlyTransactions: 5000,
+      storageMb: 5000,
+    },
     supportedGateways: ["stripe", "moncash", "natcash", "bank_transfer"],
     stripePriceId: "price_pro_usd_149",
     stripeProductId: "prod_finops_pro",
@@ -111,6 +235,25 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlanDocument[] = [
     description: "Pour entreprises multi-départements avec assistant IA CFO et gestion multi-succursales.",
     featuresEnabled: ["attendance", "payroll", "hr", "accounting", "bi", "aiCfo", "multiBranch", "commissionEngine"],
     status: "ACTIVE",
+    isPublished: true,
+    version: 1,
+    changePolicy: "IMMEDIATE",
+    pricing: {
+      monthlyUsd: 349,
+      monthlyHtg: 45700,
+      quarterlyDiscountPct: 5,
+      annualDiscountPct: 15,
+      quarterlyUsd: Math.round(349 * 3 * 0.95),
+      quarterlyHtg: Math.round(45700 * 3 * 0.95),
+      annualUsd: Math.round(349 * 12 * 0.85),
+      annualHtg: Math.round(45700 * 12 * 0.85),
+    },
+    quotas: {
+      maxEmployees: 150,
+      maxBranches: 10,
+      maxMonthlyTransactions: 20000,
+      storageMb: 25000,
+    },
     supportedGateways: ["stripe", "moncash", "natcash", "bank_transfer"],
     stripePriceId: "price_business_usd_349",
     stripeProductId: "prod_finops_business",
@@ -137,7 +280,26 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlanDocument[] = [
     description: "Grands comptes : isolation multi-tenant stricte, coffre-fort forensique SHA-256 et SLA dédié.",
     featuresEnabled: ["attendance", "payroll", "hr", "accounting", "bi", "aiCfo", "multiBranch", "auditVault", "customSla", "commissionEngine", "disasterRecovery"],
     status: "ACTIVE",
+    isPublished: true,
     badgeText: "Haute Disponibilité",
+    version: 1,
+    changePolicy: "IMMEDIATE",
+    pricing: {
+      monthlyUsd: 999,
+      monthlyHtg: 130800,
+      quarterlyDiscountPct: 5,
+      annualDiscountPct: 15,
+      quarterlyUsd: Math.round(999 * 3 * 0.95),
+      quarterlyHtg: Math.round(130800 * 3 * 0.95),
+      annualUsd: Math.round(999 * 12 * 0.85),
+      annualHtg: Math.round(130800 * 12 * 0.85),
+    },
+    quotas: {
+      maxEmployees: 1000,
+      maxBranches: 50,
+      maxMonthlyTransactions: 100000,
+      storageMb: 100000,
+    },
     supportedGateways: ["stripe", "moncash", "natcash", "bank_transfer"],
     stripePriceId: "price_enterprise_usd_999",
     stripeProductId: "prod_finops_enterprise",
@@ -162,8 +324,27 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlanDocument[] = [
     maxTransactions: 500000,
     maxStorageMB: 500000,
     description: "Sur-mesure pour groupes industriels avec passerelles de paiement personnalisées et intégrations ERP.",
-    featuresEnabled: ["attendance", "payroll", "hr", "accounting", "bi", "aiCfo", "multiBranch", "auditVault", "customSla", "dedicatedSupport", "commissionEngine", "disasterRecovery"],
+    featuresEnabled: ["attendance", "payroll", "hr", "accounting", "bi", "aiCfo", "multiBranch", "auditVault", "customSla", "commissionEngine", "disasterRecovery"],
     status: "ACTIVE",
+    isPublished: true,
+    version: 1,
+    changePolicy: "NEXT_RENEWAL",
+    pricing: {
+      monthlyUsd: 2499,
+      monthlyHtg: 327000,
+      quarterlyDiscountPct: 5,
+      annualDiscountPct: 15,
+      quarterlyUsd: Math.round(2499 * 3 * 0.95),
+      quarterlyHtg: Math.round(327000 * 3 * 0.95),
+      annualUsd: Math.round(2499 * 12 * 0.85),
+      annualHtg: Math.round(327000 * 12 * 0.85),
+    },
+    quotas: {
+      maxEmployees: 10000,
+      maxBranches: 200,
+      maxMonthlyTransactions: 500000,
+      storageMb: 500000,
+    },
     supportedGateways: ["stripe", "moncash", "natcash", "bank_transfer"],
     stripePriceId: "price_custom_usd_2499",
     stripeProductId: "prod_finops_custom",
@@ -191,6 +372,25 @@ export const DEFAULT_SUBSCRIPTION_PLANS: SubscriptionPlanDocument[] = [
     description: "Période d'évaluation complète sans engagement avec passerelles de test.",
     featuresEnabled: ["attendance", "payroll", "accounting", "hr", "bi", "aiCfo"],
     status: "ACTIVE",
+    isPublished: true,
+    version: 1,
+    changePolicy: "IMMEDIATE",
+    pricing: {
+      monthlyUsd: 0,
+      monthlyHtg: 0,
+      quarterlyUsd: 0,
+      quarterlyHtg: 0,
+      annualUsd: 0,
+      annualHtg: 0,
+      quarterlyDiscountPct: 0,
+      annualDiscountPct: 0,
+    },
+    quotas: {
+      maxEmployees: 10,
+      maxBranches: 1,
+      maxMonthlyTransactions: 500,
+      storageMb: 500,
+    },
     supportedGateways: ["stripe", "moncash", "natcash"]
   }
 ];

@@ -450,6 +450,57 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
     settings?.featureFlags
   ]);
 
+  // Gate 22: Hydrate live EffectiveTenantEntitlements from subscription_plans + subscriptions + commercialOverrides
+  // and re-hydrate immediately whenever plan/subscription/override caches are invalidated.
+  useEffect(() => {
+    const activeBizId = business?.id || identity?.business?.id || null;
+    const activeRole = String(identity?.role || PermissionService.getRole() || "").toUpperCase();
+    if (!activeBizId || activeBizId === "none" || !auth.currentUser || activeRole === "SUPER_ADMIN") {
+      return;
+    }
+
+    let cancelled = false;
+    const hydrateLiveEntitlements = async (forceRefresh = false) => {
+      try {
+        const { FeatureResolver } = await import("../services/FeatureResolver");
+        const entitlements = await FeatureResolver.resolveEntitlements(activeBizId, { forceRefresh });
+        if (!cancelled && entitlements) {
+          PermissionService.setEffectiveEntitlements(entitlements);
+          setFeatureFlags(
+            Object.entries(entitlements.modules)
+              .filter(([, enabled]) => enabled)
+              .map(([k]) => k)
+          );
+        }
+      } catch (err) {
+        console.warn("[BusinessContext] Live entitlement hydration notice:", err);
+      }
+    };
+
+    hydrateLiveEntitlements(false);
+
+    let unsubSub: (() => void) | undefined;
+    let unsubFeat: (() => void) | undefined;
+    import("../modules/runtime/EventBus")
+      .then(({ EventBus }) => {
+        if (cancelled) return;
+        const handler = (evt: any) => {
+          if (!evt?.businessId || evt.businessId === activeBizId) {
+            hydrateLiveEntitlements(true);
+          }
+        };
+        unsubSub = EventBus.subscribe("SubscriptionChanged", handler);
+        unsubFeat = EventBus.subscribe("FEATURE_CACHE_INVALIDATED", handler);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unsubSub) unsubSub();
+      if (unsubFeat) unsubFeat();
+    };
+  }, [business?.id, identity?.business?.id, identity?.role]);
+
   // Enterprise Application State Machine integration on Lifecycle
   useEffect(() => {
     if (authLoading || identityLoading || !auth.currentUser) {

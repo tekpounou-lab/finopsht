@@ -1,5 +1,5 @@
-import React, { useState, useMemo, Suspense, lazy } from "react";
-import { HelpCircle } from "lucide-react";
+import React, { useState, useMemo, useEffect, Suspense, lazy } from "react";
+import { HelpCircle, Lock, Sparkles } from "lucide-react";
 import { useAuth } from "../hooks/useAuth";
 import { useBusinessContext } from "../contexts/BusinessContext";
 import { useI18n } from "../i18n";
@@ -28,6 +28,10 @@ import { doc, setDoc, serverTimestamp } from "firebase/firestore";
 import { sanitizeAndEnrichLedgerTransaction } from "../services/AccountingEngine";
 import { isBranchScopedTellerRole } from "../domains/rbac/operationalProfilePolicy";
 import { PermissionService } from "../services/PermissionService";
+import {
+  getSaasModuleDefinition,
+  getSaasModuleForTab,
+} from "../constants/saasModules";
 
 // Subcomponents - Lazy loaded for performance & code splitting
 const AttendanceLedger = lazyWithRetry(() => import("../pages/AttendanceLedger"));
@@ -187,6 +191,13 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
   const [isEditProfileModalOpen, setIsEditProfileModalOpen] = useState(false);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [focusedEmployeeIdForProfile, setFocusedEmployeeIdForProfile] = useState<string | null>(null);
+  const [, setEntitlementTick] = useState(0);
+
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setEntitlementTick((t) => t + 1);
+    });
+  }, []);
 
   // Real-time Notifications Hook
   const { unreadCount: realTimeUnreadCount } = useNotifications(
@@ -252,10 +263,12 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
             >
             {(() => {
               const hasPermissionInit = Boolean(PermissionService.getRole()) && PermissionService.getRole() !== "UNASSIGNED";
-              const isLedgerSubscriptionBlocked =
+              const tabSaasModule = getSaasModuleForTab(normalizedActiveTab);
+              const isSaasModuleLocked =
                 hasPermissionInit &&
-                normalizedActiveTab === "ledger" &&
-                (!PermissionService.hasModule("ledger") || !PermissionService.hasModule("accounting"));
+                currentRole !== "SUPER_ADMIN" &&
+                Boolean(tabSaasModule) &&
+                !PermissionService.hasModule(tabSaasModule!);
 
               const permissionGateDenied =
                 hasPermissionInit &&
@@ -274,15 +287,40 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 );
               }
 
+              if (isSaasModuleLocked && tabSaasModule) {
+                const modDef = getSaasModuleDefinition(tabSaasModule);
+                const liveEnt = PermissionService.getEffectiveEntitlements();
+                const planLabel = liveEnt?.planName || PermissionService.getSubscriptionPlan();
+                const statusInfo =
+                  liveEnt && !liveEnt.isEntitled
+                    ? `Votre abonnement est actuellement au statut ${liveEnt.status}.`
+                    : `Ce module n'est pas inclus dans votre forfait actuel (${planLabel}).`;
+                return (
+                  <div className="max-w-xl mx-auto my-12 p-8 bg-slate-900/70 border border-amber-500/30 rounded-2xl text-center space-y-4">
+                    <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                      <Lock className="w-6 h-6" />
+                    </div>
+                    <h2 className="text-lg font-bold text-slate-100">
+                      Module Verrouillé — {modDef?.label || tabSaasModule}
+                    </h2>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      {statusInfo} Passez à un forfait supérieur ou contactez votre administrateur commercial pour activer ce module.
+                    </p>
+                    {(currentRole === "OWNER" || currentRole === "ADMIN") && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("settings")}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-xl transition cursor-pointer"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        Gérer mon abonnement & modules
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
               if (permissionGateDenied) {
-                if (isLedgerSubscriptionBlocked) {
-                  return (
-                    <AccessDenied
-                      title="Module Grand Livre Verrouillé"
-                      message={`Le module Grand Livre n'est pas activé sur l'abonnement ou les fonctionnalités actuelles (${PermissionService.getSubscriptionPlan()}).`}
-                    />
-                  );
-                }
                 return (
                   <AccessDenied
                     title="Module Non Autorisé"
@@ -296,7 +334,10 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
             {(normalizedActiveTab === "onboarding" || isTabAuthorized(normalizedActiveTab)) &&
               !(Boolean(PermissionService.getRole()) &&
                 PermissionService.getRole() !== "UNASSIGNED" &&
-                ((normalizedActiveTab === "cash" && !PermissionService.can("cash.view")) ||
+                ((currentRole !== "SUPER_ADMIN" &&
+                  Boolean(getSaasModuleForTab(normalizedActiveTab)) &&
+                  !PermissionService.hasModule(getSaasModuleForTab(normalizedActiveTab)!)) ||
+                  (normalizedActiveTab === "cash" && !PermissionService.can("cash.view")) ||
                   (normalizedActiveTab === "ledger" && !PermissionService.can("accounting.view") && !PermissionService.can("ledger.view")) ||
                   (normalizedActiveTab === "reports" && !PermissionService.can("view_reports")) ||
                   (normalizedActiveTab === "payroll" && !PermissionService.can("payroll.view") && !PermissionService.can("view_payroll")) ||

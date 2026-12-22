@@ -10,7 +10,7 @@ import {
 import { CashManagementRepository } from "../../repositories/CashManagementRepository";
 import { TillSessionModal } from "./TillSessionModal";
 import { InternalTransferDialog } from "./InternalTransferDialog";
-import { ApprovalQueueWidget } from "./ApprovalQueueWidget";
+import { ApprovalQueueWidget, TransferCardActionControls } from "./ApprovalQueueWidget";
 import { TransactionTypesManagement } from "./TransactionTypesManagement";
 import { ChartOfAccountsManagement } from "./ChartOfAccountsManagement";
 import { TodayRatesEditor } from "./TodayRatesEditor";
@@ -74,6 +74,8 @@ interface CashConsoleProps {
   branchId?: string;
   currentUser: {
     id: string;
+    employeeId?: string;
+    employee_id?: string;
     name: string;
     role: string;
     email?: string;
@@ -83,6 +85,72 @@ interface CashConsoleProps {
   employees?: Employee[];
   branches?: Branch[];
   departments?: Department[];
+}
+
+export function resolveActorLinkedEmployeeIdentity(params: {
+  currentUser?: CashConsoleProps["currentUser"];
+  employees?: Employee[];
+}): {
+  ids: Set<string>;
+  hasInactiveRecord: boolean;
+  hasIncompatibleProfile: boolean;
+  branchId: string;
+} {
+  const ids = new Set<string>();
+  const rawUserId = String(params.currentUser?.id || "").trim();
+  const explicitEmployeeId = String(
+    params.currentUser?.employeeId || params.currentUser?.employee_id || ""
+  ).trim();
+  const normalizedEmail = String(params.currentUser?.email || "").trim().toLowerCase();
+
+  if (rawUserId) ids.add(rawUserId);
+  if (explicitEmployeeId) ids.add(explicitEmployeeId);
+
+  const pool = params.employees || [];
+  let hasInactiveRecord = false;
+  let hasIncompatibleProfile = false;
+  let resolvedEmployeeBranchId = "";
+
+  for (const e of pool) {
+    if (!e) continue;
+    const empEmail = String(e.email || "").trim().toLowerCase();
+    const matchesActor =
+      (rawUserId &&
+        (e.id === rawUserId ||
+          e.firebase_uid === rawUserId ||
+          e.uid === rawUserId ||
+          (e as any).user_id === rawUserId)) ||
+      (explicitEmployeeId && e.id === explicitEmployeeId) ||
+      (normalizedEmail && empEmail && empEmail === normalizedEmail);
+
+    if (matchesActor) {
+      const empStatus = String(e.status || "ACTIVE").trim().toUpperCase();
+      if (["INACTIVE", "SUSPENDED", "TERMINATED", "ARCHIVED"].includes(empStatus)) {
+        hasInactiveRecord = true;
+      }
+      const opProfile = String((e as any).operational_profile || (e as any).operationalProfile || "")
+        .trim()
+        .toLowerCase();
+      if (opProfile && opProfile !== "teller") {
+        hasIncompatibleProfile = true;
+      }
+      const empBranch = String((e as any).branch_id || (e as any).branchId || "").trim();
+      if (empBranch && !resolvedEmployeeBranchId) {
+        resolvedEmployeeBranchId = empBranch;
+      }
+      if (e.id) ids.add(e.id);
+      if (e.firebase_uid) ids.add(e.firebase_uid);
+      if (e.uid) ids.add(e.uid);
+      if ((e as any).user_id) ids.add(String((e as any).user_id));
+    }
+  }
+
+  return {
+    ids,
+    hasInactiveRecord,
+    hasIncompatibleProfile,
+    branchId: resolvedEmployeeBranchId
+  };
 }
 
 export function isSafeFundingOrVaultTransfer(transfer: InternalTransfer): boolean {
@@ -174,6 +242,30 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     });
   }, []);
 
+  // Company employees, branches and departments for till & safe assignment/filtering
+  const [companyEmployees, setCompanyEmployees] = useState<Employee[]>(employees);
+  const [companyBranches, setCompanyBranches] = useState<Branch[]>(branches);
+  const [companyDepartments, setCompanyDepartments] = useState<Department[]>(departments);
+
+  // Resolve actor employee identity across both props and fetched tenant employees FIRST
+  // so effectiveActorBranchId and employee-linked till ownership work even when users/{uid}
+  // lacks branch_id or when EmployeeRepository.canListAll is false for individual tellers.
+  const actorLinkedEmployeeIds = useMemo(
+    () =>
+      resolveActorLinkedEmployeeIdentity({
+        currentUser,
+        employees: [...companyEmployees, ...employees]
+      }),
+    [
+      companyEmployees,
+      employees,
+      currentUser?.id,
+      currentUser?.employeeId,
+      currentUser?.employee_id,
+      currentUser?.email
+    ]
+  );
+
   // Authoritative RBAC & Branch-Scope Guards (P2 Least-Privilege Remediation + Gate 21C Hydration Fix)
   const rawNormalizedRole = normalizeRole(currentUser?.role) || "UNASSIGNED";
   const normalizedUserRole =
@@ -187,7 +279,11 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     Boolean(activePermissionRole) && activePermissionRole !== "UNASSIGNED";
   const isBranchTeller = isBranchScopedTellerRole(normalizedUserRole);
   const actorBranchId = (currentUser?.branch_id || currentUser?.branchId || branchId || "").trim();
-  const hasMissingTellerBranch = isBranchTeller && !actorBranchId;
+
+  // Parity with serverEmployeeProfileVerifier: if currentUser.branch_id / prop branchId is absent
+  // (common when branch is stored on the employees record rather than users/{uid}), resolve from employee record.
+  const effectiveActorBranchId = actorBranchId || actorLinkedEmployeeIds.branchId || "";
+  const hasMissingTellerBranch = isBranchTeller && !effectiveActorBranchId;
 
   const canManageSafes =
     ["SUPER_ADMIN", "OWNER", "ADMIN", "MANAGER"].includes(normalizedUserRole) &&
@@ -220,68 +316,6 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   const canViewSafeMovements = !isIndividualTellerRole;
   const [transferHistoryView, setTransferHistoryView] = useState<"ALL" | "TILLS" | "SAFE_FUNDING">("ALL");
 
-  // Company employees, branches and departments for till & safe assignment/filtering
-  const [companyEmployees, setCompanyEmployees] = useState<Employee[]>(employees);
-  const [companyBranches, setCompanyBranches] = useState<Branch[]>(branches);
-  const [companyDepartments, setCompanyDepartments] = useState<Department[]>(departments);
-
-  // Resolve actor employee identity across both props and fetched tenant employees
-  const actorLinkedEmployeeIds = useMemo(() => {
-    const ids = new Set<string>();
-    const rawUserId = String(currentUser?.id || "").trim();
-    const normalizedEmail = String(currentUser?.email || "").trim().toLowerCase();
-    if (rawUserId) ids.add(rawUserId);
-
-    const pool = [...companyEmployees, ...employees];
-    let hasInactiveRecord = false;
-    let hasIncompatibleProfile = false;
-    let resolvedEmployeeBranchId = "";
-
-    for (const e of pool) {
-      if (!e) continue;
-      const empEmail = String(e.email || "").trim().toLowerCase();
-      const matchesActor =
-        (rawUserId &&
-          (e.id === rawUserId ||
-            e.firebase_uid === rawUserId ||
-            e.uid === rawUserId ||
-            (e as any).user_id === rawUserId)) ||
-        (normalizedEmail && empEmail && empEmail === normalizedEmail);
-
-      if (matchesActor) {
-        const empStatus = String(e.status || "ACTIVE").trim().toUpperCase();
-        if (["INACTIVE", "SUSPENDED", "TERMINATED", "ARCHIVED"].includes(empStatus)) {
-          hasInactiveRecord = true;
-        }
-        const opProfile = String((e as any).operational_profile || (e as any).operationalProfile || "")
-          .trim()
-          .toLowerCase();
-        if (opProfile && opProfile !== "teller") {
-          hasIncompatibleProfile = true;
-        }
-        const empBranch = String((e as any).branch_id || (e as any).branchId || "").trim();
-        if (empBranch && !resolvedEmployeeBranchId) {
-          resolvedEmployeeBranchId = empBranch;
-        }
-        if (e.id) ids.add(e.id);
-        if (e.firebase_uid) ids.add(e.firebase_uid);
-        if (e.uid) ids.add(e.uid);
-        if ((e as any).user_id) ids.add(String((e as any).user_id));
-      }
-    }
-
-    return {
-      ids,
-      hasInactiveRecord,
-      hasIncompatibleProfile,
-      branchId: resolvedEmployeeBranchId
-    };
-  }, [companyEmployees, employees, currentUser?.id, currentUser?.email]);
-
-  // Parity with serverEmployeeProfileVerifier: if currentUser.branch_id / prop branchId is absent
-  // (common when branch is stored on the employees record rather than users/{uid}), resolve from employee record.
-  const effectiveActorBranchId = actorBranchId || actorLinkedEmployeeIds.branchId || "";
-
   const isAssignedTellerForTill = useCallback(
     (till: CashTill): boolean => {
       if (!canOperateCash) return false;
@@ -289,14 +323,14 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
         return false;
       }
       const tillBranch = (till.branch_id || (till as any).branchId || "").trim();
-      if (isBranchTeller && (!actorBranchId || tillBranch !== actorBranchId)) {
+      if (isBranchTeller && (!effectiveActorBranchId || (tillBranch && tillBranch !== effectiveActorBranchId))) {
         return false;
       }
       const assignedId = String(till.assigned_teller_id || "").trim();
       if (!assignedId) return false;
       return actorLinkedEmployeeIds.ids.has(assignedId);
     },
-    [canOperateCash, actorLinkedEmployeeIds, isBranchTeller, actorBranchId]
+    [canOperateCash, actorLinkedEmployeeIds, isBranchTeller, effectiveActorBranchId]
   );
 
   // Individual till operation (open session, counter transactions, payout) is strictly reserved
@@ -329,7 +363,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [currencyFilter, setCurrencyFilter] = useState<"ALL" | CurrencyCode>("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "OPEN" | "CLOSED">("ALL");
-  const [branchFilter, setBranchFilter] = useState<string>(isBranchTeller && actorBranchId ? actorBranchId : "ALL");
+  const [branchFilter, setBranchFilter] = useState<string>(isBranchTeller && effectiveActorBranchId ? effectiveActorBranchId : "ALL");
   const [departmentFilter, setDepartmentFilter] = useState<string>("ALL");
   const [employeeFilter, setEmployeeFilter] = useState<string>("ALL");
 
@@ -338,10 +372,10 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   const [pageSize, setPageSize] = useState(6);
 
   useEffect(() => {
-    if (isBranchTeller && actorBranchId) {
-      setBranchFilter(actorBranchId);
+    if (isBranchTeller && effectiveActorBranchId) {
+      setBranchFilter(effectiveActorBranchId);
     }
-  }, [isBranchTeller, actorBranchId]);
+  }, [isBranchTeller, effectiveActorBranchId]);
 
   useEffect(() => {
     if (!canViewAccountingConfigTabs && (activeTab === "CHART_OF_ACCOUNTS" || activeTab === "TRANSACTION_TYPES")) {
@@ -352,19 +386,26 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   // Fail-closed branch-scoped base datasets for branch-scoped tellers
   const scopedTills = useMemo(() => {
     if (hasMissingTellerBranch) return [];
-    if (isBranchTeller && actorBranchId) {
-      return tills.filter((till) => (till.branch_id || (till as any).branchId || "").trim() === actorBranchId);
+    if (isBranchTeller && effectiveActorBranchId) {
+      return tills.filter((till) => {
+        const tillBranch = (till.branch_id || (till as any).branchId || "").trim();
+        if (tillBranch) {
+          return tillBranch === effectiveActorBranchId;
+        }
+        const assignedId = String(till.assigned_teller_id || "").trim();
+        return Boolean(assignedId && actorLinkedEmployeeIds.ids.has(assignedId));
+      });
     }
     return tills;
-  }, [tills, isBranchTeller, hasMissingTellerBranch, actorBranchId]);
+  }, [tills, isBranchTeller, hasMissingTellerBranch, effectiveActorBranchId, actorLinkedEmployeeIds.ids]);
 
   const scopedSafes = useMemo(() => {
     if (hasMissingTellerBranch) return [];
-    if (isBranchTeller && actorBranchId) {
-      return safes.filter((safe) => (safe.branch_id || (safe as any).branchId || "").trim() === actorBranchId);
+    if (isBranchTeller && effectiveActorBranchId) {
+      return safes.filter((safe) => (safe.branch_id || (safe as any).branchId || "").trim() === effectiveActorBranchId);
     }
     return safes;
-  }, [safes, isBranchTeller, hasMissingTellerBranch, actorBranchId]);
+  }, [safes, isBranchTeller, hasMissingTellerBranch, effectiveActorBranchId]);
 
   const actorAssignedTillIds = useMemo(() => {
     const ids = new Set<string>();
@@ -380,7 +421,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     return filterVisibleTransfersForCashActor({
       transfers,
       actorRole: normalizedUserRole,
-      actorBranchId,
+      actorBranchId: effectiveActorBranchId,
       hasMissingTellerBranch,
       scopedTillIds: scopedTills.map((t) => t.id),
       scopedSafeIds: scopedSafes.map((s) => s.id),
@@ -389,7 +430,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   }, [
     transfers,
     normalizedUserRole,
-    actorBranchId,
+    effectiveActorBranchId,
     hasMissingTellerBranch,
     scopedTills,
     scopedSafes,
@@ -2559,6 +2600,25 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                               )}
                             </div>
                           )}
+
+                          {t.status === "REJECTED" && t.rejection_reason && (
+                            <div className="text-[10px] text-red-300/90 truncate" title={t.rejection_reason}>
+                              Motif rejet : {t.rejection_reason}
+                            </div>
+                          )}
+
+                          {t.receipt_status === "REFUSED" && t.receipt_refusal_reason && (
+                            <div className="text-[10px] text-rose-300/90 truncate" title={t.receipt_refusal_reason}>
+                              Motif refus : {t.receipt_refusal_reason}
+                            </div>
+                          )}
+
+                          <TransferCardActionControls
+                            transfer={t}
+                            currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
+                            assignedTillIds={actorAssignedTillIds}
+                            onTransferUpdated={refreshCashData}
+                          />
                         </div>
                       );
                     })

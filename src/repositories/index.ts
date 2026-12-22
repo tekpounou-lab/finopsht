@@ -699,17 +699,18 @@ export const FeatureRepository = {
   },
 
   async syncFeaturesWithPlan(business_id: string, featuresEnabledList: string[]): Promise<FeatureMatrix> {
-    const enabledSet = new Set(featuresEnabledList.map(f => f.toLowerCase()));
-    
+    const { buildFeatureFlagsFromPlanModules } = await import("../services/billing/SaaSEntitlementEngine");
+    const syncedMap = buildFeatureFlagsFromPlanModules(featuresEnabledList || []);
     const updatedFeatures: FeatureMatrix = {
-      attendance: enabledSet.has("attendance"),
-      payroll: enabledSet.has("payroll"),
-      accounting: enabledSet.has("accounting"),
-      pos: enabledSet.has("pos"),
-      hr: enabledSet.has("hr"),
-      crm: enabledSet.has("crm"),
-      bi: enabledSet.has("bi"),
-      aiCfo: enabledSet.has("aicfo") || enabledSet.has("ai_cfo")
+      attendance: Boolean(syncedMap.attendance),
+      payroll: Boolean(syncedMap.payroll),
+      accounting: Boolean(syncedMap.accounting),
+      pos: Boolean(syncedMap.pos),
+      hr: Boolean(syncedMap.hr),
+      crm: Boolean(syncedMap.crm),
+      bi: Boolean(syncedMap.bi),
+      aiCfo: Boolean(syncedMap.aiCfo),
+      ...(syncedMap as any),
     };
 
     await this.saveFeatures(business_id, updatedFeatures);

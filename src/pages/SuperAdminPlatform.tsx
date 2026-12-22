@@ -227,6 +227,17 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
     }
   }, [loadPlans]);
 
+  const handleArchivePlan = useCallback(async (planId: string) => {
+    try {
+      await SubscriptionPlanRepository.archivePlan(planId, getAuthenticatedSuperAdminActor());
+      await loadPlans();
+      toast.success("Forfait archivé (abonnés existants préservés).");
+    } catch (err) {
+      console.error("Failed to archive plan:", err);
+      toast.error("Échec de l'archivage du forfait.");
+    }
+  }, [loadPlans]);
+
   const handleSeedDefaults = useCallback(async () => {
     try {
       await SubscriptionPlanRepository.seedDefaultPlans();
@@ -450,6 +461,7 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
             allUsers={allUsers}
             onSavePlan={handleSavePlan}
             onDeletePlan={handleDeletePlan}
+            onArchivePlan={handleArchivePlan}
             onSeedDefaults={handleSeedDefaults}
             onAssignTenantPlan={handleAssignTenantPlan}
           />

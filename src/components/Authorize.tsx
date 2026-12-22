@@ -1,6 +1,6 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { PermissionService } from "../services/PermissionService";
-import { useBusinessContext } from "../contexts/BusinessContext";
+import { getSaasModuleDefinition } from "../constants/saasModules";
 import { AlertCircle, ShieldAlert, Sparkles } from "lucide-react";
 
 export interface AuthorizeProps {
@@ -39,9 +39,20 @@ export const Authorize: React.FC<AuthorizeProps> = ({
   customFallback,
   message
 }) => {
+  const [, setVersion] = useState(0);
+
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setVersion((v) => v + 1);
+    });
+  }, []);
+
   // Check feature module activation & role authorization
   if (module && (!PermissionService.hasModule(module) || !PermissionService.hasRoleModuleAccess(undefined, module))) {
     const state = PermissionService.getFeatureState(module);
+    const modDef = getSaasModuleDefinition(module);
+    const moduleLabel = modDef?.label || module;
+    const planLabel = PermissionService.getEffectiveEntitlements()?.planName || PermissionService.getSubscriptionPlan();
     
     if (fallbackMode === "hide") {
       return null;
@@ -49,15 +60,12 @@ export const Authorize: React.FC<AuthorizeProps> = ({
     
     if (state === "ENTERPRISE_ONLY" || fallbackMode === "upgrade_banner") {
       return (
-        <div className="p-6 bg-slate-50 border border-dashed border-slate-200 rounded-xl flex flex-col items-center justify-center text-center max-w-lg mx-auto">
-          <Sparkles className="h-10 w-10 text-amber-500 mb-3 animate-pulse" />
-          <h3 className="font-semibold text-slate-900 tracking-tight">Fonctionnalité Enterprise</h3>
-          <p className="text-sm text-slate-500 mt-1 max-w-xs">
-            Le module <strong className="text-slate-700 capitalize">{module}</strong> est restreint ou non autorisé pour votre profil.
+        <div className="p-6 bg-slate-900/60 border border-dashed border-amber-500/30 rounded-xl flex flex-col items-center justify-center text-center max-w-lg mx-auto">
+          <Sparkles className="h-10 w-10 text-amber-400 mb-3" />
+          <h3 className="font-semibold text-slate-100 tracking-tight">Module Non Inclus</h3>
+          <p className="text-sm text-slate-400 mt-1 max-w-sm">
+            Le module <strong className="text-slate-200">{moduleLabel}</strong> n'est pas inclus dans votre forfait actuel ({planLabel}).
           </p>
-          <button className="mt-4 px-4 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 transition">
-            Passer à Enterprise
-          </button>
         </div>
       );
     }
@@ -67,9 +75,9 @@ export const Authorize: React.FC<AuthorizeProps> = ({
     }
 
     return (
-      <div className="p-4 bg-red-50 border border-red-100 rounded-lg text-red-700 text-sm flex items-center gap-2">
+      <div className="p-4 bg-red-500/10 border border-red-500/20 rounded-lg text-red-300 text-sm flex items-center gap-2">
         <AlertCircle className="h-4 w-4" />
-        <span>Accès non autorisé au module {module}.</span>
+        <span>Accès non autorisé au module {moduleLabel}.</span>
       </div>
     );
   }

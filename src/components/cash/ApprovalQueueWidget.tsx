@@ -676,6 +676,8 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                         {normalizedActorRole === "MASTER_HEAD_TELLER" ||
                         normalizedActorRole === "HEAD_TELLER"
                           ? `👁️ Supervision uniquement — ${normalizedActorRole} ne peut pas accepter ni rejeter de transferts comptables`
+                          : isDestTill && assignedTillSet.has(transfer.destination_id)
+                          ? "⏳ Étape 1 : En attente d'approbation comptable (Manager/Owner) — vous pourrez confirmer ou refuser la réception physique dès validation"
                           : "🔒 Rôle non autorisé à accepter ou rejeter les transferts internes"}
                       </span>
                       <span className="text-[10px] text-slate-400 font-mono shrink-0">
@@ -1014,3 +1016,412 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
     </div>
   );
 };
+
+export interface TransferCardActionControlsProps {
+  transfer: InternalTransfer;
+  currentUser: TransferUserContext;
+  assignedTillIds?: string[] | Set<string>;
+  onTransferUpdated: () => void;
+}
+
+/**
+ * Compact, fail-closed inline action controls rendered directly on individual transfer cards
+ * inside CashConsole ("Mouvements de ma Caisse" / "Historique Récent des Transferts").
+ * Mirrors ApprovalQueueWidget strictly:
+ * - Step 1 (PENDING_APPROVAL): Accepter / Rejeter ONLY for authorized non-initiator approvers in scope.
+ * - Step 2 (SAFE -> TILL EXECUTED + PENDING_RECEIPT): Confirmer / Refuser réception ONLY for assigned destination teller.
+ */
+export const TransferCardActionControls: React.FC<TransferCardActionControlsProps> = ({
+  transfer,
+  currentUser,
+  assignedTillIds,
+  onTransferUpdated
+}) => {
+  const [, setPermissionVersion] = useState(0);
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setPermissionVersion((v) => v + 1);
+    });
+  }, []);
+
+  const [mode, setMode] = useState<"IDLE" | "REJECT" | "REFUSE_RECEIPT">("IDLE");
+  const [reason, setReason] = useState("");
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const inFlightRef = useRef<boolean>(false);
+  const attemptKeysRef = useRef<Map<string, string>>(new Map());
+
+  const assignedTillSet = useMemo(() => {
+    if (!assignedTillIds) return new Set<string>();
+    return assignedTillIds instanceof Set ? assignedTillIds : new Set<string>(assignedTillIds);
+  }, [assignedTillIds]);
+
+  const actorBranchId = String(
+    currentUser?.branch_id || (currentUser as any)?.branchId || ""
+  ).trim();
+
+  const acquireAttempt = (actionPrefix: string): { mapKey: string; idempotencyKey: string } | null => {
+    if (inFlightRef.current) return null;
+    inFlightRef.current = true;
+    const mapKey = `${actionPrefix}:${transfer.id}`;
+    let idempotencyKey = attemptKeysRef.current.get(mapKey);
+    if (!idempotencyKey) {
+      idempotencyKey = `idemp_${actionPrefix}_${transfer.id}_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      attemptKeysRef.current.set(mapKey, idempotencyKey);
+    }
+    return { mapKey, idempotencyKey };
+  };
+
+  const releaseAttempt = (mapKey: string, clearKey: boolean) => {
+    inFlightRef.current = false;
+    if (clearKey) {
+      attemptKeysRef.current.delete(mapKey);
+    }
+  };
+
+  const isPendingApproval = transfer.status === "PENDING_APPROVAL";
+  const isSafeToTillPendingReceipt =
+    transfer.source_type === "SAFE" &&
+    transfer.destination_type === "TILL" &&
+    transfer.status === "EXECUTED" &&
+    transfer.receipt_status === "PENDING_RECEIPT";
+  const isDestinationTillAssigned =
+    transfer.destination_type === "TILL" && assignedTillSet.has(transfer.destination_id);
+
+  if (!isPendingApproval && !isSafeToTillPendingReceipt) {
+    return null;
+  }
+
+  const scopeCheck = isPendingApproval
+    ? canActorApproveTransferInScope({
+        transfer,
+        actorId: currentUser.id,
+        actorRole: currentUser?.role,
+        actorBranchId
+      })
+    : null;
+
+  const handleApprove = async () => {
+    if (!scopeCheck?.allowed) {
+      setErrorMessage("Accès refusé pour l'acceptation de ce transfert.");
+      return;
+    }
+    const attempt = acquireAttempt("hist_app");
+    if (!attempt) return;
+    let clearKey = false;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/approve`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            approvalNotes: "Accepté et exécuté depuis l'historique des transferts",
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+      clearKey = true;
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) clearKey = true;
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'acceptation du transfert."));
+    } finally {
+      releaseAttempt(attempt.mapKey, clearKey);
+      setIsProcessing(false);
+    }
+  };
+
+  const handleReject = async () => {
+    if (!scopeCheck?.allowed) {
+      setErrorMessage("Accès refusé pour le rejet de ce transfert.");
+      return;
+    }
+    if (!reason || reason.trim().length < 5) {
+      setErrorMessage("Le motif de rejet doit comporter au moins 5 caractères.");
+      return;
+    }
+    const attempt = acquireAttempt("hist_rej");
+    if (!attempt) return;
+    let clearKey = false;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/reject`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            rejectionReason: reason.trim(),
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+      clearKey = true;
+      setMode("IDLE");
+      setReason("");
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) clearKey = true;
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors du rejet du transfert."));
+    } finally {
+      releaseAttempt(attempt.mapKey, clearKey);
+      setIsProcessing(false);
+    }
+  };
+
+  const handleConfirmReceipt = async () => {
+    if (!isDestinationTillAssigned) return;
+    const attempt = acquireAttempt("hist_rcpt_ok");
+    if (!attempt) return;
+    let clearKey = false;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/confirm-receipt`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            notes: "Réception physique confirmée en caisse",
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+      clearKey = true;
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) clearKey = true;
+      setErrorMessage(
+        formatApiErrorMessage(err, "Erreur lors de la confirmation de réception physique.")
+      );
+    } finally {
+      releaseAttempt(attempt.mapKey, clearKey);
+      setIsProcessing(false);
+    }
+  };
+
+  const handleRefuseReceipt = async () => {
+    if (!isDestinationTillAssigned) return;
+    if (!reason || reason.trim().length < 5) {
+      setErrorMessage("Le motif de refus physique doit comporter au moins 5 caractères.");
+      return;
+    }
+    const attempt = acquireAttempt("hist_rcpt_ref");
+    if (!attempt) return;
+    let clearKey = false;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/refuse-receipt`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            reason: reason.trim(),
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+      clearKey = true;
+      setMode("IDLE");
+      setReason("");
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) clearKey = true;
+      setErrorMessage(
+        formatApiErrorMessage(err, "Erreur lors du signalement du refus de réception.")
+      );
+    } finally {
+      releaseAttempt(attempt.mapKey, clearKey);
+      setIsProcessing(false);
+    }
+  };
+
+  // Step 1: Accounting Approval / Rejection directly on card
+  if (isPendingApproval && scopeCheck) {
+    if (scopeCheck.allowed) {
+      return (
+        <div className="pt-2 mt-1 border-t border-slate-800/80 space-y-2">
+          {errorMessage && (
+            <div className="p-2 bg-red-500/10 border border-red-500/20 rounded text-[11px] text-red-400">
+              {errorMessage}
+            </div>
+          )}
+          {mode === "REJECT" ? (
+            <div className="space-y-1.5">
+              <input
+                type="text"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="Motif de rejet obligatoire (min. 5 car.)..."
+                className="w-full bg-slate-900 border border-red-500/30 rounded-md px-2 py-1 text-[11px] text-white focus:outline-hidden"
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("IDLE");
+                    setReason("");
+                    setErrorMessage(null);
+                  }}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReject}
+                  disabled={isProcessing}
+                  className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded font-medium text-[11px] transition disabled:opacity-50 cursor-pointer"
+                >
+                  Confirmer le rejet
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMessage(null);
+                  setMode("REJECT");
+                }}
+                disabled={isProcessing}
+                className="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 rounded font-medium text-[11px] transition flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Rejeter le transfert</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleApprove}
+                disabled={isProcessing}
+                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium text-[11px] transition flex items-center gap-1 shadow-sm shadow-emerald-600/20 disabled:opacity-50 cursor-pointer"
+              >
+                <Check className="w-3 h-3" />
+                <span>{isProcessing ? "Exécution..." : "Accepter le transfert"}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="pt-1.5 mt-1 border-t border-slate-900 text-[10px] text-amber-300/90 flex items-center justify-between gap-2">
+        <span>
+          {scopeCheck.reason === "MAKER_CHECKER"
+            ? "🔒 Maker-Checker : validation requise par un autre approbateur"
+            : isDestinationTillAssigned
+            ? "⏳ Étape 1 : En attente d'approbation Manager/Owner avant réception en caisse"
+            : scopeCheck.reason === "BRANCH_SCOPE"
+            ? "🔒 Hors périmètre succursale"
+            : scopeCheck.reason === "OWNER_SAFE_POLICY"
+            ? "🔒 Validation réservée à un autre Owner"
+            : "Approbation comptable réservée Manager / Owner / Admin"}
+        </span>
+      </div>
+    );
+  }
+
+  // Step 2: Physical Receipt Confirmation / Refusal for Destination Teller directly on card
+  if (isSafeToTillPendingReceipt && isDestinationTillAssigned) {
+    return (
+      <div className="pt-2 mt-1 border-t border-cyan-500/20 space-y-2">
+        {errorMessage && (
+          <div className="p-2 bg-red-500/10 border border-red-500/20 rounded text-[11px] text-red-400">
+            {errorMessage}
+          </div>
+        )}
+        {mode === "REFUSE_RECEIPT" ? (
+          <div className="space-y-1.5">
+            <input
+              type="text"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Motif obligatoire (ex. espèces non reçues, écart montant)..."
+              className="w-full bg-slate-900 border border-rose-500/40 rounded-md px-2 py-1 text-[11px] text-white focus:outline-hidden"
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("IDLE");
+                  setReason("");
+                  setErrorMessage(null);
+                }}
+                className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition cursor-pointer"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={handleRefuseReceipt}
+                disabled={isProcessing}
+                className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded font-medium text-[11px] transition disabled:opacity-50 cursor-pointer"
+              >
+                Enregistrer le refus physique
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMessage(null);
+                setMode("REFUSE_RECEIPT");
+              }}
+              disabled={isProcessing}
+              className="px-2.5 py-1 bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 rounded font-medium text-[11px] transition flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+            >
+              <AlertOctagon className="w-3 h-3" />
+              <span>Signaler un refus physique</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmReceipt}
+              disabled={isProcessing}
+              className="px-2.5 py-1 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-medium text-[11px] transition flex items-center gap-1 shadow-sm shadow-cyan-600/20 disabled:opacity-50 cursor-pointer"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              <span>{isProcessing ? "Confirmation..." : "Confirmer la réception"}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return null;
+};
+
