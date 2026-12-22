@@ -94,6 +94,11 @@ const DEFAULT_PROJECT_ID = "finopsht";
 const DEFAULT_FIRESTORE_DATABASE_ID =
   "ai-studio-finopserp-ef001fee-dd79-4547-8e51-9e59e365e98a";
 
+export const EXPECTED_PREVIEW_PROJECT_ID = "finopsht-preview";
+export const EXPECTED_PREVIEW_FIRESTORE_DATABASE_ID = "finopsht-preview-db";
+const PRODUCTION_PROJECT_NUMBER = "231531725507";
+const PRODUCTION_SERVICE_ACCOUNT_DOMAIN = "@finopsht.iam.gserviceaccount.com";
+
 export const VERCEL_WIF_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/cloud-platform",
   "https://www.googleapis.com/auth/datastore",
@@ -476,12 +481,16 @@ export function resolveFirebaseAdminConfig(
   env: NodeJS.ProcessEnv = process.env,
   resolveOptions?: ResolveFirebaseAdminOptions
 ): FirebaseAdminResolutionResult {
-  const firebaseConfig = readFirebaseAppletConfig();
-  const firestoreDatabaseId =
-    firebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+  const isEmulatorOnly = env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true";
+  const isCloudRun = Boolean(env.K_SERVICE) && !String(env.K_SERVICE).startsWith("ais-");
+  const isVercelPreview =
+    !isEmulatorOnly && !isCloudRun && env.VERCEL_ENV?.trim().toLowerCase() === "preview";
 
   // Strict fail-closed emulator-only mode: must be evaluated before ANY cloud/ADC/WIF path
-  if (env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true") {
+  if (isEmulatorOnly) {
+    const firebaseConfig = readFirebaseAppletConfig();
+    const firestoreDatabaseId =
+      firebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
     const authHost = env.FIREBASE_AUTH_EMULATOR_HOST?.trim() || "";
     if (!authHost) {
       throw new Error(
@@ -533,17 +542,71 @@ export function resolveFirebaseAdminConfig(
     };
   }
 
-  const targetProjectId =
-    firebaseConfig.projectId || env.GOOGLE_CLOUD_PROJECT || DEFAULT_PROJECT_ID;
+  let targetProjectId: string;
+  let firestoreDatabaseId: string;
 
-  const explicitAdminProjectId = env.FIREBASE_ADMIN_PROJECT_ID?.trim();
-  if (explicitAdminProjectId && explicitAdminProjectId !== targetProjectId) {
-    throw new Error(
-      `FIREBASE_ADMIN_PROJECT_MISMATCH: Configured FIREBASE_ADMIN_PROJECT_ID (${explicitAdminProjectId}) does not match target Firebase project (${targetProjectId}).`
-    );
+  if (isVercelPreview) {
+    // Strict fail-closed Preview isolation: NEVER read or fall back to firebase-applet-config.json (Production)
+    const previewProjectId = env.FIREBASE_ADMIN_PROJECT_ID?.trim() || "";
+    const previewDatabaseId = env.FIREBASE_ADMIN_DATABASE_ID?.trim() || "";
+
+    if (!previewProjectId) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_CONFIG_MISSING: Explicit FIREBASE_ADMIN_PROJECT_ID="${EXPECTED_PREVIEW_PROJECT_ID}" is required when VERCEL_ENV=preview.`
+      );
+    }
+    if (previewProjectId === DEFAULT_PROJECT_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_PRODUCTION_FORBIDDEN: Production project "${DEFAULT_PROJECT_ID}" is forbidden when VERCEL_ENV=preview.`
+      );
+    }
+    if (previewProjectId !== EXPECTED_PREVIEW_PROJECT_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_PROJECT_INVALID: FIREBASE_ADMIN_PROJECT_ID must be strictly "${EXPECTED_PREVIEW_PROJECT_ID}" when VERCEL_ENV=preview (received: ${previewProjectId}).`
+      );
+    }
+
+    if (!previewDatabaseId) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_CONFIG_MISSING: Explicit FIREBASE_ADMIN_DATABASE_ID="${EXPECTED_PREVIEW_FIRESTORE_DATABASE_ID}" is required when VERCEL_ENV=preview.`
+      );
+    }
+    if (
+      previewDatabaseId === "(default)" ||
+      previewDatabaseId === "YOUR_FIRESTORE_DATABASE_ID"
+    ) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_DATABASE_INVALID: Default or placeholder Firestore database ID is forbidden when VERCEL_ENV=preview.`
+      );
+    }
+    if (previewDatabaseId === DEFAULT_FIRESTORE_DATABASE_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_PRODUCTION_FORBIDDEN: Production Firestore database ID is forbidden when VERCEL_ENV=preview.`
+      );
+    }
+    if (previewDatabaseId !== EXPECTED_PREVIEW_FIRESTORE_DATABASE_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_DATABASE_INVALID: FIREBASE_ADMIN_DATABASE_ID must be strictly "${EXPECTED_PREVIEW_FIRESTORE_DATABASE_ID}" when VERCEL_ENV=preview (received: ${previewDatabaseId}).`
+      );
+    }
+
+    targetProjectId = previewProjectId;
+    firestoreDatabaseId = previewDatabaseId;
+  } else {
+    const firebaseConfig = readFirebaseAppletConfig();
+    firestoreDatabaseId =
+      firebaseConfig.firestoreDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID;
+    targetProjectId =
+      firebaseConfig.projectId || env.GOOGLE_CLOUD_PROJECT || DEFAULT_PROJECT_ID;
+
+    const explicitAdminProjectId = env.FIREBASE_ADMIN_PROJECT_ID?.trim();
+    if (explicitAdminProjectId && explicitAdminProjectId !== targetProjectId) {
+      throw new Error(
+        `FIREBASE_ADMIN_PROJECT_MISMATCH: Configured FIREBASE_ADMIN_PROJECT_ID (${explicitAdminProjectId}) does not match target Firebase project (${targetProjectId}).`
+      );
+    }
   }
 
-  const isCloudRun = Boolean(env.K_SERVICE) && !String(env.K_SERVICE).startsWith("ais-");
   const isVercel = env.VERCEL === "1" || Boolean(env.VERCEL_ENV);
   const runtime: "cloud_run" | "vercel" | "local" = isCloudRun
     ? "cloud_run"
@@ -576,6 +639,18 @@ export function resolveFirebaseAdminConfig(
   // 1. Passwordless Vercel OIDC / Google Workload Identity Federation (preferred when configured)
   const wifEnv = inspectVercelWifEnv(env);
   if (wifEnv.complete && wifEnv.params) {
+    if (
+      isVercelPreview &&
+      (wifEnv.params.projectNumber.trim() === PRODUCTION_PROJECT_NUMBER ||
+        wifEnv.params.serviceAccountEmail
+          .trim()
+          .toLowerCase()
+          .endsWith(PRODUCTION_SERVICE_ACCOUNT_DOMAIN))
+    ) {
+      throw new Error(
+        "FIREBASE_ADMIN_PREVIEW_PRODUCTION_FORBIDDEN: Production GCP project number or service account is forbidden in Vercel WIF Preview mode."
+      );
+    }
     const { summary, externalAccountConfig } = buildVercelWifExternalAccountConfig(
       wifEnv.params,
       resolveOptions?.oidcTokenSupplier
@@ -798,10 +873,28 @@ export function getAdminApp(): App {
  */
 export function getAdminFirestore(): Firestore {
   const app = getAdminApp();
-  const dbId =
-    cachedResolvedConfig?.firestoreDatabaseId ||
-    readFirebaseAppletConfig().firestoreDatabaseId ||
-    DEFAULT_FIRESTORE_DATABASE_ID;
+  const isPreviewEnv =
+    process.env.VERCEL_ENV?.trim().toLowerCase() === "preview" &&
+    process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() !== "true" &&
+    !(Boolean(process.env.K_SERVICE) && !String(process.env.K_SERVICE).startsWith("ais-"));
+  const dbId = isPreviewEnv
+    ? cachedResolvedConfig?.firestoreDatabaseId || ""
+    : cachedResolvedConfig?.firestoreDatabaseId ||
+      readFirebaseAppletConfig().firestoreDatabaseId ||
+      DEFAULT_FIRESTORE_DATABASE_ID;
+
+  if (isPreviewEnv) {
+    if (cachedResolvedConfig?.projectId !== EXPECTED_PREVIEW_PROJECT_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_PROJECT_INVALID: Active Admin app must target "${EXPECTED_PREVIEW_PROJECT_ID}" in Preview mode.`
+      );
+    }
+    if (dbId !== EXPECTED_PREVIEW_FIRESTORE_DATABASE_ID) {
+      throw new Error(
+        `FIREBASE_ADMIN_PREVIEW_DATABASE_INVALID: Active Firestore database must be "${EXPECTED_PREVIEW_FIRESTORE_DATABASE_ID}" in Preview mode.`
+      );
+    }
+  }
 
   if (!dbId || dbId === "YOUR_FIRESTORE_DATABASE_ID" || dbId === "(default)") {
     throw new Error(
