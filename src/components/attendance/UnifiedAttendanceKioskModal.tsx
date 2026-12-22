@@ -32,6 +32,8 @@ import { calculateAttendanceVariance, getDeviceLocalDate, getDeviceLocalTime, ge
 import { ReferenceResolver } from "../../services/ReferenceResolver";
 import { getLocalIP } from "../../data";
 import { Monitor, Laptop, Globe, Cpu } from "lucide-react";
+import { auth } from "../../lib/firebase";
+import { TrustedDeviceClient } from "../../services/security/TrustedDeviceClient";
 
 export interface UnifiedAttendanceKioskModalProps {
   isOpen: boolean;
@@ -100,6 +102,53 @@ export function UnifiedAttendanceKioskModal({
     status: "idle",
     message: "",
   });
+
+  // Gate 25C-3: Real server-verified kiosk enrollment status (never fakes "ONLINE" when unenrolled/revoked)
+  const [kioskTrust, setKioskTrust] = useState<{
+    state: "CHECKING" | "ACTIVE" | "UNENROLLED" | "REVOKED" | "MISMATCH" | "UNKNOWN";
+    label?: string;
+    kioskId?: string;
+    branchId?: string;
+    detail?: string;
+  }>({ state: "CHECKING" });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      setKioskTrust({ state: "UNKNOWN", detail: "Authentification requise pour vérifier la borne." });
+      return;
+    }
+    setKioskTrust({ state: "CHECKING" });
+    void TrustedDeviceClient.getCurrentKioskStatus(fbUser).then((res) => {
+      if (cancelled) return;
+      if (!res.ok) {
+        setKioskTrust({ state: "UNKNOWN", detail: res.message || "Vérification de borne indisponible." });
+        return;
+      }
+      if (res.data?.enrolled && res.data.kiosk) {
+        setKioskTrust({
+          state: "ACTIVE",
+          label: res.data.kiosk.label,
+          kioskId: res.data.kiosk.kioskId,
+          branchId: res.data.kiosk.branch_id
+        });
+        return;
+      }
+      const code = res.data?.code || "";
+      if (code === "KIOSK_REVOKED") {
+        setKioskTrust({ state: "REVOKED", detail: "Cette borne a été révoquée. Un OWNER ou MANAGER doit enrôler une nouvelle borne dans Paramètres → Sécurité → Appareils & Bornes." });
+      } else if (code === "KIOSK_TENANT_MISMATCH" || code === "KIOSK_BRANCH_MISMATCH") {
+        setKioskTrust({ state: "MISMATCH", detail: res.data?.message || "Cette borne appartient à une autre entreprise ou succursale." });
+      } else {
+        setKioskTrust({ state: "UNENROLLED", detail: "Borne non enrôlée. Enrôlez-la dans Paramètres → Sécurité → Appareils & Bornes (ou utilisez un appareil opérationnel approuvé)." });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, current_business_id]);
 
   const lastScannedCodeRef = useRef<{ code: string; time: number }>({ code: "", time: 0 });
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -760,16 +809,41 @@ export function UnifiedAttendanceKioskModal({
                 <h3 className="text-sm font-black uppercase text-slate-100 tracking-wider">
                   {title || (language === "fr" ? "Borne de Pointage Automatique Hub" : "Borne Pwentaj Otomatik")}
                 </h3>
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-950/60 text-emerald-400 border border-emerald-500/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  ONLINE
-                </span>
+                {kioskTrust.state === "ACTIVE" ? (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-950/60 text-emerald-400 border border-emerald-500/30">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    BORNE ACTIVE
+                  </span>
+                ) : kioskTrust.state === "CHECKING" ? (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                    VÉRIFICATION...
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-950/60 text-amber-300 border border-amber-500/30">
+                    {kioskTrust.state === "REVOKED"
+                      ? "BORNE RÉVOQUÉE"
+                      : kioskTrust.state === "MISMATCH"
+                        ? "PÉRIMÈTRE INVALIDE"
+                        : kioskTrust.state === "UNENROLLED"
+                          ? "NON ENRÔLÉE"
+                          : "STATUT INCONNU"}
+                  </span>
+                )}
               </div>
               <p className="text-[10px] text-slate-400 font-mono flex items-center gap-2 mt-0.5">
                 <span>FINOPS Enterprise Badge Authenticator</span>
                 <span>•</span>
-                <span>Cryptographie SHA-256</span>
+                <span>
+                  {kioskTrust.state === "ACTIVE" && kioskTrust.kioskId
+                    ? `${kioskTrust.label || "Borne"} (${kioskTrust.kioskId})`
+                    : "Cryptographie SHA-256"}
+                </span>
               </p>
+              {kioskTrust.state !== "ACTIVE" && kioskTrust.state !== "CHECKING" && kioskTrust.detail && (
+                <p className="text-[10px] text-amber-300/90 mt-1 max-w-xl leading-snug">
+                  {kioskTrust.detail}
+                </p>
+              )}
             </div>
           </div>
 

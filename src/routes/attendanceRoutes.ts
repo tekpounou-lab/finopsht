@@ -8,6 +8,10 @@ import { getAdminFirestore } from "../lib/firebaseAdmin";
 import { classifyFirebaseBackendError } from "../lib/firebaseErrorClassifier";
 import { ServerAttendanceService } from "../domains/attendance/ServerAttendanceService";
 import { requireActiveUniqueSession } from "../domains/security/uniqueSessionMiddleware";
+import {
+  requireKioskOrTrustedDevice,
+  requireTrustedOperationalDevice
+} from "../domains/security/trustedDeviceMiddleware";
 
 export const attendanceRouter = Router();
 
@@ -165,12 +169,12 @@ function handleAttendanceRouteError(res: Response, err: unknown): void {
   });
 }
 
-// Gate 25B-5 / Gate 25C provisional exception: shared kiosk check-in/check-out flows
-// keep authenticateToken + ServerAttendanceService anti-spoofing/tenant/badge guards,
-// NOT requireActiveUniqueSession until a dedicated kiosk trust model is adopted in Gate 25C.
+// Gate 25C-2: shared kiosk check-in/check-out require either an enrolled ACTIVE kiosk
+// credential (tenant + branch matched) OR an active unique session + approved operational device.
 attendanceRouter.post(
   "/check-in",
   authenticateToken,
+  requireKioskOrTrustedDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -202,10 +206,11 @@ attendanceRouter.post(
   }
 );
 
-// Gate 25B-5 / Gate 25C provisional exception: see /check-in above.
+// Gate 25C-2: see /check-in above.
 attendanceRouter.post(
   "/check-out",
   authenticateToken,
+  requireKioskOrTrustedDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -339,6 +344,7 @@ attendanceRouter.post(
   "/override",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -378,6 +384,7 @@ attendanceRouter.post(
   "/bulk-import",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -409,6 +416,7 @@ attendanceRouter.post(
   "/delete",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -440,6 +448,7 @@ attendanceRouter.post(
   "/adjustments",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -479,6 +488,7 @@ attendanceRouter.post(
   "/adjustments/approve",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -518,6 +528,7 @@ attendanceRouter.post(
   "/justifications",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -586,6 +597,7 @@ attendanceRouter.post(
   "/justifications/:id/review",
   authenticateToken,
   requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {

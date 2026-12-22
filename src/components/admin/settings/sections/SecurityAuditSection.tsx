@@ -4,10 +4,11 @@ import { useBusinessContext } from "../../../../contexts/BusinessContext";
 import { ForensicLogRepository } from "../../../../repositories/ForensicLogRepository";
 import { ForensicLog } from "../../../../types";
 import { SECURITY_POLICIES_REGISTRY } from "../utils/settingsP2Utils";
+import { DeviceApprovalPanel } from "../../../security/DeviceApprovalPanel";
 
 export default function SecurityAuditSection() {
   const { currentBusiness, forensicLogs: ctxForensicLogs } = useBusinessContext();
-  const [activeTab, setActiveTab] = useState<"POLICIES" | "AUDIT">("POLICIES");
+  const [activeTab, setActiveTab] = useState<"DEVICES" | "POLICIES" | "AUDIT">("DEVICES");
   const [logs, setLogs] = useState<ForensicLog[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -56,6 +57,12 @@ export default function SecurityAuditSection() {
           <p className="text-xs text-slate-500 font-medium mt-1">Surveillez l'intégrité de votre ERP et configurez les barrières de protection.</p>
         </div>
         <div className="flex gap-2 p-1 bg-slate-900 rounded-xl border border-slate-800">
+          <button
+            onClick={() => setActiveTab("DEVICES")}
+            className={`px-4 py-1.5 rounded-lg text-[10px] font-bold transition-all ${activeTab === "DEVICES" ? "bg-slate-800 text-cyan-400 shadow-sm" : "text-slate-500 hover:text-slate-300"}`}
+          >
+            APPAREILS & BORNES
+          </button>
           <button 
             onClick={() => setActiveTab("POLICIES")}
             className={`px-4 py-1.5 rounded-lg text-[10px] font-bold transition-all ${activeTab === "POLICIES" ? "bg-slate-800 text-cyan-400 shadow-sm" : "text-slate-500 hover:text-slate-300"}`}
@@ -71,7 +78,9 @@ export default function SecurityAuditSection() {
         </div>
       </div>
 
-      {activeTab === "POLICIES" ? (
+      {activeTab === "DEVICES" ? (
+        <DeviceApprovalPanel />
+      ) : activeTab === "POLICIES" ? (
         <div className="space-y-4">
           <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-200 flex items-center gap-3">
             <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />

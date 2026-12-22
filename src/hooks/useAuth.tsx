@@ -13,6 +13,10 @@ import {
   UniqueSessionClient,
   UniqueSessionClientStatus
 } from "../services/security/UniqueSessionClient";
+import {
+  ClientDeviceBinding,
+  TrustedDeviceClient
+} from "../services/security/TrustedDeviceClient";
 
 export type FlowState =
   | "LOADING"
@@ -49,6 +53,8 @@ export interface OrchestrationState {
   uniqueSessionStatus: UniqueSessionClientStatus;
   uniqueSessionError: string | null;
   retryUniqueSessionClaim: () => Promise<void>;
+  trustedDeviceBinding: ClientDeviceBinding | null;
+  refreshTrustedDevice: () => Promise<void>;
 }
 
 export const AuthContext = createContext<OrchestrationState | null>(null);
@@ -57,7 +63,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const { identity, loading: identityLoading, stage: identityStage, error: identityError, refresh } = useIdentity();
   const [uniqueSessionStatus, setUniqueSessionStatus] = useState<UniqueSessionClientStatus>("IDLE");
   const [uniqueSessionError, setUniqueSessionError] = useState<string | null>(null);
+  const [trustedDeviceBinding, setTrustedDeviceBinding] = useState<ClientDeviceBinding | null>(null);
   const lastClaimedUidRef = React.useRef<string | null>(null);
+  const lastRegisteredDeviceUidRef = React.useRef<string | null>(null);
 
   const flowState = useMemo<FlowState>(() => {
     // 1. Unauthenticated state
@@ -220,11 +228,45 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     await runUniqueSessionClaim(true);
   }, [runUniqueSessionClaim]);
 
+  const refreshTrustedDevice = useCallback(async () => {
+    const activeUser = auth.currentUser;
+    if (!activeUser?.uid) return;
+    const res = await TrustedDeviceClient.register(activeUser, { force: true });
+    if (auth.currentUser?.uid === activeUser.uid && res.ok && res.data?.binding) {
+      setTrustedDeviceBinding(res.data.binding);
+    }
+  }, []);
+
+  // Gate 25C-3: Register browser physical device ONCE per UID after session claim (zero localStorage secrets).
+  useEffect(() => {
+    const activeUser = auth.currentUser;
+    if (!activeUser?.uid || uniqueSessionStatus !== "ACTIVE" || !identity?.business?.id) {
+      if (!activeUser?.uid) {
+        lastRegisteredDeviceUidRef.current = null;
+        TrustedDeviceClient.resetLocalState();
+        setTrustedDeviceBinding(null);
+      }
+      return;
+    }
+    if (lastRegisteredDeviceUidRef.current === activeUser.uid) {
+      return;
+    }
+    lastRegisteredDeviceUidRef.current = activeUser.uid;
+    void TrustedDeviceClient.register(activeUser).then((res) => {
+      if (auth.currentUser?.uid === activeUser.uid && res.ok && res.data?.binding) {
+        setTrustedDeviceBinding(res.data.binding);
+      }
+    });
+  }, [auth.currentUser?.uid, uniqueSessionStatus, identity?.business?.id]);
+
   const logout = useCallback(async () => {
     console.log("[Auth] User initiated logout");
     // 1. Best-effort server session release BEFORE Firebase signOut (timeout-bounded if offline)
     await UniqueSessionClient.release(auth.currentUser);
     lastClaimedUidRef.current = null;
+    lastRegisteredDeviceUidRef.current = null;
+    TrustedDeviceClient.resetLocalState();
+    setTrustedDeviceBinding(null);
     setUniqueSessionStatus("IDLE");
     setUniqueSessionError(null);
     // 2. Local cache cleanup & Firebase signOut
@@ -285,8 +327,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     identity,
     uniqueSessionStatus,
     uniqueSessionError,
-    retryUniqueSessionClaim
-  }), [identity, identityLoading, identityStage, identityError, flowState, targetRoute, isResolved, refresh, uniqueSessionStatus, uniqueSessionError, retryUniqueSessionClaim, logout]);
+    retryUniqueSessionClaim,
+    trustedDeviceBinding,
+    refreshTrustedDevice
+  }), [identity, identityLoading, identityStage, identityError, flowState, targetRoute, isResolved, refresh, uniqueSessionStatus, uniqueSessionError, retryUniqueSessionClaim, trustedDeviceBinding, refreshTrustedDevice, logout]);
 
   return (
     <AuthContext.Provider value={value}>

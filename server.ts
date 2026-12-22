@@ -48,6 +48,12 @@ import { transferRouter } from "./src/routes/transferRoutes";
 import { attendanceRouter } from "./src/routes/attendanceRoutes";
 import { uniqueSessionRouter } from "./src/routes/uniqueSessionRoutes";
 import { requireActiveUniqueSession } from "./src/domains/security/uniqueSessionMiddleware";
+import { trustedDeviceRouter, kioskDeviceRouter } from "./src/routes/trustedDeviceRoutes";
+import {
+  requireKioskOrTrustedDevice,
+  requireRecentReauth,
+  requireTrustedOperationalDevice
+} from "./src/domains/security/trustedDeviceMiddleware";
 import { LedgerAdminService } from "./src/domains/accounting/services/LedgerAdminService";
 import { BankReconciliationAdminService } from "./src/domains/accounting/services/BankReconciliationAdminService";
 import { ExchangeRateAdminService } from "./src/domains/currency/services/ExchangeRateAdminService";
@@ -680,7 +686,7 @@ export async function createApp() {
 
   // API endpoint: Snapshot Retention Pruning (Scheduled Cron / Cloud Function endpoint)
   // Prunes snapshots older than 30 days across metric_snapshots and performance collections
-  app.post("/api/maintenance/prune-snapshots", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/maintenance/prune-snapshots", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId);
       if (!businessId) return;
@@ -748,7 +754,7 @@ export async function createApp() {
   });
 
   // API endpoint: SSOT Data Redundancy Cleanup Migration (Phase 1.2)
-  app.post("/api/maintenance/ssot-cleanup", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/maintenance/ssot-cleanup", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId);
       if (!businessId) return;
@@ -892,15 +898,33 @@ export async function createApp() {
 
   // API endpoints: Phase 3 Transfer Intake & Payout Gateway & Forensic Verification
   // FTDS Gate 25B-2: enforce active unique session on all transfer/cash routes; leave /api/audit open for forensic denials.
-  app.use("/api/cash/transfers", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), transferRouter);
-  app.use("/api/transfers", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), transferRouter);
-  app.use("/api/audit", transferRouter);
+  app.use("/api/cash/transfers", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), transferRouter);
+  app.use("/api/transfers", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), transferRouter);
+  // Gate 25E: Restrict /api/audit strictly to audit endpoints so transfer mutations cannot bypass FTDS/entitlement via shadow alias.
+  app.use(
+    "/api/audit",
+    (req, res, next) => {
+      if (req.path === "/verify-log" || req.path === "/forensic-logs") {
+        return next();
+      }
+      return res.status(404).json({
+        success: false,
+        error: "AUDIT_ROUTE_NOT_FOUND",
+        code: "AUDIT_ROUTE_NOT_FOUND",
+        message: "Route d'audit introuvable."
+      });
+    },
+    transferRouter
+  );
   app.use("/api/attendance", attendanceRouter);
   // FTDS Gate 25B-1: Single active session per UID (never mounted on /api/audit/forensic-logs)
   app.use("/api/security/session", uniqueSessionRouter);
+  // FTDS Gate 25C-1: Trusted Devices & Kiosk Devices core API (not yet enforced on business routes)
+  app.use("/api/security/devices", trustedDeviceRouter);
+  app.use("/api/security/kiosks", kioskDeviceRouter);
 
   // API endpoint: Phase D2 — Controlled Server-Side Auto-Provisioning of Tills & Safes (Firebase Admin SDK)
-  app.post("/api/cash/tills/auto-provision", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/tills/auto-provision", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.user) {
         return res.status(401).json({
@@ -1177,7 +1201,7 @@ export async function createApp() {
   };
 
   // P0-2.3: Backend-owned Cash Till Upsert
-  app.post("/api/cash/tills", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/tills", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.upsertTill({
         adminDb: getAdminFirestore(),
@@ -1198,7 +1222,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Cash Till Assignment
-  app.post("/api/cash/tills/:tillId/assign", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/tills/:tillId/assign", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.assignTillTeller({
         adminDb: getAdminFirestore(),
@@ -1325,7 +1349,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Branch Safe Upsert
-  app.post("/api/cash/safes", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/safes", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.upsertSafe({
         adminDb: getAdminFirestore(),
@@ -1346,7 +1370,7 @@ export async function createApp() {
   });
 
   // P0-2.7: Backend-owned Cash Settlement Upsert
-  app.post("/api/cash/settlements", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/settlements", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.saveSettlement({
         adminDb: getAdminFirestore(),
@@ -1367,7 +1391,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Till Session Opening
-  app.post("/api/cash/sessions/open", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/sessions/open", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.openTillSession({
         adminDb: getAdminFirestore(),
@@ -1388,7 +1412,7 @@ export async function createApp() {
   });
 
   // P0-2.3: Backend-owned Teller Cash Operation (WP-B16)
-  app.post("/api/cash/teller-transactions", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/teller-transactions", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await CashContainerAdminService.postTellerCashOperation({
         adminDb: getAdminFirestore(),
@@ -1416,7 +1440,7 @@ export async function createApp() {
   });
 
   // API endpoint: Transactional Server-Side Till Session Closure (Phase D3 / D3.1)
-  app.post("/api/cash/sessions/close", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/sessions/close", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     const body = req.body || {};
     let resolvedBusinessId: string | null = null;
     try {
@@ -1647,7 +1671,7 @@ export async function createApp() {
   });
 
   // API endpoint: Transactional Server-Side Till Session Reopen (Phase D3 / D3.1)
-  app.post("/api/cash/sessions/reopen", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/cash/sessions/reopen", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     const body = req.body || {};
     let resolvedBusinessId: string | null = null;
     try {
@@ -1939,7 +1963,7 @@ export async function createApp() {
   });
 
   // API endpoint: Business Activation (Phase 2 - Superadmin Only)
-  app.post("/api/provisioning/activate-business", authenticateToken, requireActiveUniqueSession, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/provisioning/activate-business", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const { businessId } = req.body || {};
       if (!businessId) {
@@ -1964,7 +1988,7 @@ export async function createApp() {
   });
 
   // API endpoint: Send Colleague Invitation
-  app.post("/api/invitations/send", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/invitations/send", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.user) {
         return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
@@ -2115,7 +2139,7 @@ export async function createApp() {
   });
 
   // API endpoint: Retrieve shareable acceptance link for an active invitation (OWNER/MANAGER/ADMIN/SUPER_ADMIN)
-  app.get("/api/invitations/:inviteId/link", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/invitations/:inviteId/link", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       res.setHeader("Cache-Control", "no-store");
       if (!req.user) {
@@ -2174,7 +2198,7 @@ export async function createApp() {
   });
 
   // API endpoint: Resend an existing invitation with a fresh token and real email dispatch
-  app.post("/api/invitations/:inviteId/resend", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/invitations/:inviteId/resend", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       if (!req.user) {
         return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
@@ -2567,7 +2591,7 @@ export async function createApp() {
     }
   };
 
-  app.post("/api/users/change-email", authenticateToken, requireActiveUniqueSession, (req: AuthenticatedRequest, res) =>
+  app.post("/api/users/change-email", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireRecentReauth(300), (req: AuthenticatedRequest, res) =>
     handleAdminEmailChange(req, res)
   );
 
@@ -2575,6 +2599,8 @@ export async function createApp() {
     "/api/employees/:employeeId/change-email",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
+    requireRecentReauth(300),
     (req: AuthenticatedRequest, res) => handleAdminEmailChange(req, res, req.params.employeeId)
   );
 
@@ -2690,6 +2716,8 @@ export async function createApp() {
     "/api/users/change-identity-role",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
+    requireRecentReauth(300),
     (req: AuthenticatedRequest, res) => handleAdminIdentityRoleChange(req, res)
   );
 
@@ -2697,6 +2725,8 @@ export async function createApp() {
     "/api/employees/:employeeId/change-identity-role",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
+    requireRecentReauth(300),
     (req: AuthenticatedRequest, res) =>
       handleAdminIdentityRoleChange(req, res, req.params.employeeId)
   );
@@ -2705,6 +2735,7 @@ export async function createApp() {
     "/api/users/reconcile-identity",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     async (req: AuthenticatedRequest, res) => {
       try {
         const body = req.body || {};
@@ -2860,6 +2891,7 @@ export async function createApp() {
     "/api/superadmin/plans/:planId",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     requireSuperAdmin,
     async (req: AuthenticatedRequest, res) => {
       try {
@@ -2894,6 +2926,7 @@ export async function createApp() {
     "/api/superadmin/plans/:planId/archive",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     requireSuperAdmin,
     async (req: AuthenticatedRequest, res) => {
       try {
@@ -2997,6 +3030,7 @@ export async function createApp() {
     "/api/superadmin/tenants/:businessId/overrides",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     requireSuperAdmin,
     async (req: AuthenticatedRequest, res) => {
       try {
@@ -3026,7 +3060,7 @@ export async function createApp() {
   );
 
   // API endpoint: Select / Assign Subscription Plan (Authoritative Admin SDK SSOT for OWNER & SUPER_ADMIN)
-  app.post("/api/subscriptions/select-plan", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/subscriptions/select-plan", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const { selectSubscriptionPlanServer } = await import("./src/services/billing/SubscriptionServerService");
       const adminDb = getAdminFirestore();
@@ -3106,7 +3140,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/payroll/receivables/approve", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/receivables/approve", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const { receivableId, businessId: bodyBizId, approver, approvalReason } = req.body || {};
       if (!receivableId || typeof receivableId !== "string") {
@@ -3198,7 +3232,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/payroll/receivables/repayment", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/receivables/repayment", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const { receivableId, businessId: bodyBizId, amount, amountCents, paymentMethod, method, recordedBy, notes } = req.body || {};
       const numericAmount =
@@ -3401,7 +3435,7 @@ export async function createApp() {
   };
 
   // P0-2.1: Backend-owned General Ledger Entry Creation
-  app.post("/api/ledger/entries", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.createLedgerEntry({
         adminDb: getAdminFirestore(),
@@ -3426,7 +3460,7 @@ export async function createApp() {
   });
 
   // P0-2.1: Backend-owned General Ledger Bulk Import
-  app.post("/api/ledger/bulk-import", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/bulk-import", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.bulkImportLedgerEntries({
         adminDb: getAdminFirestore(),
@@ -3451,7 +3485,7 @@ export async function createApp() {
   });
 
   // P0-2.2: Backend-owned Draft Ledger Batch Delete (official POSTED/LOCKED/REVERSED entries forbidden)
-  app.post("/api/ledger/entries/batch-delete", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries/batch-delete", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireRecentReauth(300), requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.deleteDraftTransactions({
         adminDb: getAdminFirestore(),
@@ -3476,7 +3510,7 @@ export async function createApp() {
   });
 
   // P0-2.1: Backend-owned Atomic Ledger Reversal
-  app.post("/api/ledger/entries/:txId/reverse", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries/:txId/reverse", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.reverseLedgerEntry({
         adminDb: getAdminFirestore(),
@@ -3502,7 +3536,7 @@ export async function createApp() {
   });
 
   // P0-2.9: Backend-owned Structural Attribution Repair (non-posted entries only)
-  app.post("/api/ledger/entries/:txId/repair-attribution", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries/:txId/repair-attribution", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.repairAttribution({
         adminDb: getAdminFirestore(),
@@ -3540,7 +3574,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/accounting/periods/:periodKey/close", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/periods/:periodKey/close", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
@@ -3565,7 +3599,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/accounting/periods/:periodKey/reopen", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/periods/:periodKey/reopen", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
@@ -3623,7 +3657,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/kyc/submit", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/kyc/submit", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
@@ -3661,7 +3695,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/kyc/:businessId/review", authenticateToken, requireActiveUniqueSession, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/kyc/:businessId/review", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const kyc = await KycService.reviewKycSubmission({
         adminDb: getAdminFirestore(),
@@ -3685,7 +3719,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/kyc/upload", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/kyc/upload", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.body?.businessId ?? req.body?.business_id);
       if (!businessId) return;
@@ -3718,7 +3752,7 @@ export async function createApp() {
     }
   });
 
-  app.get("/api/kyc/:businessId/documents/:docId/download", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.get("/api/kyc/:businessId/documents/:docId/download", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const businessId = resolveServerRouteTenant(req, res, req.params.businessId);
       if (!businessId) return;
@@ -3772,7 +3806,7 @@ export async function createApp() {
   });
 
   // Backend-owned Persistent Bank Reconciliation (Draft Save + Reference Verification)
-  app.post("/api/accounting/bank-reconciliations", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/bank-reconciliations", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BankReconciliationAdminService.saveReconciliation({
         adminDb: getAdminFirestore(),
@@ -3797,7 +3831,7 @@ export async function createApp() {
   });
 
   // Backend-owned Bank Reconciliation Finalization & Lock
-  app.post("/api/accounting/bank-reconciliations/:reconciliationId/finalize", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/accounting/bank-reconciliations/:reconciliationId/finalize", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BankReconciliationAdminService.finalizeReconciliation({
         adminDb: getAdminFirestore(),
@@ -3823,7 +3857,7 @@ export async function createApp() {
   });
 
   // Sprint 10: Backend-owned Central Exchange Rate Pair Persistence
-  app.post("/api/currency/rates", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/currency/rates", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const result = await ExchangeRateAdminService.savePairRate({
         adminDb: getAdminFirestore(),
@@ -3848,7 +3882,7 @@ export async function createApp() {
   });
 
   // Sprint 10: Backend-owned Daily Exchange Rate Grid Persistence
-  app.post("/api/currency/daily-grid", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/currency/daily-grid", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const result = await ExchangeRateAdminService.saveDailyRateGrid({
         adminDb: getAdminFirestore(),
@@ -3873,7 +3907,7 @@ export async function createApp() {
   });
 
   // Sprint 11: Backend-owned Financial Anomaly Alert Status Persistence & Audit
-  app.post("/api/analytics/alerts/status", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("bi"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/analytics/alerts/status", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("bi"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await FinancialAlertAdminService.updateAlertStatus({
         adminDb: getAdminFirestore(),
@@ -3898,7 +3932,7 @@ export async function createApp() {
   });
 
   // BADGE-05: Backend-owned Atomic Employee Badge Generation / Activation / Rotation / Lookup / Revocation
-  app.post("/api/staff/badges/generate", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/generate", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.generateOrGetBadge({
         adminDb: getAdminFirestore(),
@@ -3927,7 +3961,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/staff/badges/:badgeId/activate", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/:badgeId/activate", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.activateBadge({
         adminDb: getAdminFirestore(),
@@ -3985,7 +4019,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/staff/badges/verify", authenticateToken, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/verify", authenticateToken, requireKioskOrTrustedDevice, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.verifyBadgePayload({
         adminDb: getAdminFirestore(),
@@ -4012,7 +4046,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/staff/badges/:badgeId/revoke", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/staff/badges/:badgeId/revoke", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("attendance"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await BadgeAdminService.revokeBadge({
         adminDb: getAdminFirestore(),
@@ -4038,7 +4072,7 @@ export async function createApp() {
   });
 
   // P0-2.12: Backend-owned Atomic Payroll Cycle Sealing
-  app.post("/api/payroll/cycles/:cycleId/seal", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/cycles/:cycleId/seal", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireRecentReauth(300), requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await PayrollSealingAdminService.sealPayrollCycle({
         adminDb: getAdminFirestore(),
@@ -4073,7 +4107,7 @@ export async function createApp() {
   });
 
   // P0-2.11: Backend-owned Atomic Payroll Cycle Reversal
-  app.post("/api/payroll/cycles/:cycleId/reverse", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/payroll/cycles/:cycleId/reverse", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireRecentReauth(300), requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await PayrollReversalAdminService.reversePayrollCycle({
         adminDb: getAdminFirestore(),
@@ -4158,7 +4192,7 @@ export async function createApp() {
     }
   });
 
-  app.put("/api/workspace/settings", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.put("/api/workspace/settings", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const result = await WorkspaceOperationsAdminService.updateWorkspaceSettings({
         adminDb: getAdminFirestore(),
@@ -4178,7 +4212,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/workspace/sales", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("commissionEngine"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/workspace/sales", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("commissionEngine"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await WorkspaceOperationsAdminService.createWorkspaceCommercialTransaction({
         adminDb: getAdminFirestore(),
@@ -4223,7 +4257,7 @@ export async function createApp() {
     }
   });
 
-  app.post("/api/workspace/expense-claims", authenticateToken, requireActiveUniqueSession, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/workspace/expense-claims", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res) => {
     try {
       const result = await WorkspaceOperationsAdminService.createExpenseClaim({
         adminDb: getAdminFirestore(),
@@ -4247,6 +4281,7 @@ export async function createApp() {
     "/api/workspace/expense-claims/:claimId/submit",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     async (req: AuthenticatedRequest, res) => {
       try {
         const result = await WorkspaceOperationsAdminService.submitExpenseClaim({
@@ -4273,6 +4308,7 @@ export async function createApp() {
     "/api/workspace/expense-claims/:claimId/decision",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     async (req: AuthenticatedRequest, res) => {
       try {
         const result = await WorkspaceOperationsAdminService.decideExpenseClaim({
@@ -4299,6 +4335,7 @@ export async function createApp() {
     "/api/workspace/expense-claims/:claimId/post",
     authenticateToken,
     requireActiveUniqueSession,
+    requireTrustedOperationalDevice,
     async (req: AuthenticatedRequest, res) => {
       try {
         const result = await WorkspaceOperationsAdminService.postExpenseClaimToLedger({
@@ -4344,7 +4381,7 @@ export async function createApp() {
     }
   });
 
-  app.put("/api/payroll/tax-policy", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+  app.put("/api/payroll/tax-policy", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await WorkspaceOperationsAdminService.updatePayrollTaxGovernance({
         adminDb: getAdminFirestore(),
@@ -4816,7 +4853,7 @@ Respond ONLY with a structured JSON object in French/Kreyol matching this exact 
   });
 
   // Server-authoritative Governance Data Export (RBAC + Tenant Isolation + Mandatory Admin SDK Audit)
-  app.post("/api/governance/export", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("auditVault"), async (req: AuthenticatedRequest, res) => {
+  app.post("/api/governance/export", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireRecentReauth(300), requireModuleEntitlement("auditVault"), async (req: AuthenticatedRequest, res) => {
     try {
       const requestedBizId = req.body?.businessId ?? req.body?.business_id;
       const businessId = resolveServerRouteTenant(req, res, requestedBizId);

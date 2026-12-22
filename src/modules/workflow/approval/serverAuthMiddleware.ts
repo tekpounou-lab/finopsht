@@ -12,6 +12,7 @@ export interface AuthenticatedUser {
   isSuperAdmin: boolean;
   branch_id?: string;
   branchId?: string;
+  authTime?: number;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -334,6 +335,11 @@ export async function authenticateIdentityOnly(
           : claimRole || "EMPLOYEE";
 
     const resolvedBranchId = claimBranchId || docBranchId || undefined;
+    const authTime =
+      typeof decodedToken.auth_time === "number" && Number.isFinite(decodedToken.auth_time)
+        ? decodedToken.auth_time
+        : undefined;
+
     req.user = {
       uid,
       email,
@@ -341,7 +347,8 @@ export async function authenticateIdentityOnly(
       role,
       business_id,
       isSuperAdmin,
-      ...(resolvedBranchId ? { branch_id: resolvedBranchId, branchId: resolvedBranchId } : {})
+      ...(resolvedBranchId ? { branch_id: resolvedBranchId, branchId: resolvedBranchId } : {}),
+      ...(authTime !== undefined ? { authTime } : {})
     };
 
     next();
@@ -735,6 +742,11 @@ export async function authenticateToken(
 
     const authoritativeBranchId = claimBranchId || docBranchId || empBranchId || undefined;
 
+    const authTime =
+      typeof decodedToken.auth_time === "number" && Number.isFinite(decodedToken.auth_time)
+        ? decodedToken.auth_time
+        : undefined;
+
     req.user = {
       uid,
       email,
@@ -742,7 +754,8 @@ export async function authenticateToken(
       role: isSuperAdmin && role === "EMPLOYEE" ? "SUPER_ADMIN" : role,
       business_id,
       isSuperAdmin,
-      ...(authoritativeBranchId ? { branch_id: authoritativeBranchId, branchId: authoritativeBranchId } : {})
+      ...(authoritativeBranchId ? { branch_id: authoritativeBranchId, branchId: authoritativeBranchId } : {}),
+      ...(authTime !== undefined ? { authTime } : {})
     };
 
     next();

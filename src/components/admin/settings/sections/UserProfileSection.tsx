@@ -18,6 +18,7 @@ import { useAuth } from "../../../../hooks/useAuth";
 import { useIdentity } from "../../../../modules/identity/IdentityContext";
 import { EditProfileModal } from "../../../profile/EditProfileModal";
 import { SecurityCredentialsManager } from "../../../auth/SecurityCredentialsManager";
+import { DeviceApprovalPanel } from "../../../security/DeviceApprovalPanel";
 
 export default function UserProfileSection() {
   const { user, dbUser } = useAuth();
@@ -174,6 +175,11 @@ export default function UserProfileSection() {
       {/* SECURITY & CREDENTIALS MANAGEMENT */}
       <div className="glass p-6 rounded-2xl border border-slate-800" id="user-profile-credentials-card">
         <SecurityCredentialsManager />
+      </div>
+
+      {/* SELF-SERVICE TRUSTED DEVICES (all roles: own devices only, no admin controls) */}
+      <div className="glass p-6 rounded-2xl border border-slate-800" id="user-profile-devices-card">
+        <DeviceApprovalPanel mode="self" />
       </div>
 
       {/* EDIT MODAL */}

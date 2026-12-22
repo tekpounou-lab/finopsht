@@ -9,6 +9,7 @@ import { ServerApprovalGateway } from "./ServerApprovalGateway";
 import { ApprovalExecutionWorker } from "./ApprovalExecutionWorker";
 import { ApprovalInitiateSchema, ApprovalDecideSchema, ApprovalCancelSchema } from "./schemas";
 import { requireActiveUniqueSession } from "../../../domains/security/uniqueSessionMiddleware";
+import { requireTrustedOperationalDevice } from "../../../domains/security/trustedDeviceMiddleware";
 
 export const approvalRouter = Router();
 
@@ -69,7 +70,7 @@ function resolveApprovalTenant(req: AuthenticatedRequest, res: Response): string
  * POST /api/approvals/payroll/initiate
  * Initiates an approval instance with an atomic mutex lock.
  */
-approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, async (req: AuthenticatedRequest, res: Response) => {
+approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const businessId = resolveApprovalTenant(req, res);
     if (!businessId) return;
@@ -136,7 +137,7 @@ approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, async (req:
  * POST /api/approvals/:instanceId/decide
  * Records an approval step decision (APPROVE/REJECT) with maker-checker checks.
  */
-approvalRouter.post("/:instanceId/decide", requireActiveUniqueSession, async (req: AuthenticatedRequest, res: Response) => {
+approvalRouter.post("/:instanceId/decide", requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const businessId = resolveApprovalTenant(req, res);
     if (!businessId) return;
@@ -229,7 +230,7 @@ approvalRouter.post("/:instanceId/decide", requireActiveUniqueSession, async (re
  * POST /api/approvals/:instanceId/cancel
  * Cancels a pending approval workflow and releases mutex lock.
  */
-approvalRouter.post("/:instanceId/cancel", requireActiveUniqueSession, async (req: AuthenticatedRequest, res: Response) => {
+approvalRouter.post("/:instanceId/cancel", requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const businessId = resolveApprovalTenant(req, res);
     if (!businessId) return;
