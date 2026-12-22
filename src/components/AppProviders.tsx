@@ -12,6 +12,7 @@ import i18next from "i18next";
 import { CacheInvalidationService } from "../services/performance/CacheInvalidationService";
 import { useIdentityVerification } from "../hooks/useIdentityVerification";
 import { PwaRuntimeOverlay } from "./pwa/PwaRuntimeOverlay";
+import { SessionConflictOverlay } from "./security/SessionConflictOverlay";
 
 interface AppProvidersProps {
   children: React.ReactNode;
@@ -54,6 +55,7 @@ export default function AppProviders({ children }: AppProvidersProps) {
                     <IdentityLifecycleListener />
                     <InactivityTimer />
                     <PwaRuntimeOverlay />
+                    <SessionConflictOverlay />
                     {children}
                   </AnalyticsProvider>
                 </BusinessProvider>

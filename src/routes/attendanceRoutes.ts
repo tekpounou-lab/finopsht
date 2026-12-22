@@ -7,6 +7,7 @@ import { FinopsException } from "../modules/runtime/FinopsException";
 import { getAdminFirestore } from "../lib/firebaseAdmin";
 import { classifyFirebaseBackendError } from "../lib/firebaseErrorClassifier";
 import { ServerAttendanceService } from "../domains/attendance/ServerAttendanceService";
+import { requireActiveUniqueSession } from "../domains/security/uniqueSessionMiddleware";
 
 export const attendanceRouter = Router();
 
@@ -164,6 +165,9 @@ function handleAttendanceRouteError(res: Response, err: unknown): void {
   });
 }
 
+// Gate 25B-5 / Gate 25C provisional exception: shared kiosk check-in/check-out flows
+// keep authenticateToken + ServerAttendanceService anti-spoofing/tenant/badge guards,
+// NOT requireActiveUniqueSession until a dedicated kiosk trust model is adopted in Gate 25C.
 attendanceRouter.post(
   "/check-in",
   authenticateToken,
@@ -198,6 +202,7 @@ attendanceRouter.post(
   }
 );
 
+// Gate 25B-5 / Gate 25C provisional exception: see /check-in above.
 attendanceRouter.post(
   "/check-out",
   authenticateToken,
@@ -333,6 +338,7 @@ attendanceRouter.get(
 attendanceRouter.post(
   "/override",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -371,6 +377,7 @@ attendanceRouter.post(
 attendanceRouter.post(
   "/bulk-import",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -401,6 +408,7 @@ attendanceRouter.post(
 attendanceRouter.post(
   "/delete",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -431,6 +439,7 @@ attendanceRouter.post(
 attendanceRouter.post(
   "/adjustments",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -469,6 +478,7 @@ attendanceRouter.post(
 attendanceRouter.post(
   "/adjustments/approve",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -507,6 +517,7 @@ attendanceRouter.post(
 attendanceRouter.post(
   "/justifications",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {
@@ -574,6 +585,7 @@ attendanceRouter.get(
 attendanceRouter.post(
   "/justifications/:id/review",
   authenticateToken,
+  requireActiveUniqueSession,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!req.user) {

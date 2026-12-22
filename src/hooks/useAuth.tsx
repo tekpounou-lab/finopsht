@@ -9,6 +9,10 @@ import { EnterpriseIdentityOrchestrator } from "../modules/identity/EnterpriseId
 import { CacheInvalidationService } from "../services/performance/CacheInvalidationService";
 import { CashManagementRepository } from "../repositories/CashManagementRepository";
 import { pwaManager } from "../pwa/pwaManager";
+import {
+  UniqueSessionClient,
+  UniqueSessionClientStatus
+} from "../services/security/UniqueSessionClient";
 
 export type FlowState =
   | "LOADING"
@@ -42,12 +46,18 @@ export interface OrchestrationState {
   error: string | null;
   retry: () => Promise<void>;
   identity: IdentitySnapshot | null;
+  uniqueSessionStatus: UniqueSessionClientStatus;
+  uniqueSessionError: string | null;
+  retryUniqueSessionClaim: () => Promise<void>;
 }
 
 export const AuthContext = createContext<OrchestrationState | null>(null);
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const { identity, loading: identityLoading, stage: identityStage, error: identityError, refresh } = useIdentity();
+  const [uniqueSessionStatus, setUniqueSessionStatus] = useState<UniqueSessionClientStatus>("IDLE");
+  const [uniqueSessionError, setUniqueSessionError] = useState<string | null>(null);
+  const lastClaimedUidRef = React.useRef<string | null>(null);
 
   const flowState = useMemo<FlowState>(() => {
     // 1. Unauthenticated state
@@ -154,8 +164,70 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     console.log(`[FlowState] Computed flowState: ${flowState} (UID: ${auth.currentUser?.uid || "anonymous"}, role: ${identity?.role}, bizStatus: ${identity?.business?.status}, onboarding: ${identity?.onboardingStatus})`);
   }, [flowState, auth.currentUser?.uid, identity?.role, identity?.business?.status, identity?.onboardingStatus]);
 
+  const runUniqueSessionClaim = useCallback(async (force = false) => {
+    const activeUser = auth.currentUser;
+    if (!activeUser?.uid) return;
+
+    setUniqueSessionStatus("CLAIMING");
+    setUniqueSessionError(null);
+
+    const res = await UniqueSessionClient.claim(activeUser, { force });
+    // Guard against account switch while claim was in flight
+    if (auth.currentUser?.uid !== activeUser.uid) return;
+
+    if (res.status === "ACTIVE") {
+      lastClaimedUidRef.current = activeUser.uid;
+      setUniqueSessionStatus("ACTIVE");
+      setUniqueSessionError(null);
+      UniqueSessionClient.startHeartbeat(activeUser, (_code, message) => {
+        if (auth.currentUser?.uid === activeUser.uid) {
+          setUniqueSessionStatus("EXPIRED");
+          setUniqueSessionError(message);
+        }
+      });
+      return;
+    }
+
+    lastClaimedUidRef.current = null;
+    setUniqueSessionStatus(res.status);
+    setUniqueSessionError(res.message || null);
+  }, []);
+
+  useEffect(() => {
+    const currentUid = auth.currentUser?.uid || null;
+    if (!currentUid || flowState === "LANDING" || flowState === "LOGGED_OUT") {
+      lastClaimedUidRef.current = null;
+      UniqueSessionClient.resetLocalState();
+      setUniqueSessionStatus("IDLE");
+      setUniqueSessionError(null);
+      return;
+    }
+
+    if (flowState === "LOADING" || flowState === "ERROR") {
+      return;
+    }
+
+    if (lastClaimedUidRef.current === currentUid) {
+      return;
+    }
+
+    lastClaimedUidRef.current = currentUid;
+    void runUniqueSessionClaim(false);
+  }, [auth.currentUser?.uid, flowState, runUniqueSessionClaim]);
+
+  const retryUniqueSessionClaim = useCallback(async () => {
+    lastClaimedUidRef.current = null;
+    await runUniqueSessionClaim(true);
+  }, [runUniqueSessionClaim]);
+
   const logout = useCallback(async () => {
     console.log("[Auth] User initiated logout");
+    // 1. Best-effort server session release BEFORE Firebase signOut (timeout-bounded if offline)
+    await UniqueSessionClient.release(auth.currentUser);
+    lastClaimedUidRef.current = null;
+    setUniqueSessionStatus("IDLE");
+    setUniqueSessionError(null);
+    // 2. Local cache cleanup & Firebase signOut
     EnterpriseIdentityOrchestrator.clearSessionCache();
     CacheInvalidationService.sweepLocal(undefined, false);
     CashManagementRepository.invalidateCashCache();
@@ -210,8 +282,11 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     profileLoading: identityLoading,
     error: identityError || (identity?.orchestratorState === "ERROR" ? (identity?.terminalError || "PROFILE_RESOLUTION_ERROR") : null),
     retry: refresh,
-    identity
-  }), [identity, identityLoading, identityStage, identityError, flowState, targetRoute, isResolved, refresh]);
+    identity,
+    uniqueSessionStatus,
+    uniqueSessionError,
+    retryUniqueSessionClaim
+  }), [identity, identityLoading, identityStage, identityError, flowState, targetRoute, isResolved, refresh, uniqueSessionStatus, uniqueSessionError, retryUniqueSessionClaim, logout]);
 
   return (
     <AuthContext.Provider value={value}>
