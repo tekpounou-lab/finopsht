@@ -21,7 +21,9 @@ import {
   Printer,
   FileSpreadsheet,
   Clock,
-  Filter
+  Filter,
+  Lock,
+  Percent
 } from "lucide-react";
 import {
   LedgerTransaction,
@@ -53,6 +55,82 @@ import {
   PayrollBookRow
 } from "../../services/reports/ReportCenterEngine";
 import { toast } from "sonner";
+import { PermissionService } from "../../services/PermissionService";
+import { SaasModuleId } from "../../constants/saasModules";
+
+export type ReportFamilyId =
+  | "COMPTABILITE"
+  | "TRESORERIE"
+  | "GUICHET"
+  | "RH_PAIE"
+  | "COMMISSIONS"
+  | "AUDIT";
+
+export const REPORT_FAMILY_REQUIRED_MODULE: Record<ReportFamilyId, SaasModuleId> = {
+  COMPTABILITE: "accounting",
+  TRESORERIE: "cashManagement",
+  GUICHET: "cashManagement",
+  RH_PAIE: "payroll",
+  COMMISSIONS: "commissionEngine",
+  AUDIT: "auditVault"
+};
+
+export interface ResolveReportFamiliesInput {
+  role: string;
+  hasModule: (moduleId: SaasModuleId) => boolean;
+  isSuperAdmin?: boolean;
+}
+
+/**
+ * Pure SSOT resolver for the 6 Report Center families (Gate 24).
+ * Requires BI entitlement at the Report Center gate PLUS each family's
+ * governing SaaS module and RBAC role authorization.
+ */
+export function resolveAllowedReportFamilies(
+  input: ResolveReportFamiliesInput
+): ReportFamilyId[] {
+  const roleUpper = String(input.role || "").toUpperCase();
+  const bypass = Boolean(input.isSuperAdmin) || roleUpper === "SUPER_ADMIN";
+
+  const hasBi = bypass || input.hasModule("bi");
+  if (!hasBi) return [];
+
+  const isOwnerOrManager = ["OWNER", "MANAGER", "SUPER_ADMIN", "ADMIN"].includes(roleUpper);
+  const isAccountant = roleUpper === "ACCOUNTANT";
+  const isHeadTeller = roleUpper === "HEAD_TELLER" || roleUpper === "MASTER_HEAD_TELLER";
+  const isAuditor = roleUpper === "AUDITOR";
+
+  const canRole = (family: ReportFamilyId): boolean => {
+    switch (family) {
+      case "COMPTABILITE":
+        return isOwnerOrManager || isAccountant || isAuditor;
+      case "TRESORERIE":
+      case "GUICHET":
+        return isOwnerOrManager || isAccountant || isAuditor || isHeadTeller;
+      case "RH_PAIE":
+      case "COMMISSIONS":
+        return isOwnerOrManager || isAccountant || isAuditor;
+      case "AUDIT":
+        return isOwnerOrManager || isAuditor;
+      default:
+        return false;
+    }
+  };
+
+  const orderedFamilies: ReportFamilyId[] = [
+    "COMPTABILITE",
+    "TRESORERIE",
+    "GUICHET",
+    "RH_PAIE",
+    "COMMISSIONS",
+    "AUDIT"
+  ];
+
+  return orderedFamilies.filter((family) => {
+    const reqMod = REPORT_FAMILY_REQUIRED_MODULE[family];
+    return canRole(family) && (bypass || input.hasModule(reqMod));
+  });
+}
 
 interface ReportCenterConsoleProps {
   businessId: string;
@@ -75,16 +153,64 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
   departments,
   employees
 }) => {
+  const [entitlementTick, setEntitlementTick] = useState(0);
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setEntitlementTick((t) => t + 1);
+    });
+  }, []);
+
+  // RBAC Access Evaluation
+  const roleUpper = String(currentRole || "").toUpperCase();
+  const isSuperAdmin = roleUpper === "SUPER_ADMIN";
+  const isOwnerOrManager = ["OWNER", "MANAGER", "SUPER_ADMIN", "ADMIN"].includes(roleUpper);
+  const isAccountant = roleUpper === "ACCOUNTANT";
+  const isHeadTeller = roleUpper === "HEAD_TELLER" || roleUpper === "MASTER_HEAD_TELLER";
+  const isTellerOrEmployee = ["JUNIOR_TELLER", "SENIOR_TELLER", "EMPLOYEE"].includes(roleUpper);
+  const isAuditor = roleUpper === "AUDITOR";
+
+  const hasBiModule = isSuperAdmin || PermissionService.hasModule("bi");
+  const hasCommissionEngine = isSuperAdmin || PermissionService.hasModule("commissionEngine");
+
+  const allowedFamilies = useMemo<ReportFamilyId[]>(() => {
+    return resolveAllowedReportFamilies({
+      role: currentRole,
+      hasModule: (modId) => PermissionService.hasModule(modId),
+      isSuperAdmin
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentRole, isSuperAdmin, entitlementTick]);
+
+  const canCompta = allowedFamilies.includes("COMPTABILITE");
+  const canTreso = allowedFamilies.includes("TRESORERIE");
+  const canGuichet = allowedFamilies.includes("GUICHET");
+  const canRhPaie = allowedFamilies.includes("RH_PAIE");
+  const canCommissions = allowedFamilies.includes("COMMISSIONS");
+  const canAudit = allowedFamilies.includes("AUDIT");
+
   // Family Tabs
-  const [activeFamily, setActiveFamily] = useState<
-    "COMPTABILITE" | "TRESORERIE" | "GUICHET" | "RH_PAIE" | "AUDIT"
-  >("COMPTABILITE");
+  const [activeFamily, setActiveFamily] = useState<ReportFamilyId>(
+    () => allowedFamilies[0] || "COMPTABILITE"
+  );
+
+  useEffect(() => {
+    if (allowedFamilies.length > 0 && !allowedFamilies.includes(activeFamily)) {
+      setActiveFamily(allowedFamilies[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allowedFamilies.join("|")]);
+
+  const effectiveFamily: ReportFamilyId | null =
+    allowedFamilies.length === 0
+      ? null
+      : allowedFamilies.includes(activeFamily)
+      ? activeFamily
+      : allowedFamilies[0];
 
   // Sub-reports
   const [comptaSub, setComptaSub] = useState<"TRIAL_BALANCE" | "BALANCE_SHEET" | "INCOME_STATEMENT" | "ACCOUNT_STATEMENT">("TRIAL_BALANCE");
   const [tresoSub, setTresoSub] = useState<"TILL_STATEMENT" | "PERIOD_COMPARISON" | "TRANSIT_FLOWS">("TILL_STATEMENT");
   const [guichetSub, setGuichetSub] = useState<"DAILY_SUMMARY" | "TELLER_VOLUMES">("DAILY_SUMMARY");
-  const [rhSub, setRhSub] = useState<"PAYROLL_BOOK" | "COMMISSIONS">("PAYROLL_BOOK");
 
   // Global Filters
   const [selectedBranchId, setSelectedBranchId] = useState<string>("ALL");
@@ -123,14 +249,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
   const [chartAccounts, setChartAccounts] = useState<ChartOfAccountItem[]>([]);
   const [forensicLogs, setForensicLogs] = useState<ForensicLog[]>([]);
   const [payrollRecords, setPayrollRecords] = useState<PayrollRecord[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-
-  // RBAC Access Evaluation
-  const isOwnerOrManager = ["OWNER", "MANAGER", "SUPER_ADMIN", "ADMIN"].includes(currentRole.toUpperCase());
-  const isAccountant = currentRole.toUpperCase() === "ACCOUNTANT";
-  const isHeadTeller = currentRole.toUpperCase() === "HEAD_TELLER";
-  const isTellerOrEmployee = ["JUNIOR_TELLER", "SENIOR_TELLER", "EMPLOYEE"].includes(currentRole.toUpperCase());
-  const isAuditor = currentRole.toUpperCase() === "AUDITOR";
+  const [isLoading, setIsLoading] = useState<boolean>(false);
 
   // Lock branch filter for Head Teller or Tellers
   useEffect(() => {
@@ -139,27 +258,44 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
     }
   }, [isHeadTeller, currentBranchId]);
 
-  // Load supplemental data (Chart of Accounts, FX BRH Rate, Logs, Payroll)
+  // Gate 24: Strictly fetch supplemental data ONLY for families allowed by SaaS + RBAC.
+  // Zero background repository calls for denied modules.
   const loadSupplementalData = useCallback(async () => {
+    if (!hasBiModule || allowedFamilies.length === 0) {
+      setChartAccounts([]);
+      setForensicLogs([]);
+      setPayrollRecords([]);
+      setIsLoading(false);
+      return;
+    }
+
     setIsLoading(true);
     try {
       const [accs, fxGrid, logs, payRecords] = await Promise.all([
-        ChartOfAccountsRepository.getAccountsByBusiness(businessId),
-        CurrencyRateRepository.getTodayRatesWithFallback(businessId),
-        ForensicLogRepository.listByBusiness(businessId, 40),
-        PayrollRepository.getPayrollRecords(businessId)
+        canCompta
+          ? ChartOfAccountsRepository.getAccountsByBusiness(businessId)
+          : Promise.resolve<ChartOfAccountItem[]>([]),
+        canCompta || canTreso
+          ? CurrencyRateRepository.getTodayRatesWithFallback(businessId)
+          : Promise.resolve<{ rates?: { BRH?: number } }>({ rates: {} }),
+        canAudit
+          ? ForensicLogRepository.listByBusiness(businessId, 40)
+          : Promise.resolve<ForensicLog[]>([]),
+        canRhPaie || canCommissions
+          ? PayrollRepository.getPayrollRecords(businessId)
+          : Promise.resolve<PayrollRecord[]>([])
       ]);
 
-      setChartAccounts(accs);
-      if (fxGrid.rates?.BRH) setBrhRate(fxGrid.rates.BRH);
-      setForensicLogs(logs);
-      setPayrollRecords(payRecords);
+      setChartAccounts(canCompta ? accs : []);
+      if ((canCompta || canTreso) && fxGrid?.rates?.BRH) setBrhRate(fxGrid.rates.BRH);
+      setForensicLogs(canAudit ? logs : []);
+      setPayrollRecords(canRhPaie || canCommissions ? payRecords : []);
     } catch (err) {
       console.warn("[ReportCenterConsole] Error loading supplemental data:", err);
     } finally {
       setIsLoading(false);
     }
-  }, [businessId]);
+  }, [businessId, hasBiModule, allowedFamilies.length, canCompta, canTreso, canAudit, canRhPaie, canCommissions]);
 
   useEffect(() => {
     loadSupplementalData();
@@ -238,10 +374,14 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
     return ReportCenterEngine.computePayrollBook(payrollRecords, employees);
   }, [payrollRecords, employees]);
 
-  // Export PDF Handler
+  // Export PDF Handler (guarded by effectiveFamily & allowedFamilies)
   const handleExportPdf = () => {
+    if (!effectiveFamily || !allowedFamilies.includes(effectiveFamily)) {
+      toast.error("Action refusée : vous ne disposez pas des droits requis pour exporter ce rapport.");
+      return;
+    }
     try {
-      if (activeFamily === "COMPTABILITE") {
+      if (effectiveFamily === "COMPTABILITE" && canCompta) {
         if (comptaSub === "TRIAL_BALANCE") {
           ReportCenterEngine.exportReportToPdf({
             title: "Balance de Vérification (Trial Balance)",
@@ -307,7 +447,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
             fileName: `Account_Statement_${accountStatement.accountCode}`
           });
         }
-      } else if (activeFamily === "TRESORERIE") {
+      } else if (effectiveFamily === "TRESORERIE" && canTreso) {
         ReportCenterEngine.exportReportToPdf({
           title: "Relevé des Mouvements de Caisses & Coffres",
           subtitle: `Période du ${startDate} au ${endDate}`,
@@ -324,7 +464,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
           ]),
           fileName: "Cash_Movements"
         });
-      } else if (activeFamily === "GUICHET") {
+      } else if (effectiveFamily === "GUICHET" && canGuichet) {
         ReportCenterEngine.exportReportToPdf({
           title: "Synthèse Journalière & Écarts de Clôture",
           subtitle: `Date d'arrêt : ${endDate}`,
@@ -341,26 +481,57 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
           ]),
           fileName: "Daily_Summary"
         });
-      } else if (activeFamily === "RH_PAIE") {
+      } else if (effectiveFamily === "RH_PAIE" && canRhPaie) {
         ReportCenterEngine.exportReportToPdf({
           title: "Livre et Registre de Paie Légal (Haïti)",
           subtitle: `Déductions légales obligatoires : ONA 6%, OFATMA 2%, CFGDCT 1%, IRI`,
           businessName,
-          columns: ["Employé", "Base (HTG)", "Commissions", "Brut", "Avances", "ONA 6%", "OFATMA", "IRI", "Net Payé"],
-          rows: payrollBook.map((p) => [
-            p.employeeName,
-            p.baseSalaryHtg.toLocaleString(),
-            p.validatedCommissionsHtg.toLocaleString(),
-            p.grossSalaryHtg.toLocaleString(),
-            p.advancesDeductedHtg.toLocaleString(),
-            p.onaDeductionHtg.toLocaleString(),
-            p.ofatmaDeductionHtg.toLocaleString(),
-            p.iriTaxHtg.toLocaleString(),
-            p.netPaidHtg.toLocaleString()
-          ]),
+          columns: hasCommissionEngine
+            ? ["Employé", "Base (HTG)", "Commissions", "Brut", "Avances", "ONA 6%", "OFATMA", "IRI", "Net Payé"]
+            : ["Employé", "Base (HTG)", "Brut", "Avances", "ONA 6%", "OFATMA", "IRI", "Net Payé"],
+          rows: payrollBook.map((p) =>
+            hasCommissionEngine
+              ? [
+                  p.employeeName,
+                  p.baseSalaryHtg.toLocaleString(),
+                  p.validatedCommissionsHtg.toLocaleString(),
+                  p.grossSalaryHtg.toLocaleString(),
+                  p.advancesDeductedHtg.toLocaleString(),
+                  p.onaDeductionHtg.toLocaleString(),
+                  p.ofatmaDeductionHtg.toLocaleString(),
+                  p.iriTaxHtg.toLocaleString(),
+                  p.netPaidHtg.toLocaleString()
+                ]
+              : [
+                  p.employeeName,
+                  p.baseSalaryHtg.toLocaleString(),
+                  p.grossSalaryHtg.toLocaleString(),
+                  p.advancesDeductedHtg.toLocaleString(),
+                  p.onaDeductionHtg.toLocaleString(),
+                  p.ofatmaDeductionHtg.toLocaleString(),
+                  p.iriTaxHtg.toLocaleString(),
+                  p.netPaidHtg.toLocaleString()
+                ]
+          ),
           fileName: "Livre_Paie_Haiti"
         });
-      } else {
+      } else if (effectiveFamily === "COMMISSIONS" && canCommissions) {
+        ReportCenterEngine.exportReportToPdf({
+          title: "Rapport des Commissions & Performances Commerciales",
+          subtitle: `Période du ${startDate} au ${endDate}`,
+          businessName,
+          columns: ["Collaborateur", "Rôle", "Transactions", "Volume HTG", "Volume USD", "Commissions Estimées (HTG)"],
+          rows: tellerVolumes.map((tv) => [
+            tv.employeeName,
+            tv.role,
+            String(tv.transactionCount),
+            (tv.totalVolumeHtgCents / 100).toLocaleString() + " HTG",
+            "$" + (tv.totalVolumeUsdCents / 100).toLocaleString(),
+            (tv.estimatedCommissionsHtgCents / 100).toLocaleString() + " HTG"
+          ]),
+          fileName: "Commissions_Report"
+        });
+      } else if (effectiveFamily === "AUDIT" && canAudit) {
         ReportCenterEngine.exportReportToPdf({
           title: "Piste d'Audit & Journal de Conformité Immuable",
           subtitle: "Enregistrement cryptographique scellé par empreinte SHA-256",
@@ -376,6 +547,9 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
           ]),
           fileName: "Audit_Trail_Report"
         });
+      } else {
+        toast.error("Action refusée : famille de rapport non autorisée.");
+        return;
       }
       toast.success("Rapport PDF Haute Fidélité généré avec succès !");
     } catch (err: any) {
@@ -383,10 +557,14 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
     }
   };
 
-  // Export CSV Handler
+  // Export CSV Handler (guarded by effectiveFamily & allowedFamilies)
   const handleExportCsv = () => {
+    if (!effectiveFamily || !allowedFamilies.includes(effectiveFamily)) {
+      toast.error("Action refusée : vous ne disposez pas des droits requis pour exporter ce rapport.");
+      return;
+    }
     try {
-      if (activeFamily === "COMPTABILITE") {
+      if (effectiveFamily === "COMPTABILITE" && canCompta) {
         ReportCenterEngine.exportReportToCsv({
           sheetName: "TrialBalance",
           fileName: "Trial_Balance",
@@ -401,7 +579,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
             "Solde Consolide HTG": r.consolidatedHtgCents / 100
           }))
         });
-      } else if (activeFamily === "TRESORERIE") {
+      } else if (effectiveFamily === "TRESORERIE" && canTreso) {
         ReportCenterEngine.exportReportToCsv({
           sheetName: "CashMovements",
           fileName: "Cash_Movements",
@@ -416,24 +594,58 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
             "Description": m.description
           }))
         });
-      } else if (activeFamily === "RH_PAIE") {
+      } else if (effectiveFamily === "GUICHET" && canGuichet) {
+        ReportCenterEngine.exportReportToCsv({
+          sheetName: "DailySummary",
+          fileName: "Daily_Summary",
+          data: dailySummaries.map((s) => ({
+            "Succursale": s.branchName,
+            "Ouverture": s.openingBalanceCents / 100,
+            "Encaissements": s.inflowCents / 100,
+            "Decaissements": s.outflowCents / 100,
+            "Solde Theorique": s.theoreticalBalanceCents / 100,
+            "Solde Physique": s.actualBalanceCents / 100,
+            "Ecart": s.discrepancyCents / 100
+          }))
+        });
+      } else if (effectiveFamily === "RH_PAIE" && canRhPaie) {
         ReportCenterEngine.exportReportToCsv({
           sheetName: "LivreDePaie",
           fileName: "Livre_Paie_Haiti",
-          data: payrollBook.map((p) => ({
-            "Employe": p.employeeName,
-            "Salaire Base": p.baseSalaryHtg,
-            "Commissions": p.validatedCommissionsHtg,
-            "Salaire Brut": p.grossSalaryHtg,
-            "Avances Deduites": p.advancesDeductedHtg,
-            "ONA 6%": p.onaDeductionHtg,
-            "OFATMA 2%": p.ofatmaDeductionHtg,
-            "CFGDCT 1%": p.cfgdctDeductionHtg,
-            "IRI": p.iriTaxHtg,
-            "Net Paye": p.netPaidHtg
+          data: payrollBook.map((p) => {
+            const base: Record<string, string | number> = {
+              "Employe": p.employeeName,
+              "Salaire Base": p.baseSalaryHtg,
+            };
+            if (hasCommissionEngine) {
+              base["Commissions"] = p.validatedCommissionsHtg;
+            }
+            return {
+              ...base,
+              "Salaire Brut": p.grossSalaryHtg,
+              "Avances Deduites": p.advancesDeductedHtg,
+              "ONA 6%": p.onaDeductionHtg,
+              "OFATMA 2%": p.ofatmaDeductionHtg,
+              "CFGDCT 1%": p.cfgdctDeductionHtg,
+              "IRI": p.iriTaxHtg,
+              "Net Paye": p.netPaidHtg
+            };
+          })
+        });
+      } else if (effectiveFamily === "COMMISSIONS" && canCommissions) {
+        ReportCenterEngine.exportReportToCsv({
+          sheetName: "Commissions",
+          fileName: "Commissions_Report",
+          data: tellerVolumes.map((tv) => ({
+            "Collaborateur": tv.employeeName,
+            "Role": tv.role,
+            "Transactions": tv.transactionCount,
+            "Volume HTG": tv.totalVolumeHtgCents / 100,
+            "Volume USD": tv.totalVolumeUsdCents / 100,
+            "Commissions Estimees HTG": tv.estimatedCommissionsHtgCents / 100
           }))
         });
-      } else {
+      } else if (effectiveFamily === "AUDIT" && canAudit) {
         ReportCenterEngine.exportReportToCsv({
           sheetName: "ForensicLogs",
           fileName: "Forensic_Logs",
@@ -446,12 +658,53 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
             "Signature": l.signature
           }))
         });
+      } else {
+        toast.error("Action refusée : famille de rapport non autorisée.");
+        return;
       }
       toast.success("Fichier CSV / Excel exporté avec succès !");
     } catch (err: any) {
       toast.error(err?.message || "Erreur d'export CSV.");
     }
   };
+
+  if (!hasBiModule) {
+    return (
+      <div
+        data-testid="report-center-bi-locked"
+        className="max-w-xl mx-auto my-8 p-8 bg-slate-900/70 border border-amber-500/30 rounded-2xl text-center space-y-3"
+      >
+        <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-bold text-slate-100">
+          Module Verrouillé — Centre des Rapports FINOPS
+        </h2>
+        <p className="text-xs text-slate-400 leading-relaxed">
+          Le Centre des Rapports nécessite le module analytique (BI). Aucun rapport ni flux externe n'est chargé tant que ce module n'est pas activé dans votre forfait.
+        </p>
+      </div>
+    );
+  }
+
+  if (allowedFamilies.length === 0 || !effectiveFamily) {
+    return (
+      <div
+        data-testid="report-center-no-families"
+        className="max-w-xl mx-auto my-8 p-8 bg-slate-900/70 border border-amber-500/30 rounded-2xl text-center space-y-3"
+      >
+        <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-bold text-slate-100">
+          Aucune famille de rapports disponible
+        </h2>
+        <p className="text-xs text-slate-400 leading-relaxed">
+          Le Centre des Rapports est activé, mais aucun module métier associé (Comptabilité, Caisses & Coffres, Paie, Commissions ou Audit) n'est autorisé pour votre forfait ou votre rôle ({roleUpper || "INCONNU"}).
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 text-slate-100 font-sans">
@@ -512,67 +765,97 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
         </div>
       </div>
 
-      {/* 5 MAIN FAMILIES NAVIGATION TABS */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 bg-slate-900/70 p-2 rounded-2xl border border-slate-800">
-        <button
-          onClick={() => setActiveFamily("COMPTABILITE")}
-          className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-            activeFamily === "COMPTABILITE"
-              ? "bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
-          }`}
-        >
-          <Scale className="w-4 h-4" />
-          <span>1. Comptabilité Générale</span>
-        </button>
+      {/* 6 MAIN FAMILIES NAVIGATION TABS (Strictly gated by SaaS module + RBAC) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 bg-slate-900/70 p-2 rounded-2xl border border-slate-800">
+        {canCompta && (
+          <button
+            id="btn_report_family_comptabilite"
+            onClick={() => setActiveFamily("COMPTABILITE")}
+            className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              effectiveFamily === "COMPTABILITE"
+                ? "bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            }`}
+          >
+            <Scale className="w-4 h-4 shrink-0" />
+            <span>1. Comptabilité</span>
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveFamily("TRESORERIE")}
-          className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-            activeFamily === "TRESORERIE"
-              ? "bg-amber-500/20 text-amber-400 border border-amber-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
-          }`}
-        >
-          <Vault className="w-4 h-4" />
-          <span>2. Trésorerie & Caisses</span>
-        </button>
+        {canTreso && (
+          <button
+            id="btn_report_family_tresorerie"
+            onClick={() => setActiveFamily("TRESORERIE")}
+            className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              effectiveFamily === "TRESORERIE"
+                ? "bg-amber-500/20 text-amber-400 border border-amber-500/40 shadow-sm"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            }`}
+          >
+            <Vault className="w-4 h-4 shrink-0" />
+            <span>2. Trésorerie</span>
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveFamily("GUICHET")}
-          className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-            activeFamily === "GUICHET"
-              ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
-          }`}
-        >
-          <TrendingUp className="w-4 h-4" />
-          <span>3. Guichet & Performance</span>
-        </button>
+        {canGuichet && (
+          <button
+            id="btn_report_family_guichet"
+            onClick={() => setActiveFamily("GUICHET")}
+            className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              effectiveFamily === "GUICHET"
+                ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            }`}
+          >
+            <TrendingUp className="w-4 h-4 shrink-0" />
+            <span>3. Guichet</span>
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveFamily("RH_PAIE")}
-          className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-            activeFamily === "RH_PAIE"
-              ? "bg-purple-500/20 text-purple-400 border border-purple-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
-          }`}
-        >
-          <Users className="w-4 h-4" />
-          <span>4. RH, Paie & Commissions</span>
-        </button>
+        {canRhPaie && (
+          <button
+            id="btn_report_family_rh_paie"
+            onClick={() => setActiveFamily("RH_PAIE")}
+            className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              effectiveFamily === "RH_PAIE"
+                ? "bg-purple-500/20 text-purple-400 border border-purple-500/40 shadow-sm"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            }`}
+          >
+            <Users className="w-4 h-4 shrink-0" />
+            <span>4. RH & Paie</span>
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveFamily("AUDIT")}
-          className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-            activeFamily === "AUDIT"
-              ? "bg-rose-500/20 text-rose-400 border border-rose-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
-          }`}
-        >
-          <ShieldCheck className="w-4 h-4" />
-          <span>5. Audit & Conformité</span>
-        </button>
+        {canCommissions && (
+          <button
+            id="btn_report_family_commissions"
+            onClick={() => setActiveFamily("COMMISSIONS")}
+            className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              effectiveFamily === "COMMISSIONS"
+                ? "bg-indigo-500/20 text-indigo-400 border border-indigo-500/40 shadow-sm"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            }`}
+          >
+            <Percent className="w-4 h-4 shrink-0" />
+            <span>5. Commissions</span>
+          </button>
+        )}
+
+        {canAudit && (
+          <button
+            id="btn_report_family_audit"
+            onClick={() => setActiveFamily("AUDIT")}
+            className={`px-4 py-3 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              effectiveFamily === "AUDIT"
+                ? "bg-rose-500/20 text-rose-400 border border-rose-500/40 shadow-sm"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>6. Audit</span>
+          </button>
+        )}
       </div>
 
       {/* FILTER CONTROLS BAR */}
@@ -638,7 +921,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
       {/* ============================================================== */}
       {/* 1. COMPTABILITÉ GÉNÉRALE */}
       {/* ============================================================== */}
-      {activeFamily === "COMPTABILITE" && (
+      {effectiveFamily === "COMPTABILITE" && canCompta && (
         <div className="space-y-4">
           {/* Sub-Tabs */}
           <div className="flex gap-2 border-b border-slate-800 pb-2">
@@ -1007,7 +1290,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
       {/* ============================================================== */}
       {/* 2. TRÉSORERIE & CAISSES */}
       {/* ============================================================== */}
-      {activeFamily === "TRESORERIE" && (
+      {effectiveFamily === "TRESORERIE" && canTreso && (
         <div className="space-y-4">
           <div className="flex gap-2 border-b border-slate-800 pb-2">
             <button
@@ -1139,7 +1422,7 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
       {/* ============================================================== */}
       {/* 3. GUICHET & PERFORMANCE */}
       {/* ============================================================== */}
-      {activeFamily === "GUICHET" && (
+      {effectiveFamily === "GUICHET" && canGuichet && (
         <div className="space-y-4">
           <div className="flex gap-2 border-b border-slate-800 pb-2">
             <button
@@ -1229,7 +1512,9 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
                     <th className="p-3 text-center">Transactions Traitées</th>
                     <th className="p-3 text-right">Volume HTG</th>
                     <th className="p-3 text-right">Volume USD</th>
-                    <th className="p-3 text-right">Commissions Estimées (2%)</th>
+                    {hasCommissionEngine && (
+                      <th className="p-3 text-right">Commissions Estimées (2%)</th>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
@@ -1244,9 +1529,11 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
                       <td className="p-3 text-right text-cyan-400 notranslate">
                         ${(tv.totalVolumeUsdCents / 100).toLocaleString()}
                       </td>
-                      <td className="p-3 text-right font-bold text-purple-400 notranslate">
-                        {(tv.estimatedCommissionsHtgCents / 100).toLocaleString()} HTG
-                      </td>
+                      {hasCommissionEngine && (
+                        <td className="p-3 text-right font-bold text-purple-400 notranslate">
+                          {(tv.estimatedCommissionsHtgCents / 100).toLocaleString()} HTG
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -1257,9 +1544,9 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
       )}
 
       {/* ============================================================== */}
-      {/* 4. RH, PAIE & COMMISSIONS */}
+      {/* 4. RH & PAIE */}
       {/* ============================================================== */}
-      {activeFamily === "RH_PAIE" && (
+      {effectiveFamily === "RH_PAIE" && canRhPaie && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1277,7 +1564,9 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
                 <tr className="bg-slate-950/80 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800">
                   <th className="p-3">Employé</th>
                   <th className="p-3 text-right">Salaire Base</th>
-                  <th className="p-3 text-right">Commissions</th>
+                  {hasCommissionEngine && (
+                    <th className="p-3 text-right">Commissions</th>
+                  )}
                   <th className="p-3 text-right">Salaire Brut</th>
                   <th className="p-3 text-right">Avances</th>
                   <th className="p-3 text-right">ONA (6%)</th>
@@ -1293,9 +1582,11 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
                     <td className="p-3 text-right text-slate-300 notranslate">
                       {p.baseSalaryHtg.toLocaleString()}
                     </td>
-                    <td className="p-3 text-right text-purple-400 notranslate">
-                      {p.validatedCommissionsHtg.toLocaleString()}
-                    </td>
+                    {hasCommissionEngine && (
+                      <td className="p-3 text-right text-purple-400 notranslate">
+                        {p.validatedCommissionsHtg.toLocaleString()}
+                      </td>
+                    )}
                     <td className="p-3 text-right font-bold text-slate-100 notranslate">
                       {p.grossSalaryHtg.toLocaleString()}
                     </td>
@@ -1323,9 +1614,66 @@ export const ReportCenterConsole: React.FC<ReportCenterConsoleProps> = ({
       )}
 
       {/* ============================================================== */}
-      {/* 5. AUDIT & CONFORMITÉ */}
+      {/* 5. COMMISSIONS (Gated by commissionEngine) */}
       {/* ============================================================== */}
-      {activeFamily === "AUDIT" && (
+      {effectiveFamily === "COMMISSIONS" && canCommissions && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+          <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+            <h3 className="text-sm font-bold text-white flex items-center gap-2">
+              <Percent className="w-4 h-4 text-indigo-400" />
+              <span>Rapport des Commissions & Performances</span>
+            </h3>
+            <span className="text-[10px] font-mono text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded border border-indigo-500/20">
+              Module Moteur de Commissions
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="bg-slate-950/80 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800">
+                  <th className="p-3">Collaborateur</th>
+                  <th className="p-3">Rôle RH</th>
+                  <th className="p-3 text-center">Transactions</th>
+                  <th className="p-3 text-right">Volume HTG</th>
+                  <th className="p-3 text-right">Volume USD</th>
+                  <th className="p-3 text-right">Commissions Estimées (HTG)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {tellerVolumes.map((tv) => (
+                  <tr key={tv.employeeId} className="hover:bg-slate-800/40">
+                    <td className="p-3 font-sans font-bold text-white">{tv.employeeName}</td>
+                    <td className="p-3 font-sans text-slate-400">{tv.role}</td>
+                    <td className="p-3 text-center font-bold text-cyan-400">{tv.transactionCount}</td>
+                    <td className="p-3 text-right text-emerald-400 notranslate">
+                      {(tv.totalVolumeHtgCents / 100).toLocaleString()} HTG
+                    </td>
+                    <td className="p-3 text-right text-cyan-400 notranslate">
+                      ${(tv.totalVolumeUsdCents / 100).toLocaleString()}
+                    </td>
+                    <td className="p-3 text-right font-bold text-indigo-400 notranslate">
+                      {(tv.estimatedCommissionsHtgCents / 100).toLocaleString()} HTG
+                    </td>
+                  </tr>
+                ))}
+                {tellerVolumes.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="p-6 text-center text-slate-500 font-sans">
+                      Aucune commission enregistrée pour cette période.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 6. AUDIT & CONFORMITÉ */}
+      {/* ============================================================== */}
+      {effectiveFamily === "AUDIT" && canAudit && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
           <div className="p-4 border-b border-slate-800 flex items-center justify-between">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">

@@ -119,6 +119,115 @@ const defaultEmployee: Employee = {
   updatedAt: new Date().toISOString(),
 };
 
+/**
+ * Translates SafeFetchError / HTTP / network errors from GET /api/workspace/context
+ * into clear, non-leaking French messages with a safe diagnostic code.
+ */
+export function classifyWorkspaceContextError(err: any): {
+  message: string;
+  diagnosticCode: string;
+  status?: number;
+} {
+  const status = typeof err?.status === "number" ? err.status : undefined;
+  const rawCode = String(err?.code || "").trim();
+  const category = String(err?.category || "").trim();
+  const safeCode = /^[A-Z0-9_]+$/i.test(rawCode) ? rawCode.toUpperCase() : "";
+
+  if (status === 401 || safeCode === "UNAUTHENTICATED" || safeCode === "PREVIEW_SESSION_REDIRECT") {
+    return {
+      status,
+      diagnosticCode: safeCode || "HTTP_401",
+      message:
+        "Votre session a expiré ou n'est plus valide. Veuillez vous reconnecter pour charger votre Espace Employé."
+    };
+  }
+
+  if (status === 403 || category === "PERMISSION_DENIED" && status === 403) {
+    if (safeCode === "TENANT_ISOLATION_VIOLATION" || safeCode === "FORBIDDEN_TENANT_ACCESS") {
+      return {
+        status,
+        diagnosticCode: safeCode,
+        message:
+          "Accès refusé : votre compte n'est pas autorisé à consulter l'Espace Employé de cette entreprise."
+      };
+    }
+    return {
+      status,
+      diagnosticCode: safeCode || "HTTP_403",
+      message:
+        "Accès refusé lors du chargement du contexte Espace Employé. Vérifiez vos permissions ou votre rattachement RH."
+    };
+  }
+
+  if (status === 404) {
+    return {
+      status,
+      diagnosticCode: safeCode || "HTTP_404",
+      message:
+        "Le service de contexte Espace Employé est introuvable (404). Vérifiez la version déployée de l'application."
+    };
+  }
+
+  if (
+    safeCode === "FIRESTORE_INDEX_MISSING" ||
+    category === "FIRESTORE_INDEX_MISSING"
+  ) {
+    return {
+      status,
+      diagnosticCode: "FIRESTORE_INDEX_MISSING",
+      message:
+        "Impossible de charger le contexte de votre Espace Employé : un index de base de données est manquant ou en cours de déploiement [FIRESTORE_INDEX_MISSING]."
+    };
+  }
+
+  if (
+    status === 503 ||
+    err?.isPreviewProxy503 ||
+    safeCode === "PREVIEW_PROXY_503" ||
+    category === "CREDENTIALS_UNAVAILABLE" ||
+    category === "WIF_FAILURE" ||
+    category === "FIREBASE_ADMIN_INIT_ERROR" ||
+    category === "PERMISSION_DENIED" ||
+    category === "RESOURCE_EXHAUSTED"
+  ) {
+    const codeLabel = safeCode || category || "HTTP_503";
+    return {
+      status,
+      diagnosticCode: codeLabel,
+      message: `Le service backend Espace Employé est temporairement indisponible [${codeLabel}]. Réessayez dans quelques instants.`
+    };
+  }
+
+  if (status === 500 || status === 502 || status === 504) {
+    const codeLabel = safeCode || `HTTP_${status}`;
+    return {
+      status,
+      diagnosticCode: codeLabel,
+      message: `Erreur serveur lors du chargement du contexte Espace Employé [${codeLabel}]. Réessayez dans quelques instants.`
+    };
+  }
+
+  if (
+    safeCode === "NETWORK_TIMEOUT" ||
+    safeCode === "NETWORK_UNAVAILABLE" ||
+    category === "NETWORK_ERROR"
+  ) {
+    const codeLabel = safeCode || "NETWORK_UNAVAILABLE";
+    return {
+      status,
+      diagnosticCode: codeLabel,
+      message: `Connexion au serveur impossible pour charger votre Espace Employé [${codeLabel}]. Vérifiez votre connexion puis réessayez.`
+    };
+  }
+
+  const fallbackCode = safeCode || (status ? `HTTP_${status}` : "UNKNOWN_ERROR");
+  return {
+    status,
+    diagnosticCode: fallbackCode,
+    message: `Impossible de charger le contexte opérationnel de votre Espace Employé [${fallbackCode}]. Réessayez dans quelques instants.`
+  };
+}
+
 export function MyWorkspace({
   employee,
   badge,
@@ -180,6 +289,7 @@ export function MyWorkspace({
   const [isLoadingBadge, setIsLoadingBadge] = useState(false);
   const [workspaceContextLoading, setWorkspaceContextLoading] = useState(false);
   const [workspaceContextError, setWorkspaceContextError] = useState<string | null>(null);
+  const workspaceContextRequestIdRef = React.useRef(0);
 
   const optionalBusinessCtx = useOptionalBusinessContext();
 
@@ -329,6 +439,7 @@ export function MyWorkspace({
       "";
     if (!bizId || bizId === "undefined" || bizId === "null") return;
 
+    const reqId = ++workspaceContextRequestIdRef.current;
     setWorkspaceContextLoading(true);
     setWorkspaceContextError(null);
     try {
@@ -339,6 +450,7 @@ export function MyWorkspace({
         payrollTaxPolicy?: Record<string, any>;
         payrollTaxHistory?: Record<string, any>[];
       }>(`/api/workspace/context?businessId=${encodeURIComponent(bizId)}`);
+      if (reqId !== workspaceContextRequestIdRef.current) return;
       if (Array.isArray(ctxRes?.transactions)) {
         setLiveEmployeeTransactions(ctxRes.transactions);
       }
@@ -355,17 +467,18 @@ export function MyWorkspace({
         setWorkspaceTaxHistory(ctxRes.payrollTaxHistory);
       }
     } catch (err: any) {
-      const status = typeof err?.status === "number" ? err.status : undefined;
-      const safeMessage =
-        status === 401 || status === 403
-          ? "Accès refusé lors du chargement du contexte Espace Employé. Vérifiez vos permissions ou reconnectez-vous."
-          : "Impossible de charger le contexte opérationnel de votre Espace Employé. Réessayez dans quelques instants.";
-      setWorkspaceContextError(safeMessage);
+      if (reqId !== workspaceContextRequestIdRef.current) return;
+      const classified = classifyWorkspaceContextError(err);
+      setWorkspaceContextError(classified.message);
       console.warn("[MyWorkspace] Backend workspace context fetch failed", {
-        status: status ?? "NETWORK_OR_UNKNOWN",
+        status: classified.status ?? "NETWORK_OR_UNKNOWN",
+        code: classified.diagnosticCode,
+        category: typeof err?.category === "string" ? err.category : undefined
       });
     } finally {
-      setWorkspaceContextLoading(false);
+      if (reqId === workspaceContextRequestIdRef.current) {
+        setWorkspaceContextLoading(false);
+      }
     }
   }, [resolvedEmployee, identity?.business?.id, optionalBusinessCtx?.currentBusiness?.id]);
 
@@ -1075,6 +1188,16 @@ export function MyWorkspace({
           <span>
             Compte non rattaché à une fiche employé RH canonique. Le pointage et les soumissions personnelles sont désactivés jusqu'au rattachement par l'administration RH.
           </span>
+        </div>
+      )}
+
+      {workspaceContextLoading && !workspaceContextError && (
+        <div
+          id="workspace-context-loading-banner"
+          className="px-4 py-2.5 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-200 text-xs font-mono flex items-center gap-2.5"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0 text-indigo-300" />
+          <span>Chargement du contexte opérationnel de votre Espace Employé…</span>
         </div>
       )}
 

@@ -35,6 +35,10 @@ import { LedgerTransaction } from "../../types";
 import { CommissionEngine } from "../../services/CommissionEngine";
 import { toDateOnly } from "../../utils/dateNormalization";
 import { TaxPolicyEngine } from "../../services/payroll/TaxPolicyEngine";
+import {
+  classifyFirebaseBackendError,
+  sanitizeErrorMessageForLogs
+} from "../../lib/firebaseErrorClassifier";
 
 export const EXPENSE_CLAIMS_COLLECTION = "expense_claims";
 export const WORKSPACE_SETTINGS_HISTORY_COLLECTION = "workspace_settings_history";
@@ -139,6 +143,93 @@ function resolveBranchScopeStrict(params: {
     );
   }
   return resolved;
+}
+
+function applyBoundedLimitOnly(queryObj: any, maxLimit: number): any {
+  if (queryObj && typeof queryObj.limit === "function") {
+    return queryObj.limit(maxLimit);
+  }
+  return queryObj;
+}
+
+/**
+ * Returns true strictly when Firestore rejects a query due to a missing or building composite index
+ * (gRPC FAILED_PRECONDITION / code 9). Never matches PERMISSION_DENIED, UNAVAILABLE, or quota errors.
+ */
+export function isFirestoreIndexMissingError(err: unknown): boolean {
+  const rawCode = (err as any)?.code;
+  const codeStr =
+    typeof rawCode === "string"
+      ? rawCode.trim().toLowerCase()
+      : typeof rawCode === "number"
+        ? String(rawCode)
+        : "";
+  const msg = String((err as any)?.message || "").toLowerCase();
+  if (msg.includes("requires an index") || msg.includes("query requires an index")) {
+    return true;
+  }
+  if (codeStr === "9" || codeStr === "failed-precondition" || codeStr === "failed_precondition") {
+    return (
+      msg.includes("index") ||
+      msg === "" ||
+      msg.includes("failed_precondition") ||
+      msg.includes("failed-precondition")
+    );
+  }
+  return false;
+}
+
+/**
+ * Classifies runtime errors thrown by /api/workspace/context into accurate HTTP statuses
+ * and non-leaking French diagnostics without collapsing infra/Firestore errors to HTTP 400.
+ */
+export function classifyWorkspaceContextServerError(
+  error: unknown,
+  mapDomainStatus: (code: string) => number
+): {
+  httpStatus: number;
+  code: string;
+  category: string;
+  message: string;
+  sanitizedLogDetail: string;
+} {
+  const sanitizedLogDetail = sanitizeErrorMessageForLogs(error);
+  if (isFirestoreIndexMissingError(error)) {
+    return {
+      httpStatus: 503,
+      code: "FIRESTORE_INDEX_MISSING",
+      category: "FIRESTORE_INDEX_MISSING",
+      message:
+        "Un index Firestore requis pour charger l'Espace Employé est manquant ou en cours de déploiement.",
+      sanitizedLogDetail
+    };
+  }
+
+  const classified = classifyFirebaseBackendError(error, {
+    contextLabel: "Chargement du contexte Espace Employé"
+  });
+  if (classified.category === "BUSINESS_ERROR") {
+    const httpStatus = mapDomainStatus(classified.code);
+    return {
+      httpStatus,
+      code: classified.code,
+      category: classified.category,
+      message:
+        classified.message ||
+        "Impossible de charger le contexte de l'espace collaborateur.",
+      sanitizedLogDetail
+    };
+  }
+
+  return {
+    httpStatus: classified.httpStatus,
+    code: classified.code,
+    category: classified.category,
+    message: classified.isInfrastructureError
+      ? classified.message
+      : "Erreur serveur lors du chargement du contexte Espace Employé.",
+    sanitizedLogDetail
+  };
 }
 
 function applyBoundedOrderAndLimit(
@@ -302,28 +393,100 @@ export class WorkspaceOperationsAdminService {
     const role = actor.isSuperAdmin ? "SUPER_ADMIN" : normalizeRole(actor.role) || "";
     const email = String(actor.email || "").trim().toLowerCase();
 
+    const empCol = adminDb.collection("employees");
     const [userSnap, employeesSnap] = await Promise.all([
       adminDb.collection("users").doc(uid).get(),
-      adminDb.collection("employees").where("business_id", "==", businessId).get()
+      empCol.where("business_id", "==", businessId).get()
     ]);
 
     const userData = userSnap?.exists ? (userSnap.data() || {}) : {};
     const authoritativeRole = actor.isSuperAdmin
       ? "SUPER_ADMIN"
       : normalizeRole(userData.role || role) || role;
+    const docEmployeeId = String(userData.employee_id || userData.employeeId || "").trim();
+
+    const matchesSameTenant = (rec: Record<string, any> | null | undefined, allowEmptyInTenantSubcol = false): boolean => {
+      if (!rec) return false;
+      const empBiz = String(rec.business_id || rec.businessId || "").trim();
+      if (!empBiz) return allowEmptyInTenantSubcol;
+      return empBiz === businessId;
+    };
+
+    const getBoundUids = (rec: Record<string, any>): string[] =>
+      [rec.firebase_uid, rec.uid, rec.userId, rec.user_id]
+        .filter((x) => typeof x === "string" && x.trim())
+        .map((x) => x.trim());
+
+    const isBoundToOtherUid = (rec: Record<string, any>): boolean => {
+      const boundUids = getBoundUids(rec);
+      return boundUids.length > 0 && !boundUids.includes(uid);
+    };
+
+    const pickEmployeeFromDocs = (docs: any[], allowEmptyTenant = false): Record<string, any> | null => {
+      let emailCandidate: Record<string, any> | null = null;
+      for (const d of docs) {
+        const raw = typeof d?.data === "function" ? d.data() : d?.data;
+        const data: Record<string, any> = { id: d.id, ...(raw || {}) };
+        if (!matchesSameTenant(data, allowEmptyTenant)) continue;
+        const candidateUids = [...getBoundUids(data), String(data.id || "").trim()].filter(Boolean);
+        if (candidateUids.includes(uid) || (docEmployeeId && String(data.id || "").trim() === docEmployeeId && !isBoundToOtherUid(data))) {
+          return data;
+        }
+        const candidateEmail = String(data.email || data.normalizedEmail || "").trim().toLowerCase();
+        if (email && candidateEmail && candidateEmail === email && !isBoundToOtherUid(data) && !emailCandidate) {
+          emailCandidate = data;
+        }
+      }
+      return emailCandidate;
+    };
 
     let matchedEmployee: Record<string, any> | null = null;
-    if (employeesSnap && Array.isArray(employeesSnap.docs)) {
-      for (const d of employeesSnap.docs) {
-        const data = { id: d.id, ...(d.data() || {}) };
-        const candidateUids = [data.firebase_uid, data.uid, data.userId, data.id]
-          .filter((x) => typeof x === "string" && x.trim())
-          .map((x) => x.trim());
-        const candidateEmail = String(data.email || "").trim().toLowerCase();
 
-        if (candidateUids.includes(uid) || (email && candidateEmail && candidateEmail === email)) {
+    // 1. Direct lookup employees/{uid}
+    if (typeof empCol?.doc === "function") {
+      const directEmpDoc = await empCol.doc(uid).get();
+      if (directEmpDoc?.exists) {
+        const data = { id: directEmpDoc.id || uid, ...(directEmpDoc.data() || {}) };
+        if (matchesSameTenant(data)) {
           matchedEmployee = data;
-          break;
+        }
+      }
+
+      // 2. Direct lookup via users/{uid}.employee_id / employeeId
+      if (!matchedEmployee && docEmployeeId && docEmployeeId !== uid) {
+        const linkedSnap = await empCol.doc(docEmployeeId).get();
+        if (linkedSnap?.exists) {
+          const data = { id: linkedSnap.id || docEmployeeId, ...(linkedSnap.data() || {}) };
+          if (matchesSameTenant(data) && !isBoundToOtherUid(data)) {
+            matchedEmployee = data;
+          }
+        }
+      }
+    }
+
+    // 3. Scan employees scoped by business_id
+    if (!matchedEmployee && employeesSnap && Array.isArray(employeesSnap.docs)) {
+      matchedEmployee = pickEmployeeFromDocs(employeesSnap.docs);
+    }
+
+    // 4. Tenant-scoped fallback for camelCase businessId documents (same tenant strictly verified)
+    if (!matchedEmployee && typeof empCol?.where === "function") {
+      const camelSnap = await empCol.where("businessId", "==", businessId).get();
+      if (camelSnap && Array.isArray(camelSnap.docs)) {
+        matchedEmployee = pickEmployeeFromDocs(camelSnap.docs);
+      }
+    }
+
+    // 5. Tenant subcollection businesses/{businessId}/employees/{uid}
+    if (!matchedEmployee && businessId && typeof adminDb.collection === "function") {
+      const subCol = adminDb.collection(`businesses/${businessId}/employees`);
+      if (subCol && typeof subCol.doc === "function") {
+        const subEmpSnap = await subCol.doc(uid).get();
+        if (subEmpSnap?.exists) {
+          const data = { id: subEmpSnap.id || uid, ...(subEmpSnap.data() || {}) };
+          if (matchesSameTenant(data, true) && !isBoundToOtherUid(data)) {
+            matchedEmployee = data;
+          }
         }
       }
     }
@@ -424,6 +587,25 @@ export class WorkspaceOperationsAdminService {
     };
   }
 
+  private static async runIndexedQueryWithFallback(
+    indexedQuery: any,
+    fallbackQuery: any,
+    label: string
+  ): Promise<any> {
+    try {
+      return await indexedQuery.get();
+    } catch (err) {
+      if (!isFirestoreIndexMissingError(err)) {
+        throw err;
+      }
+      console.warn(
+        `[WorkspaceOperationsAdminService] Missing composite index for ${label}; retrying bounded unordered tenant-scoped query.`,
+        { detail: sanitizeErrorMessageForLogs(err) }
+      );
+      return await fallbackQuery.get();
+    }
+  }
+
   private static async queryScopedLedgerTransactions(
     adminDb: any,
     targetBusinessId: string,
@@ -435,48 +617,48 @@ export class WorkspaceOperationsAdminService {
 
     for (const idVal of actorIds) {
       if (!idVal) continue;
+      const byEmployeeId = colRef.where("business_id", "==", targetBusinessId).where("employeeId", "==", idVal);
       queries.push(
-        applyBoundedOrderAndLimit(
-          colRef.where("business_id", "==", targetBusinessId).where("employeeId", "==", idVal),
-          "date",
-          "desc",
-          250
-        ).get()
+        this.runIndexedQueryWithFallback(
+          applyBoundedOrderAndLimit(byEmployeeId, "date", "desc", 250),
+          applyBoundedLimitOnly(byEmployeeId, 250),
+          "ledger_transactions(business_id,employeeId,date)"
+        )
       );
+      const bySnakeEmployeeId = colRef.where("business_id", "==", targetBusinessId).where("employee_id", "==", idVal);
       queries.push(
-        applyBoundedOrderAndLimit(
-          colRef.where("business_id", "==", targetBusinessId).where("employee_id", "==", idVal),
-          "date",
-          "desc",
-          250
-        ).get()
+        this.runIndexedQueryWithFallback(
+          applyBoundedOrderAndLimit(bySnakeEmployeeId, "date", "desc", 250),
+          applyBoundedLimitOnly(bySnakeEmployeeId, 250),
+          "ledger_transactions(business_id,employee_id,date)"
+        )
       );
     }
 
+    const byEmployeeUid = colRef.where("business_id", "==", targetBusinessId).where("employeeUid", "==", ctx.uid);
     queries.push(
-      applyBoundedOrderAndLimit(
-        colRef.where("business_id", "==", targetBusinessId).where("employeeUid", "==", ctx.uid),
-        "date",
-        "desc",
-        250
-      ).get()
+      this.runIndexedQueryWithFallback(
+        applyBoundedOrderAndLimit(byEmployeeUid, "date", "desc", 250),
+        applyBoundedLimitOnly(byEmployeeUid, 250),
+        "ledger_transactions(business_id,employeeUid,date)"
+      )
     );
+    const byCreatedBy = colRef.where("business_id", "==", targetBusinessId).where("createdBy", "==", ctx.uid);
     queries.push(
-      applyBoundedOrderAndLimit(
-        colRef.where("business_id", "==", targetBusinessId).where("createdBy", "==", ctx.uid),
-        "date",
-        "desc",
-        250
-      ).get()
+      this.runIndexedQueryWithFallback(
+        applyBoundedOrderAndLimit(byCreatedBy, "date", "desc", 250),
+        applyBoundedLimitOnly(byCreatedBy, 250),
+        "ledger_transactions(business_id,createdBy,date)"
+      )
     );
     if (ctx.email) {
+      const byEmployeeEmail = colRef.where("business_id", "==", targetBusinessId).where("employeeEmail", "==", ctx.email);
       queries.push(
-        applyBoundedOrderAndLimit(
-          colRef.where("business_id", "==", targetBusinessId).where("employeeEmail", "==", ctx.email),
-          "date",
-          "desc",
-          250
-        ).get()
+        this.runIndexedQueryWithFallback(
+          applyBoundedOrderAndLimit(byEmployeeEmail, "date", "desc", 250),
+          applyBoundedLimitOnly(byEmployeeEmail, 250),
+          "ledger_transactions(business_id,employeeEmail,date)"
+        )
       );
     }
 
@@ -504,12 +686,12 @@ export class WorkspaceOperationsAdminService {
   ): Promise<ExpenseClaim[]> {
     const colRef = adminDb.collection(EXPENSE_CLAIMS_COLLECTION);
     if (canSeeAllClaims) {
-      const snap = await applyBoundedOrderAndLimit(
-        colRef.where("business_id", "==", targetBusinessId),
-        "createdAt",
-        "desc",
-        200
-      ).get();
+      const allClaimsBase = colRef.where("business_id", "==", targetBusinessId);
+      const snap = await this.runIndexedQueryWithFallback(
+        applyBoundedOrderAndLimit(allClaimsBase, "createdAt", "desc", 200),
+        applyBoundedLimitOnly(allClaimsBase, 200),
+        "expense_claims(business_id,createdAt)"
+      );
       return (snap?.docs || [])
         .map((d: any) => ({ id: d.id, ...(d.data() || {}) } as ExpenseClaim))
         .sort((a: ExpenseClaim, b: ExpenseClaim) =>
@@ -520,22 +702,22 @@ export class WorkspaceOperationsAdminService {
     const queries: Promise<any>[] = [];
     for (const idVal of actorIds) {
       if (!idVal) continue;
+      const byEmployeeId = colRef.where("business_id", "==", targetBusinessId).where("employeeId", "==", idVal);
       queries.push(
-        applyBoundedOrderAndLimit(
-          colRef.where("business_id", "==", targetBusinessId).where("employeeId", "==", idVal),
-          "createdAt",
-          "desc",
-          200
-        ).get()
+        this.runIndexedQueryWithFallback(
+          applyBoundedOrderAndLimit(byEmployeeId, "createdAt", "desc", 200),
+          applyBoundedLimitOnly(byEmployeeId, 200),
+          "expense_claims(business_id,employeeId,createdAt)"
+        )
       );
     }
+    const byEmployeeUid = colRef.where("business_id", "==", targetBusinessId).where("employeeUid", "==", ctx.uid);
     queries.push(
-      applyBoundedOrderAndLimit(
-        colRef.where("business_id", "==", targetBusinessId).where("employeeUid", "==", ctx.uid),
-        "createdAt",
-        "desc",
-        200
-      ).get()
+      this.runIndexedQueryWithFallback(
+        applyBoundedOrderAndLimit(byEmployeeUid, "createdAt", "desc", 200),
+        applyBoundedLimitOnly(byEmployeeUid, 200),
+        "expense_claims(business_id,employeeUid,createdAt)"
+      )
     );
 
     const snaps = await Promise.all(queries);
@@ -576,6 +758,7 @@ export class WorkspaceOperationsAdminService {
     });
     BackendAuthorizationService.authorize({
       actor: params.actor,
+      actorStatus: (params.actor as any)?.status,
       operation: "LEDGER_READ",
       targetBusinessId
     });
@@ -603,14 +786,23 @@ export class WorkspaceOperationsAdminService {
         canSeeAllClaims
       ),
       canManageWorkspaceSettingsRole(ctx.role)
-        ? applyBoundedOrderAndLimit(
-            params.adminDb
-              .collection(WORKSPACE_SETTINGS_HISTORY_COLLECTION)
-              .where("business_id", "==", targetBusinessId),
-            "changedAt",
-            "desc",
-            50
-          ).get()
+        ? this.runIndexedQueryWithFallback(
+            applyBoundedOrderAndLimit(
+              params.adminDb
+                .collection(WORKSPACE_SETTINGS_HISTORY_COLLECTION)
+                .where("business_id", "==", targetBusinessId),
+              "changedAt",
+              "desc",
+              50
+            ),
+            applyBoundedLimitOnly(
+              params.adminDb
+                .collection(WORKSPACE_SETTINGS_HISTORY_COLLECTION)
+                .where("business_id", "==", targetBusinessId),
+              50
+            ),
+            "workspace_settings_history(business_id,changedAt)"
+          )
         : Promise.resolve({ docs: [] }),
       this.getPayrollTaxGovernance(params.adminDb, targetBusinessId, params.actor)
     ]);

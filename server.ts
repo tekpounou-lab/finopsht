@@ -53,7 +53,10 @@ import { FinancialAlertAdminService } from "./src/domains/analytics/services/Fin
 import { BadgeAdminService } from "./src/domains/staff/services/BadgeAdminService";
 import { PayrollReversalAdminService } from "./src/domains/payroll/services/PayrollReversalAdminService";
 import { PayrollSealingAdminService } from "./src/domains/payroll/services/PayrollSealingAdminService";
-import { WorkspaceOperationsAdminService } from "./src/domains/workspace/WorkspaceOperationsAdminService";
+import {
+  WorkspaceOperationsAdminService,
+  classifyWorkspaceContextServerError
+} from "./src/domains/workspace/WorkspaceOperationsAdminService";
 import {
   authenticateToken,
   authenticateIdentityOnly,
@@ -887,7 +890,7 @@ export async function createApp() {
 
   // API endpoints: Phase 3 Transfer Intake & Payout Gateway & Forensic Verification
   app.use("/api/cash/transfers", authenticateToken, requireModuleEntitlement("cashManagement"), transferRouter);
-  app.use("/api/transfers", transferRouter);
+  app.use("/api/transfers", authenticateToken, requireModuleEntitlement("cashManagement"), transferRouter);
   app.use("/api/audit", transferRouter);
   app.use("/api/attendance", attendanceRouter);
 
@@ -3436,7 +3439,7 @@ export async function createApp() {
   });
 
   // P0-2.2: Backend-owned Draft Ledger Batch Delete (official POSTED/LOCKED/REVERSED entries forbidden)
-  app.post("/api/ledger/entries/batch-delete", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries/batch-delete", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.deleteDraftTransactions({
         adminDb: getAdminFirestore(),
@@ -3487,7 +3490,7 @@ export async function createApp() {
   });
 
   // P0-2.9: Backend-owned Structural Attribution Repair (non-posted entries only)
-  app.post("/api/ledger/entries/:txId/repair-attribution", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/ledger/entries/:txId/repair-attribution", authenticateToken, requireModuleEntitlement("accounting"), async (req: AuthenticatedRequest, res) => {
     try {
       const result = await LedgerAdminService.repairAttribution({
         adminDb: getAdminFirestore(),
@@ -4105,12 +4108,19 @@ export async function createApp() {
       });
       return res.status(200).json({ success: true, ...result });
     } catch (error: any) {
-      const code = error?.code || "WORKSPACE_CONTEXT_FAILED";
-      return res.status(mapWorkspaceErrorToStatus(code)).json({
+      const classified = classifyWorkspaceContextServerError(error, mapWorkspaceErrorToStatus);
+      console.error("[API /api/workspace/context] Failed", {
+        status: classified.httpStatus,
+        code: classified.code,
+        category: classified.category,
+        detail: classified.sanitizedLogDetail
+      });
+      return res.status(classified.httpStatus).json({
         success: false,
-        error: code,
-        code,
-        message: error?.message || "Impossible de charger le contexte de l'espace collaborateur."
+        error: classified.code,
+        code: classified.code,
+        category: classified.category,
+        message: classified.message
       });
     }
   });

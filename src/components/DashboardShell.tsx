@@ -191,13 +191,48 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
   const [isEditProfileModalOpen, setIsEditProfileModalOpen] = useState(false);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [focusedEmployeeIdForProfile, setFocusedEmployeeIdForProfile] = useState<string | null>(null);
-  const [, setEntitlementTick] = useState(0);
+  const [entitlementTick, setEntitlementTick] = useState(0);
 
   useEffect(() => {
     return PermissionService.subscribe(() => {
       setEntitlementTick((t) => t + 1);
     });
   }, []);
+
+  // Gate 24: Redirect direct navigation from a forbidden financial entry (ledger / cash / reports)
+  // to the first accessible one without redirect loops. If none is accessible, stay on the locked pane.
+  useEffect(() => {
+    const financialTabs = ["ledger", "cash", "reports"] as const;
+    if (!financialTabs.includes(normalizedActiveTab as any)) return;
+
+    const hasPermissionInit =
+      Boolean(PermissionService.getRole()) && PermissionService.getRole() !== "UNASSIGNED";
+    if (!hasPermissionInit || currentRole === "SUPER_ADMIN") return;
+
+    const isFinTabAccessible = (tab: (typeof financialTabs)[number]): boolean => {
+      if (!isTabAuthorized(tab)) return false;
+      const saasMod = getSaasModuleForTab(tab);
+      if (saasMod && !PermissionService.hasModule(saasMod)) return false;
+      if (tab === "cash" && !PermissionService.can("cash.view")) return false;
+      if (
+        tab === "ledger" &&
+        !PermissionService.can("accounting.view") &&
+        !PermissionService.can("ledger.view")
+      ) {
+        return false;
+      }
+      if (tab === "reports" && !PermissionService.can("view_reports")) return false;
+      return true;
+    };
+
+    const currentTab = normalizedActiveTab as (typeof financialTabs)[number];
+    if (isFinTabAccessible(currentTab)) return;
+
+    const fallbackTab = financialTabs.find((t) => t !== currentTab && isFinTabAccessible(t));
+    if (fallbackTab) {
+      setActiveTab(fallbackTab);
+    }
+  }, [normalizedActiveTab, currentRole, isTabAuthorized, setActiveTab, entitlementTick]);
 
   // Real-time Notifications Hook
   const { unreadCount: realTimeUnreadCount } = useNotifications(

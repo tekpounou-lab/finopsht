@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Filter, Database, Sparkles, Plus, Loader2, Layers, TrendingUp, Building2, Vault, FileText } from 'lucide-react';
+import { Filter, Database, Sparkles, Plus, Loader2, Layers, TrendingUp, Building2, Vault, FileText, Lock } from 'lucide-react';
 import { Employee, LedgerTransaction, ERPEvent, ForensicLog, Role, Branch, Business, Department } from '../types';
 import LedgerHeader from '../components/ledger/LedgerHeader';
 import FilterToolbar from '../components/ledger/FilterToolbar';
@@ -36,6 +36,56 @@ import {
   normalizeRole
 } from '../domains/rbac/operationalProfilePolicy';
 import { PermissionService } from '../services/PermissionService';
+
+export type FinanceLedgerView =
+  | 'TRANSACTIONS'
+  | 'FINANCIAL_STATEMENTS'
+  | 'BANK_RECONCILIATION'
+  | 'CASH_MANAGEMENT'
+  | 'REPORT_CENTER';
+
+export interface ResolveFinanceLedgerViewsInput {
+  hasAccountingModule: boolean;
+  hasCashModule: boolean;
+  hasBiModule: boolean;
+  canAccessAccountingLedger: boolean;
+  canAccessCashModule: boolean;
+  canViewReports: boolean;
+  isTellerRole: boolean;
+  isSuperAdmin?: boolean;
+}
+
+/**
+ * Pure SSOT resolver for the 5 FinanceLedger views (Gate 24).
+ * Uses ONLY the 12 canonical SaaS modules:
+ * - TRANSACTIONS, FINANCIAL_STATEMENTS, BANK_RECONCILIATION -> accounting
+ * - CASH_MANAGEMENT -> cashManagement
+ * - REPORT_CENTER -> bi
+ */
+export function resolveAllowedFinanceLedgerViews(
+  input: ResolveFinanceLedgerViewsInput
+): FinanceLedgerView[] {
+  const bypass = Boolean(input.isSuperAdmin);
+  const allowAccounting = input.canAccessAccountingLedger && (bypass || input.hasAccountingModule);
+  const allowCash = input.canAccessCashModule && (bypass || input.hasCashModule);
+  const allowReports = input.canViewReports && (bypass || input.hasBiModule);
+
+  if (input.isTellerRole) {
+    return allowCash ? ['CASH_MANAGEMENT'] : [];
+  }
+
+  const allowed: FinanceLedgerView[] = [];
+  if (allowAccounting) {
+    allowed.push('TRANSACTIONS', 'FINANCIAL_STATEMENTS', 'BANK_RECONCILIATION');
+  }
+  if (allowCash) {
+    allowed.push('CASH_MANAGEMENT');
+  }
+  if (allowReports) {
+    allowed.push('REPORT_CENTER');
+  }
+  return allowed;
+}
 
 const DEFAULT_GL_FILTERS: LedgerFilterParams = {
   type: ['ALL'],
@@ -86,13 +136,25 @@ export default function FinanceLedger({
   const tText = useTranslate();
   const { user: authUser, dbEmployee, identity } = useAuth();
 
+  const [entitlementTick, setEntitlementTick] = useState(0);
+  useEffect(() => {
+    return PermissionService.subscribe(() => {
+      setEntitlementTick((t) => t + 1);
+    });
+  }, []);
+
   const roleUpper = normalizeRole(currentRole);
+  const isSuperAdmin = roleUpper === 'SUPER_ADMIN';
   const isTellerRole = isBranchScopedTellerRole(roleUpper) || roleUpper === 'MASTER_HEAD_TELLER';
   const hasPermInit = Boolean(PermissionService.getRole()) && PermissionService.getRole() !== 'UNASSIGNED';
-  const canAccessAccountingLedger =
-    ['SUPER_ADMIN', 'OWNER', 'ADMIN', 'MANAGER', 'ACCOUNTANT', 'AUDITOR'].includes(roleUpper) &&
-    (!hasPermInit || PermissionService.can('accounting.view') || PermissionService.can('ledger.view'));
-  const canAccessCashModule = [
+
+  const hasAccountingModule = isSuperAdmin || PermissionService.hasModule('accounting');
+  const hasCashModule = isSuperAdmin || PermissionService.hasModule('cashManagement');
+  const hasBiModule = isSuperAdmin || PermissionService.hasModule('bi');
+  const hasAiCfoModule = isSuperAdmin || PermissionService.hasModule('aiCfo');
+
+  const roleCanAccounting = ['SUPER_ADMIN', 'OWNER', 'ADMIN', 'MANAGER', 'ACCOUNTANT', 'AUDITOR'].includes(roleUpper);
+  const roleCanCash = [
     'SUPER_ADMIN',
     'OWNER',
     'ADMIN',
@@ -105,22 +167,83 @@ export default function FinanceLedger({
     'JUNIOR_TELLER',
     'TELLER'
   ].includes(roleUpper);
-  const canWriteLedger = hasPermInit
-    ? ['SUPER_ADMIN', 'OWNER', 'ADMIN', 'MANAGER', 'ACCOUNTANT'].includes(roleUpper) &&
-      (PermissionService.can('ledger.write') || PermissionService.can('write_ledger') || PermissionService.can('journal.post'))
-    : roleUpper === 'SUPER_ADMIN';
-  const canReverseLedger = hasPermInit
-    ? (PermissionService.can('journal.reverse') || PermissionService.can('ledger.reverse'))
-    : roleUpper === 'SUPER_ADMIN';
-  const canDeleteLedger = hasPermInit
-    ? PermissionService.can('journal.delete')
-    : roleUpper === 'SUPER_ADMIN';
-  const canExportLedger = hasPermInit
-    ? (PermissionService.can('export_reports') || PermissionService.can('reports.export'))
-    : canAccessAccountingLedger;
+  const roleCanReports = [
+    'SUPER_ADMIN',
+    'OWNER',
+    'ADMIN',
+    'MANAGER',
+    'ACCOUNTANT',
+    'AUDITOR',
+    'HEAD_TELLER',
+    'MASTER_HEAD_TELLER'
+  ].includes(roleUpper);
+
+  const canAccessAccountingLedger =
+    roleCanAccounting &&
+    (!hasPermInit || PermissionService.can('accounting.view') || PermissionService.can('ledger.view'));
+  const canAccessCashModule =
+    roleCanCash &&
+    (!hasPermInit || PermissionService.can('cash.view'));
+  const canViewReports =
+    roleCanReports &&
+    (!hasPermInit || PermissionService.can('view_reports'));
+
+  const allowedViews = React.useMemo(
+    () =>
+      resolveAllowedFinanceLedgerViews({
+        hasAccountingModule,
+        hasCashModule,
+        hasBiModule,
+        canAccessAccountingLedger,
+        canAccessCashModule,
+        canViewReports,
+        isTellerRole,
+        isSuperAdmin
+      }),
+    [
+      hasAccountingModule,
+      hasCashModule,
+      hasBiModule,
+      canAccessAccountingLedger,
+      canAccessCashModule,
+      canViewReports,
+      isTellerRole,
+      isSuperAdmin,
+      entitlementTick
+    ]
+  );
+
+  const hasAccountingViewAccess = allowedViews.includes('TRANSACTIONS');
+  const hasCashViewAccess = allowedViews.includes('CASH_MANAGEMENT');
+  const hasReportViewAccess = allowedViews.includes('REPORT_CENTER');
+
+  const canWriteLedger =
+    hasAccountingViewAccess &&
+    (hasPermInit
+      ? ['SUPER_ADMIN', 'OWNER', 'ADMIN', 'MANAGER', 'ACCOUNTANT'].includes(roleUpper) &&
+        (PermissionService.can('ledger.write') || PermissionService.can('write_ledger') || PermissionService.can('journal.post'))
+      : isSuperAdmin);
+  const canReverseLedger =
+    hasAccountingViewAccess &&
+    (hasPermInit
+      ? (PermissionService.can('journal.reverse') || PermissionService.can('ledger.reverse'))
+      : isSuperAdmin);
+  const canDeleteLedger =
+    hasAccountingViewAccess &&
+    (hasPermInit ? PermissionService.can('journal.delete') : isSuperAdmin);
+  const canExportLedger =
+    hasAccountingViewAccess &&
+    (hasPermInit
+      ? (PermissionService.can('export_reports') || PermissionService.can('reports.export'))
+      : canAccessAccountingLedger);
   const canImportLedgerCsv =
+    hasAccountingViewAccess &&
     ['SUPER_ADMIN', 'OWNER', 'ADMIN', 'MANAGER'].includes(roleUpper) &&
     (!hasPermInit || canWriteLedger);
+  const canUseAiCfo =
+    hasAccountingViewAccess &&
+    hasAiCfoModule &&
+    (!hasPermInit || PermissionService.can('aicfo.use'));
 
   const currentEmployee = React.useMemo(() => {
     const uid = authUser?.uid || auth.currentUser?.uid;
@@ -214,17 +337,39 @@ export default function FinanceLedger({
   const [showCompensation, setShowCompensation] = useState(false);
   const [showAiCfo, setShowAiCfo] = useState(false);
   const [showDataIntegrity, setShowDataIntegrity] = useState(false);
-  const [currentView, setCurrentView] = useState<'TRANSACTIONS' | 'FINANCIAL_STATEMENTS' | 'BANK_RECONCILIATION' | 'CASH_MANAGEMENT' | 'REPORT_CENTER'>(
-    isTellerRole ? 'CASH_MANAGEMENT' : initialView
-  );
+  const [currentView, setCurrentView] = useState<FinanceLedgerView>(() => {
+    if (isTellerRole) return 'CASH_MANAGEMENT';
+    if (allowedViews.includes(initialView)) return initialView;
+    return allowedViews[0] || initialView;
+  });
 
+  // Synchronize initialView changes only when permitted; otherwise redirect to first allowed view (no loop).
   useEffect(() => {
     if (isTellerRole) {
-      setCurrentView('CASH_MANAGEMENT');
-    } else if (initialView) {
-      setCurrentView(initialView);
+      if (currentView !== 'CASH_MANAGEMENT') {
+        setCurrentView('CASH_MANAGEMENT');
+      }
+      return;
     }
-  }, [initialView, isTellerRole]);
+    if (allowedViews.length === 0) return;
+
+    if (initialView && allowedViews.includes(initialView)) {
+      if (currentView !== initialView) {
+        setCurrentView(initialView);
+      }
+    } else if (!allowedViews.includes(currentView)) {
+      setCurrentView(allowedViews[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialView, isTellerRole, allowedViews.join('|')]);
+
+  // Guaranteed safe view on every render (prevents mounting forbidden components even before effect fires)
+  const effectiveView: FinanceLedgerView | null =
+    allowedViews.length === 0
+      ? null
+      : allowedViews.includes(currentView)
+      ? currentView
+      : allowedViews[0];
   const [isSeeding, setIsSeeding] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -760,11 +905,31 @@ export default function FinanceLedger({
     );
   }
 
-  if (!canAccessAccountingLedger && !canAccessCashModule) {
+  if (!roleCanAccounting && !roleCanCash && !roleCanReports) {
     return (
       <div id="unauthorized-ledger-pane" className="p-8 bg-slate-900 border border-rose-500/30 rounded-2xl text-center space-y-2">
         <p className="text-base font-bold text-rose-400">Accès Restreint — Grand Livre & Trésorerie</p>
         <p className="text-xs text-slate-400">Votre rôle ({roleUpper || 'INCONNU'}) n'est pas autorisé à consulter ce module.</p>
+      </div>
+    );
+  }
+
+  if (allowedViews.length === 0 || !effectiveView) {
+    return (
+      <div
+        id="finance-ledger-no-modules-pane"
+        data-testid="finance-ledger-no-modules"
+        className="max-w-xl mx-auto my-8 p-8 bg-slate-900/70 border border-amber-500/30 rounded-2xl text-center space-y-3"
+      >
+        <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-bold text-slate-100">
+          {tText("Aucun module financier actif")}
+        </h2>
+        <p className="text-xs text-slate-400 leading-relaxed">
+          {tText("Votre forfait actuel ne donne accès à aucune des vues du module financier (Comptabilité Générale, Caisses & Coffres ou Centre des Rapports). Contactez votre administrateur commercial pour activer les modules souhaités.")}
+        </p>
       </div>
     );
   }
@@ -775,6 +940,25 @@ export default function FinanceLedger({
         <div id="unauthorized-ledger-pane" className="p-8 bg-slate-900 border border-rose-500/30 rounded-2xl text-center space-y-2">
           <p className="text-base font-bold text-rose-400">Accès Restreint — Grand Livre & États Financiers</p>
           <p className="text-xs text-slate-400">Les caissiers et chefs caissiers opèrent uniquement dans le module Caisses & Coffres.</p>
+        </div>
+      );
+    }
+
+    if (!hasCashViewAccess) {
+      return (
+        <div
+          data-testid="finance-ledger-cash-locked"
+          className="max-w-xl mx-auto my-8 p-8 bg-slate-900/70 border border-amber-500/30 rounded-2xl text-center space-y-3"
+        >
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+            <Lock className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-bold text-slate-100">
+            {tText("Module Verrouillé — Caisses & Coffres")}
+          </h2>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            {tText("Le module Caisses & Coffres n'est pas activé pour votre forfait actuel.")}
+          </p>
         </div>
       );
     }
@@ -802,71 +986,80 @@ export default function FinanceLedger({
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-4 font-sans animate-in fade-in w-full">
-      <div className="shrink-0">
-        <LedgerHeader 
-          healthScore={healthScore}
-          cashflow={netCashflow}
-          orphanCount={orphanTransactions.length}
-          isCleaningOrphans={isCleaningOrphans}
-          onCleanOrphans={canWriteLedger ? handleCleanOrphans : undefined}
-          onNewTransaction={() => setShowCreate(true)}
-          onImportCsv={() => setShowImport(true)}
-          onGenerateReport={handleExportExcel}
-          onCompensation={() => setShowCompensation(true)}
-          onAiCfo={() => setShowAiCfo(true)}
-          onOpenDataIntegrity={() => setShowDataIntegrity(true)}
-          canWriteLedger={canWriteLedger}
-          canImportCsv={canImportLedgerCsv}
-          canUseAiCfo={canAccessAccountingLedger && (!hasPermInit || PermissionService.can('aicfo.use'))}
-          canExportReports={canExportLedger}
+      {hasAccountingViewAccess && (
+        <div className="shrink-0">
+          <LedgerHeader 
+            healthScore={healthScore}
+            cashflow={netCashflow}
+            orphanCount={orphanTransactions.length}
+            isCleaningOrphans={isCleaningOrphans}
+            onCleanOrphans={canWriteLedger ? handleCleanOrphans : undefined}
+            onNewTransaction={() => setShowCreate(true)}
+            onImportCsv={() => setShowImport(true)}
+            onGenerateReport={handleExportExcel}
+            onCompensation={() => setShowCompensation(true)}
+            onAiCfo={() => setShowAiCfo(true)}
+            onOpenDataIntegrity={() => setShowDataIntegrity(true)}
+            canWriteLedger={canWriteLedger}
+            canImportCsv={canImportLedgerCsv}
+            canUseAiCfo={canUseAiCfo}
+            canExportReports={canExportLedger}
+          />
+        </div>
+      )}
+
+      {hasAccountingViewAccess && canWriteLedger && (
+        <CreateTransactionDialog 
+          isOpen={showCreate}
+          onClose={() => setShowCreate(false)}
+          branches={branches}
+          departments={departments}
+          employees={employees}
+          current_business_id={current_business_id}
+          onSave={handleSaveTransaction}
+          currentRole={currentRole}
+          currentOperationalProfile={currentOperationalProfile}
         />
-      </div>
+      )}
 
-      <CreateTransactionDialog 
-        isOpen={showCreate}
-        onClose={() => setShowCreate(false)}
-        branches={branches}
-        departments={departments}
-        employees={employees}
-        current_business_id={current_business_id}
-        onSave={handleSaveTransaction}
-        currentRole={currentRole}
-        currentOperationalProfile={currentOperationalProfile}
-      />
+      {hasAccountingViewAccess && canImportLedgerCsv && (
+        <BulkTransactionImportDialog 
+          isOpen={showImport}
+          onClose={() => setShowImport(false)}
+          onImport={handleCsvImport}
+          onImportCompleted={({ startDate, endDate }) => setDateRange(startDate, endDate)}
+          current_business_id={current_business_id}
+          branches={branches}
+          departments={departments}
+          employees={employees}
+          ledgerTransactions={ledgerTransactions}
+          onAddEvent={onAddEvent}
+          onAddForensicLog={onAddForensicLog}
+        />
+      )}
 
-      <BulkTransactionImportDialog 
-        isOpen={showImport}
-        onClose={() => setShowImport(false)}
-        onImport={handleCsvImport}
-        onImportCompleted={({ startDate, endDate }) => setDateRange(startDate, endDate)}
-        current_business_id={current_business_id}
-        branches={branches}
-        departments={departments}
-        employees={employees}
-        ledgerTransactions={ledgerTransactions}
-        onAddEvent={onAddEvent}
-        onAddForensicLog={onAddForensicLog}
-      />
+      {hasAccountingViewAccess && (
+        <DataIntegrityDialog 
+          isOpen={showDataIntegrity}
+          onClose={() => setShowDataIntegrity(false)}
+          ledgerTransactions={ledgerTransactions}
+          branches={branches}
+          departments={departments}
+          employees={employees}
+          current_business_id={current_business_id}
+          onAddForensicLog={onAddForensicLog}
+        />
+      )}
 
-      <DataIntegrityDialog 
-        isOpen={showDataIntegrity}
-        onClose={() => setShowDataIntegrity(false)}
-        ledgerTransactions={ledgerTransactions}
-        branches={branches}
-        departments={departments}
-        employees={employees}
-        current_business_id={current_business_id}
-        onAddForensicLog={onAddForensicLog}
-      />
-
-      <CompensationDialog 
-        isOpen={showCompensation}
-        onClose={() => setShowCompensation(false)}
-        transactions={ledgerTransactions.filter(t => t.business_id === current_business_id)}
-        current_business_id={current_business_id}
-        onSave={handleSaveTransaction}
-      />
-
+      {hasAccountingViewAccess && canWriteLedger && (
+        <CompensationDialog 
+          isOpen={showCompensation}
+          onClose={() => setShowCompensation(false)}
+          transactions={ledgerTransactions.filter(t => t.business_id === current_business_id)}
+          current_business_id={current_business_id}
+          onSave={handleSaveTransaction}
+        />
+      )}
 
       {/* Import Progress Overlay */}
       {isBatchImporting && (
@@ -881,121 +1074,135 @@ export default function FinanceLedger({
         </div>
       )}
 
-      <AICFOAnalysisSheet 
-        isOpen={showAiCfo}
-        onClose={() => setShowAiCfo(false)}
-        transactionsCount={filteredTransactions.length}
-        current_business_id={current_business_id}
-      />
-
-      <div className="flex flex-col gap-3">
-        {/* Unified Filter Toolbar for both Grand Livre and Financial Statements */}
-        <FilterToolbar 
-          branches={branches.filter(b => b.business_id === current_business_id)}
-          departments={departments}
-          employees={employees.filter(e => e.business_id === current_business_id)}
-          filters={filters}
-          onFilterChange={setFilters}
+      {canUseAiCfo && (
+        <AICFOAnalysisSheet 
+          isOpen={showAiCfo}
+          onClose={() => setShowAiCfo(false)}
+          transactionsCount={filteredTransactions.length}
+          current_business_id={current_business_id}
         />
+      )}
 
-        {ledgerTransactions.length > 0 && filteredTransactions.length === 0 && (
-          <div className="bg-amber-950/30 border border-amber-500/30 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300 shadow-sm animate-fadeIn">
-            <div className="flex items-center gap-2">
-              <Filter className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>
-                {filters.period && filters.period !== 'ALL' 
-                  ? `Aucune transaction pour la période sélectionnée (${filters.period}). ${ledgerTransactions.length} transaction(s) existent en base (Période disponible : ${allTxDates.min || 'Inconnue'} au ${allTxDates.max || 'Inconnue'}).`
-                  : `Aucune transaction ne correspond à vos filtres actuels sur un total de ${ledgerTransactions.length} enregistrement(s) (Période disponible : ${allTxDates.min || 'Inconnue'} au ${allTxDates.max || 'Inconnue'}).`
-                }
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              {allTxDates.min && allTxDates.max && (
+      {hasAccountingViewAccess && (
+        <div className="flex flex-col gap-3">
+          {/* Unified Filter Toolbar for both Grand Livre and Financial Statements */}
+          <FilterToolbar 
+            branches={branches.filter(b => b.business_id === current_business_id)}
+            departments={departments}
+            employees={employees.filter(e => e.business_id === current_business_id)}
+            filters={filters}
+            onFilterChange={setFilters}
+          />
+
+          {ledgerTransactions.length > 0 && filteredTransactions.length === 0 && (
+            <div className="bg-amber-950/30 border border-amber-500/30 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300 shadow-sm animate-fadeIn">
+              <div className="flex items-center gap-2">
+                <Filter className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  {filters.period && filters.period !== 'ALL' 
+                    ? `Aucune transaction pour la période sélectionnée (${filters.period}). ${ledgerTransactions.length} transaction(s) existent en base (Période disponible : ${allTxDates.min || 'Inconnue'} au ${allTxDates.max || 'Inconnue'}).`
+                    : `Aucune transaction ne correspond à vos filtres actuels sur un total de ${ledgerTransactions.length} enregistrement(s) (Période disponible : ${allTxDates.min || 'Inconnue'} au ${allTxDates.max || 'Inconnue'}).`
+                  }
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {allTxDates.min && allTxDates.max && (
+                  <button
+                    onClick={() => setDateRange(allTxDates.min, allTxDates.max)}
+                    className="px-3 py-1 bg-amber-500/30 hover:bg-amber-500/40 text-amber-100 border border-amber-500/50 rounded-lg font-semibold whitespace-nowrap transition cursor-pointer"
+                  >
+                    Afficher la période ({allTxDates.min} → {allTxDates.max})
+                  </button>
+                )}
                 <button
-                  onClick={() => setDateRange(allTxDates.min, allTxDates.max)}
-                  className="px-3 py-1 bg-amber-500/30 hover:bg-amber-500/40 text-amber-100 border border-amber-500/50 rounded-lg font-semibold whitespace-nowrap transition cursor-pointer"
+                  onClick={handleResetFilters}
+                  className="px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 rounded-lg font-semibold whitespace-nowrap transition cursor-pointer"
                 >
-                  Afficher la période ({allTxDates.min} → {allTxDates.max})
+                  Réinitialiser les filtres
                 </button>
-              )}
-              <button
-                onClick={handleResetFilters}
-                className="px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 rounded-lg font-semibold whitespace-nowrap transition cursor-pointer"
-              >
-                Réinitialiser les filtres
-              </button>
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between bg-slate-900/60 p-1.5 rounded-2xl border border-slate-800 backdrop-blur-md">
-        <div className="flex gap-2">
-          <button
-            onClick={() => setCurrentView('TRANSACTIONS')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              currentView === 'TRANSACTIONS'
-                ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm shadow-cyan-950/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
-            }`}
-            id="btn_view_transactions"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            {tText("Grand Livre & Écritures")}
-          </button>
-          <button
-            onClick={() => setCurrentView('FINANCIAL_STATEMENTS')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              currentView === 'FINANCIAL_STATEMENTS'
-                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm shadow-emerald-950/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
-            }`}
-            id="btn_view_financial_statements"
-          >
-            <TrendingUp className="w-3.5 h-3.5" />
-            {tText("États Financiers & Ratios (Bilan / P&L)")}
-          </button>
-          <button
-            onClick={() => setCurrentView('BANK_RECONCILIATION')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              currentView === 'BANK_RECONCILIATION'
-                ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm shadow-cyan-950/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
-            }`}
-            id="btn_view_bank_reconciliation"
-          >
-            <Building2 className="w-3.5 h-3.5" />
-            {tText("Rapprochement Bancaire")}
-          </button>
-          <button
-            onClick={() => setCurrentView('CASH_MANAGEMENT')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              currentView === 'CASH_MANAGEMENT'
-                ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40 shadow-sm shadow-amber-950/40 ring-1 ring-amber-500/20'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
-            }`}
-            id="btn_view_cash_management"
-            title={tText("Caisses & Coffres (également accessible via le menu latéral)")}
-          >
-            <Vault className="w-3.5 h-3.5 text-amber-400" />
-            <span>{tText("Caisses & Coffres (Cash Management)")}</span>
-          </button>
-          <button
-            onClick={() => setCurrentView('REPORT_CENTER')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
-              currentView === 'REPORT_CENTER'
-                ? 'bg-gradient-to-r from-cyan-500/20 to-teal-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm shadow-cyan-950/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
-            }`}
-            id="btn_view_report_center"
-          >
-            <FileText className="w-3.5 h-3.5 text-cyan-400" />
-            {tText("Centre des Rapports FINOPS")}
-          </button>
+        <div className="flex gap-2 flex-wrap">
+          {allowedViews.includes('TRANSACTIONS') && (
+            <button
+              onClick={() => setCurrentView('TRANSACTIONS')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                effectiveView === 'TRANSACTIONS'
+                  ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm shadow-cyan-950/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+              id="btn_view_transactions"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              {tText("Grand Livre & Écritures")}
+            </button>
+          )}
+          {allowedViews.includes('FINANCIAL_STATEMENTS') && (
+            <button
+              onClick={() => setCurrentView('FINANCIAL_STATEMENTS')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                effectiveView === 'FINANCIAL_STATEMENTS'
+                  ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm shadow-emerald-950/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+              id="btn_view_financial_statements"
+            >
+              <TrendingUp className="w-3.5 h-3.5" />
+              {tText("États Financiers & Ratios (Bilan / P&L)")}
+            </button>
+          )}
+          {allowedViews.includes('BANK_RECONCILIATION') && (
+            <button
+              onClick={() => setCurrentView('BANK_RECONCILIATION')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                effectiveView === 'BANK_RECONCILIATION'
+                  ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm shadow-cyan-950/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+              id="btn_view_bank_reconciliation"
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              {tText("Rapprochement Bancaire")}
+            </button>
+          )}
+          {allowedViews.includes('CASH_MANAGEMENT') && (
+            <button
+              onClick={() => setCurrentView('CASH_MANAGEMENT')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                effectiveView === 'CASH_MANAGEMENT'
+                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40 shadow-sm shadow-amber-950/40 ring-1 ring-amber-500/20'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+              id="btn_view_cash_management"
+              title={tText("Caisses & Coffres (également accessible via le menu latéral)")}
+            >
+              <Vault className="w-3.5 h-3.5 text-amber-400" />
+              <span>{tText("Caisses & Coffres (Cash Management)")}</span>
+            </button>
+          )}
+          {allowedViews.includes('REPORT_CENTER') && (
+            <button
+              onClick={() => setCurrentView('REPORT_CENTER')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                effectiveView === 'REPORT_CENTER'
+                  ? 'bg-gradient-to-r from-cyan-500/20 to-teal-500/20 text-cyan-400 border border-cyan-500/40 shadow-sm shadow-cyan-950/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+              }`}
+              id="btn_view_report_center"
+            >
+              <FileText className="w-3.5 h-3.5 text-cyan-400" />
+              {tText("Centre des Rapports FINOPS")}
+            </button>
+          )}
         </div>
       </div>
 
-      {currentView === 'REPORT_CENTER' ? (
+      {effectiveView === 'REPORT_CENTER' && hasReportViewAccess ? (
         <ReportCenterConsole
           businessId={current_business_id}
           businessName={currentBusiness?.name || "Entreprise FINOPS"}
@@ -1006,7 +1213,7 @@ export default function FinanceLedger({
           departments={departments}
           employees={employees.filter(e => e.business_id === current_business_id)}
         />
-      ) : currentView === 'CASH_MANAGEMENT' ? (
+      ) : effectiveView === 'CASH_MANAGEMENT' && hasCashViewAccess ? (
         <CashConsole
           businessId={current_business_id}
           branchId={resolvedCashBranchId}
@@ -1022,7 +1229,7 @@ export default function FinanceLedger({
           branches={branches.filter((b) => b.business_id === current_business_id)}
           departments={departments}
         />
-      ) : currentView === 'BANK_RECONCILIATION' ? (
+      ) : effectiveView === 'BANK_RECONCILIATION' && hasAccountingViewAccess ? (
         <BankReconciliationConsole
           businessId={current_business_id}
           ledgerTransactions={ledgerTransactions}
@@ -1030,7 +1237,7 @@ export default function FinanceLedger({
           currentRole={currentRole}
           branchId={currentBranchId}
         />
-      ) : currentView === 'FINANCIAL_STATEMENTS' ? (
+      ) : effectiveView === 'FINANCIAL_STATEMENTS' && hasAccountingViewAccess ? (
         <FinancialDashboard 
           transactions={filteredTransactions}
           allTransactions={ledgerTransactions}
@@ -1042,7 +1249,7 @@ export default function FinanceLedger({
           businessId={current_business_id}
           currency={currentBusiness?.currency || "HTG"}
         />
-      ) : (
+      ) : effectiveView === 'TRANSACTIONS' && hasAccountingViewAccess ? (
         <DoubleEntryTable 
           transactions={ledgerSummary.transactionsWithBalance}
           rawCount={ledgerTransactions.length}
@@ -1062,7 +1269,7 @@ export default function FinanceLedger({
           onToggleSelection={handleToggleSelection}
           onToggleSelectAll={handleToggleSelectAll}
         />
-      )}
+      ) : null}
     </div>
   );
 }
