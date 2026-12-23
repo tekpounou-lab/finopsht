@@ -80,20 +80,29 @@ describe("Gate 25B-1 — Unique Session Unit Tests (Simulated In-Memory)", () =>
     expect(tokensMatchTimingSafe(hash, null)).toBe(false);
   });
 
-  it("builds strict HttpOnly/SameSite=Lax/Path=/api cookies and ignores legacy X-Client-Session-Id/finops_sess", () => {
+  it("builds strict HttpOnly/Path=/api cookies (SameSite=None; Secure; Partitioned on HTTPS, SameSite=Lax on HTTP) and ignores legacy X-Client-Session-Id/finops_sess", () => {
     const secret = generateOpaqueCookieSecret();
     const header = buildSessionCookieHeader(secret, { secure: true, maxAgeSeconds: 1800 });
     expect(header).toContain(`${UNIQUE_SESSION_COOKIE_NAME}=`);
     expect(header).toContain("HttpOnly");
-    expect(header).toContain("SameSite=Lax");
+    expect(header).toContain("SameSite=None");
+    expect(header).toContain("Partitioned");
     expect(header).toContain("Path=/api");
     expect(header).toContain("Secure");
     expect(header).toContain("Max-Age=1800");
 
+    const httpHeader = buildSessionCookieHeader(secret, { secure: false, maxAgeSeconds: 1800 });
+    expect(httpHeader).toContain("HttpOnly");
+    expect(httpHeader).toContain("SameSite=Lax");
+    expect(httpHeader).not.toContain("Secure");
+    expect(httpHeader).not.toContain("Partitioned");
+
     const cleared = buildClearSessionCookieHeader({ secure: true });
     expect(cleared).toContain("Max-Age=0");
     expect(cleared).toContain("HttpOnly");
+    expect(cleared).toContain("SameSite=None");
     expect(cleared).toContain("Secure");
+    expect(cleared).toContain("Partitioned");
 
     const parsed = parseCookieHeader(`finops_sess=legacy123; ${UNIQUE_SESSION_COOKIE_NAME}=${secret}`);
     expect(parsed.finops_sess).toBe("legacy123");

@@ -222,7 +222,11 @@ export function readUniqueSessionCookie(req: Pick<Request, "headers">): string |
 }
 
 export function shouldUseSecureCookie(req?: Pick<Request, "secure" | "headers">): boolean {
-  if (process.env.NODE_ENV === "production" || process.env.VERCEL === "1") {
+  if (
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL === "1" ||
+    Boolean(process.env.K_SERVICE)
+  ) {
     return true;
   }
   if (!req) return false;
@@ -243,11 +247,11 @@ export function buildSessionCookieHeader(
     `${UNIQUE_SESSION_COOKIE_NAME}=${encodeURIComponent(cookieSecret)}`,
     "Path=/api",
     "HttpOnly",
-    "SameSite=Lax",
+    options?.secure ? "SameSite=None" : "SameSite=Lax",
     `Max-Age=${maxAge}`
   ];
   if (options?.secure) {
-    attrs.push("Secure");
+    attrs.push("Secure", "Partitioned");
   }
   return attrs.join("; ");
 }
@@ -257,11 +261,11 @@ export function buildClearSessionCookieHeader(options?: { secure?: boolean }): s
     `${UNIQUE_SESSION_COOKIE_NAME}=`,
     "Path=/api",
     "HttpOnly",
-    "SameSite=Lax",
+    options?.secure ? "SameSite=None" : "SameSite=Lax",
     "Max-Age=0"
   ];
   if (options?.secure) {
-    attrs.push("Secure");
+    attrs.push("Secure", "Partitioned");
   }
   return attrs.join("; ");
 }

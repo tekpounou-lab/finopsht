@@ -106,11 +106,11 @@ export function buildKioskCookieHeader(
     `${KIOSK_COOKIE_NAME}=${encodeURIComponent(rawSecret)}`,
     "Path=/api",
     "HttpOnly",
-    "SameSite=Lax",
+    options?.secure ? "SameSite=None" : "SameSite=Lax",
     `Max-Age=${maxAge}`
   ];
   if (options?.secure) {
-    attrs.push("Secure");
+    attrs.push("Secure", "Partitioned");
   }
   return attrs.join("; ");
 }
