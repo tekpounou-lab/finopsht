@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useMemo, useCallback } from "react";
 import { signOut } from "firebase/auth";
+import { toast } from "sonner";
 import { auth } from "../lib/firebase";
 import { Role, Employee } from "../types";
 import { useIdentity } from "../modules/identity/IdentityContext";
@@ -261,8 +262,18 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
 
   const logout = useCallback(async () => {
     console.log("[Auth] User initiated logout");
+    const activeUser = auth.currentUser;
     // 1. Best-effort server session release BEFORE Firebase signOut (timeout-bounded if offline)
-    await UniqueSessionClient.release(auth.currentUser);
+    const releaseResult = await UniqueSessionClient.release(activeUser);
+    if (activeUser?.uid && !releaseResult.ok) {
+      console.warn(
+        `[Auth] Server session release did not succeed (${releaseResult.code || "UNKNOWN"}).`
+      );
+      toast.warning(
+        releaseResult.message ||
+          "Déconnexion locale effectuée, mais la session serveur n'a pas pu être libérée. Elle expirera automatiquement."
+      );
+    }
     lastClaimedUidRef.current = null;
     lastRegisteredDeviceUidRef.current = null;
     TrustedDeviceClient.resetLocalState();

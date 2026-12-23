@@ -171,6 +171,16 @@ export function tokensMatchTimingSafe(storedHash: unknown, presentedSecret: unkn
   return crypto.timingSafeEqual(a, b);
 }
 
+export function anyTokenMatchesTimingSafe(
+  storedHash: unknown,
+  presented: unknown
+): boolean {
+  if (Array.isArray(presented)) {
+    return presented.some((item) => tokensMatchTimingSafe(storedHash, item));
+  }
+  return tokensMatchTimingSafe(storedHash, presented);
+}
+
 export function sanitizeProvisionalDeviceId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -208,6 +218,36 @@ export function parseCookieHeader(cookieHeader: unknown): Record<string, string>
     }
   }
   return result;
+}
+
+/**
+ * Extracts ALL candidate FTDS session cookies named `finops_auth_sid` from `req.headers.cookie`.
+ * Prevents a stale legacy (unpartitioned) cookie from shadowing a newer CHIPS (`Partitioned`)
+ * cookie during rollout transitions. Strictly ignores `X-Client-Session-Id`, `finops_sess`, etc.
+ */
+export function readUniqueSessionCookies(req: Pick<Request, "headers">): string[] {
+  const cookieHeader = req.headers?.cookie;
+  if (typeof cookieHeader !== "string" || !cookieHeader.trim()) return [];
+  const seen = new Set<string>();
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key !== UNIQUE_SESSION_COOKIE_NAME) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    let decoded = rawVal;
+    try {
+      decoded = decodeURIComponent(rawVal);
+    } catch {
+      decoded = rawVal;
+    }
+    const clean = decoded.trim();
+    if (clean && clean.startsWith("ftds_")) {
+      seen.add(clean);
+    }
+  }
+  return Array.from(seen);
 }
 
 /**
@@ -268,6 +308,26 @@ export function buildClearSessionCookieHeader(options?: { secure?: boolean }): s
     attrs.push("Secure", "Partitioned");
   }
   return attrs.join("; ");
+}
+
+/**
+ * Returns Set-Cookie clearing headers for both current CHIPS (`Partitioned`) and legacy
+ * unpartitioned (`SameSite=Lax; Secure`) cookies on HTTPS so stale duplicates cannot linger.
+ */
+export function buildAllClearSessionCookieHeaders(options?: { secure?: boolean }): string[] {
+  const primary = buildClearSessionCookieHeader(options);
+  if (!options?.secure) {
+    return [primary];
+  }
+  const legacyUnpartitioned = [
+    `${UNIQUE_SESSION_COOKIE_NAME}=`,
+    "Path=/api",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=0",
+    "Secure"
+  ].join("; ");
+  return [primary, legacyUnpartitioned];
 }
 
 function toSummary(doc: AuthSessionDocument): UniqueSessionSummary {
@@ -499,7 +559,7 @@ export class UniqueSessionService {
    */
   static async releaseSession(
     actor: UniqueSessionActor,
-    presentedCookieSecret: string | null,
+    presentedCookieSecret: string | string[] | null,
     options?: {
       db?: FirebaseFirestore.Firestore;
       nowMs?: number;
@@ -562,7 +622,7 @@ export class UniqueSessionService {
           };
         }
 
-        if (!tokensMatchTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
+        if (!anyTokenMatchesTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
           return {
             ok: false,
             httpStatus: 409,

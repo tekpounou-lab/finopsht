@@ -6,9 +6,10 @@ import {
 import {
   UniqueSessionService,
   UniqueSessionStoreError,
-  buildClearSessionCookieHeader,
+  buildAllClearSessionCookieHeaders,
   buildSessionCookieHeader,
   readUniqueSessionCookie,
+  readUniqueSessionCookies,
   shouldUseSecureCookie
 } from "../domains/security/UniqueSessionService";
 
@@ -88,8 +89,11 @@ uniqueSessionRouter.post("/release", authenticateIdentityOnly, async (req: Authe
   }
 
   try {
-    const cookieSecret = readUniqueSessionCookie(req);
-    const result = await UniqueSessionService.releaseSession(req.user, cookieSecret);
+    const candidateCookies = readUniqueSessionCookies(req);
+    const result = await UniqueSessionService.releaseSession(
+      req.user,
+      candidateCookies.length > 0 ? candidateCookies : null
+    );
 
     if (!result.ok) {
       const failure = result as Extract<typeof result, { ok: false }>;
@@ -101,12 +105,11 @@ uniqueSessionRouter.post("/release", authenticateIdentityOnly, async (req: Authe
     }
 
     if (result.clearCookie) {
-      res.append(
-        "Set-Cookie",
-        buildClearSessionCookieHeader({
-          secure: shouldUseSecureCookie(req)
-        })
-      );
+      for (const header of buildAllClearSessionCookieHeaders({
+        secure: shouldUseSecureCookie(req)
+      })) {
+        res.append("Set-Cookie", header);
+      }
     }
 
     return res.status(result.httpStatus).json({

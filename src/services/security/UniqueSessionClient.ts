@@ -28,6 +28,15 @@ export interface UniqueSessionClientResult {
   expiresAt?: string;
 }
 
+export interface UniqueSessionReleaseResult {
+  ok: boolean;
+  released: boolean;
+  status?: string;
+  httpStatus?: number;
+  code?: string;
+  message?: string;
+}
+
 const PROVISIONAL_DEVICE_LABEL_KEY = "finops_ftds_device_label_v1";
 const HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000; // 5 min bounded heartbeat
 const RELEASE_TIMEOUT_MS = 4000;
@@ -160,7 +169,10 @@ class UniqueSessionClientImpl {
     return promise;
   }
 
-  public async release(user: FirebaseUser | null): Promise<{ released: boolean }> {
+  public async release(
+    user: FirebaseUser | null,
+    options?: { force?: boolean }
+  ): Promise<UniqueSessionReleaseResult> {
     this.stopHeartbeat();
     const targetUid = user?.uid || null;
     if (targetUid && this.claimedUid === targetUid) {
@@ -170,8 +182,12 @@ class UniqueSessionClientImpl {
     }
     this.inFlightClaim = null;
 
-    if (!user?.uid || isAutomatedTestEnv()) {
-      return { released: false };
+    if (!user?.uid) {
+      return { ok: true, released: false, status: "NO_USER" };
+    }
+
+    if (isAutomatedTestEnv() && !options?.force) {
+      return { ok: false, released: false, code: "TEST_ENV_SKIPPED" };
     }
 
     const controller = new AbortController();
@@ -191,13 +207,60 @@ class UniqueSessionClientImpl {
         body: "{}",
         signal: controller.signal
       });
+
+      const rotatedCsrf = response.headers.get("x-csrf-token");
+      if (rotatedCsrf) CSRFService.setCsrfToken(rotatedCsrf);
+
       const payload: any = await response.json().catch(() => null);
-      return { released: Boolean(response.ok && payload?.released) };
-    } catch {
+
+      if (!response.ok) {
+        const code = payload?.code || payload?.error || `HTTP_${response.status}`;
+        const message =
+          payload?.message ||
+          "La session serveur n'a pas pu être libérée lors de la déconnexion.";
+        console.warn(`[UniqueSessionClient] Release failed: HTTP ${response.status} (${code}).`);
+        return {
+          ok: false,
+          released: false,
+          httpStatus: response.status,
+          code,
+          message
+        };
+      }
+
+      if (!payload || typeof payload.released !== "boolean") {
+        console.warn(
+          `[UniqueSessionClient] Release returned an invalid payload (HTTP ${response.status}).`
+        );
+        return {
+          ok: false,
+          released: false,
+          httpStatus: response.status,
+          code: "INVALID_RELEASE_RESPONSE",
+          message: "Réponse invalide du serveur lors de la libération de session."
+        };
+      }
+
+      return {
+        ok: true,
+        released: payload.released,
+        status: payload.status,
+        httpStatus: response.status
+      };
+    } catch (err: any) {
       // Offline / network failure during logout must never trap the user signed in.
-      // Server-side idle expiry recovers the abandoned session automatically.
-      console.warn("[UniqueSessionClient] Best-effort release skipped (network unavailable).");
-      return { released: false };
+      // Never pretend the server session was released when the request failed.
+      const isAbort = err?.name === "AbortError";
+      const code = isAbort ? "RELEASE_TIMEOUT" : "NETWORK_UNAVAILABLE";
+      console.warn(`[UniqueSessionClient] Best-effort release failed (${code}).`);
+      return {
+        ok: false,
+        released: false,
+        code,
+        message: isAbort
+          ? "Délai dépassé lors de la libération de la session serveur."
+          : "Connexion au serveur impossible pour libérer la session active."
+      };
     } finally {
       clearTimeout(timer);
     }

@@ -6,6 +6,7 @@ import { useI18n } from '../i18n';
 import { auth } from '../lib/firebase';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
+import { UniqueSessionClient } from '../services/security/UniqueSessionClient';
 import { clearPendingInviteReturn } from '../utils/invitationRedirect';
 
 type TokenLookupState =
@@ -321,8 +322,18 @@ export default function AcceptInvitation() {
 
   const handleLogout = async () => {
     clearPendingInviteReturn();
+    const activeUser = auth.currentUser;
+    const releaseResult = await UniqueSessionClient.release(activeUser);
+    if (activeUser?.uid && !releaseResult.ok) {
+      toast.warning(
+        releaseResult.message ||
+          (language === 'fr'
+            ? "Déconnexion locale effectuée, mais la session serveur n'a pas pu être libérée."
+            : 'Signed out locally, but the server session could not be released.')
+      );
+    }
     await auth.signOut();
-    navigate("/login");
+    navigate('/login');
   };
 
   const handleBack = () => {
