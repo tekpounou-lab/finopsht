@@ -770,6 +770,54 @@ export function evaluateAttendanceRecordForDisplay(
     };
   }
 
+  const isAutoClosed =
+    String(record?.status || "").trim().toUpperCase() === "AUTO_CLOSED" ||
+    String(record?.checkOutSource || "").trim().toUpperCase() === "AUTOMATIC" ||
+    record?.autoCheckout === true;
+
+  // AUTO_CLOSED retains calculated effective hours for payroll transparency while flagged for review
+  if (isAutoClosed) {
+    const grossHours =
+      typeof record?.grossHours === "number" && Number.isFinite(record.grossHours)
+        ? roundHours(record.grossHours)
+        : null;
+    const actualHours = roundHours(rawActual);
+    const paidHours =
+      typeof record?.paidHours === "number" && Number.isFinite(record.paidHours)
+        ? roundHours(record.paidHours)
+        : actualHours;
+    return {
+      effectiveStatus: "FLAGGED",
+      plannedHours,
+      actualHours,
+      paidHours,
+      grossHours,
+      breakMinutes,
+      lateMinutes,
+      overtimeMinutes:
+        typeof record?.overtimeMinutes === "number" && Number.isFinite(record.overtimeMinutes)
+          ? Math.max(0, Math.round(record.overtimeMinutes))
+          : 0,
+      earlyDepartureMinutes,
+      variance:
+        typeof record?.variance === "number" && Number.isFinite(record.variance)
+          ? roundHours(record.variance)
+          : plannedHours !== null
+            ? roundHours(actualHours - plannedHours)
+            : null,
+      isInProgress: false,
+      isIncomplete: true,
+      isOvernightShift,
+      isFlagged: true,
+      isAnomaly: true,
+      canJustify: true,
+      countsAsWorkedDay: true,
+      countsAsUnjustifiedAbsence: false,
+      countsAsExcusedAbsence: false,
+      displayDuration: formatMinutesAsDurationLabel(Math.round(actualHours * 60))
+    };
+  }
+
   // FLAGGED (auto-flagged stale session or excessive duration)
   if (rawStatus === "FLAGGED" || record?.autoFlagged === true) {
     return {

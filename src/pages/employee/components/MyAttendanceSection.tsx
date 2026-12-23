@@ -575,7 +575,16 @@ export const MyAttendanceSection: React.FC<MyAttendanceSectionProps> = ({
     }
 
     return rows.map(({ record, eval: ev, justification }) => {
-      const statusMeta = STATUS_META[ev.effectiveStatus] || STATUS_META.NORMAL;
+      const isAutoClosed =
+        String(record.status || "").toUpperCase() === "AUTO_CLOSED" ||
+        String((record as any).checkOutSource || "").toUpperCase() === "AUTOMATIC" ||
+        (record as any).autoCheckout === true;
+      const statusMeta = isAutoClosed
+        ? {
+            label: "Sortie automatique",
+            badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/35"
+          }
+        : STATUS_META[ev.effectiveStatus] || STATUS_META.NORMAL;
       const scheduleLabel =
         record.scheduledStartTime && record.scheduledEndTime
           ? `${formatTimeShort(record.scheduledStartTime)} – ${formatTimeShort(record.scheduledEndTime)}`
@@ -1095,7 +1104,16 @@ export const MyAttendanceSection: React.FC<MyAttendanceSectionProps> = ({
               </p>
             ) : (
               paginatedRows.map(({ record, eval: ev, justification }) => {
-                const statusMeta = STATUS_META[ev.effectiveStatus] || STATUS_META.NORMAL;
+                const isAutoClosed =
+        String(record.status || "").toUpperCase() === "AUTO_CLOSED" ||
+        String((record as any).checkOutSource || "").toUpperCase() === "AUTOMATIC" ||
+        (record as any).autoCheckout === true;
+      const statusMeta = isAutoClosed
+        ? {
+            label: "Sortie automatique",
+            badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/35"
+          }
+        : STATUS_META[ev.effectiveStatus] || STATUS_META.NORMAL;
                 return (
                   <div
                     key={record.id}
@@ -1384,6 +1402,34 @@ export const MyAttendanceSection: React.FC<MyAttendanceSectionProps> = ({
                       </span>
                     </div>
                   </div>
+
+                  {/* Auto-checkout transparency notice */}
+                  {(String(detailRecord.record.status || "").toUpperCase() === "AUTO_CLOSED" ||
+                    String((detailRecord.record as any).checkOutSource || "").toUpperCase() === "AUTOMATIC" ||
+                    (detailRecord.record as any).autoCheckout === true) && (
+                    <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-1.5">
+                      <span className="text-[10px] text-amber-300 uppercase font-bold block">
+                        Sortie automatique — Check-out oublié
+                      </span>
+                      <p className="text-slate-200 font-sans text-xs">
+                        Votre départ n'a pas été pointé. Une sortie automatique a été enregistrée à{" "}
+                        <span className="font-mono font-bold text-amber-200">
+                          {detailRecord.record.checkOutDate ? `${formatDateOnlyFR(detailRecord.record.checkOutDate)} ` : ""}
+                          {detailRecord.record.checkOut || "—"}
+                        </span>
+                        .
+                      </p>
+                      <p className="text-[11px] text-amber-200/80 font-sans">
+                        Règle appliquée :{" "}
+                        {(detailRecord.record as any).autoCheckoutRule === "EMPLOYEE_SCHEDULE"
+                          ? "Planning de l'employé"
+                          : "Règle par défaut (check-in + 8 heures)"}
+                        {(detailRecord.record as any).autoClosedExecutedAt
+                          ? ` · Traité le ${new Date((detailRecord.record as any).autoClosedExecutedAt).toLocaleString("fr-FR")}`
+                          : ""}
+                      </p>
+                    </div>
+                  )}
 
                   {/* Override or Flag reason */}
                   {(detailRecord.record.overrideReason || detailRecord.record.flaggedReason) && (
