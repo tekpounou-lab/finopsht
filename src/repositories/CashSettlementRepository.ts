@@ -8,12 +8,25 @@ import {
 import { CashSettlement } from "../types/cash-basis";
 
 export class CashSettlementRepository {
-  static async getByBusiness(businessId: string): Promise<CashSettlement[]> {
+  static async getByBusiness(
+    businessId: string,
+    options?: { branchId?: string; branchIds?: string[] }
+  ): Promise<CashSettlement[]> {
     if (!db || !businessId) {
       return [];
     }
     try {
-      const q = query(collection(db, "cash_settlements"), where("business_id", "==", businessId));
+      const cleanBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+      const multi = Array.isArray(options?.branchIds)
+        ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
+        : [];
+      const q = cleanBranch
+        ? query(collection(db, "cash_settlements"), where("business_id", "==", businessId), where("branch_id", "==", cleanBranch))
+        : multi.length === 1
+        ? query(collection(db, "cash_settlements"), where("business_id", "==", businessId), where("branch_id", "==", multi[0]))
+        : multi.length > 1
+        ? query(collection(db, "cash_settlements"), where("business_id", "==", businessId), where("branch_id", "in", multi))
+        : query(collection(db, "cash_settlements"), where("business_id", "==", businessId));
       const snap = await getDocs(q);
       if (snap.empty) {
         return [];

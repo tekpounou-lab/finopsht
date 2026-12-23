@@ -17,7 +17,6 @@ const GLOBAL_LEDGER_LISTENER_ROLES = new Set([
   "OWNER",
   "OWNER_ADMIN",
   "ADMIN",
-  "MANAGER",
   "ACCOUNTANT",
   "AUDITOR",
 ]);

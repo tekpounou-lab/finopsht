@@ -15,13 +15,29 @@ import { CustomerTransfer } from "../types/cashManagement";
 export class CustomerTransferRepository {
   private static COLLECTION = "customer_transfers";
 
-  static async getByReference(business_id: string, reference: string): Promise<CustomerTransfer | null> {
+  static async getByReference(
+    business_id: string,
+    reference: string,
+    options?: { branchId?: string; branchIds?: string[] }
+  ): Promise<CustomerTransfer | null> {
     if (!db || !business_id || !reference) return null;
     try {
+      const cleanBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+      const multi = Array.isArray(options?.branchIds)
+        ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
+        : [];
+      const branchConstraints = cleanBranch
+        ? [where("branch_id", "==", cleanBranch)]
+        : multi.length === 1
+        ? [where("branch_id", "==", multi[0])]
+        : multi.length > 1
+        ? [where("branch_id", "in", multi)]
+        : [];
       const q = query(
         collection(db, this.COLLECTION),
         where("business_id", "==", business_id),
         where("reference", "==", reference.trim().toUpperCase()),
+        ...branchConstraints,
         limit(1)
       );
       const snap = await getDocs(q);
@@ -58,12 +74,28 @@ export class CustomerTransferRepository {
     }
   }
 
-  static async getRecent(business_id: string, count: number = 20): Promise<CustomerTransfer[]> {
+  static async getRecent(
+    business_id: string,
+    count: number = 20,
+    options?: { branchId?: string; branchIds?: string[] }
+  ): Promise<CustomerTransfer[]> {
     if (!db || !business_id) return [];
     try {
+      const cleanBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+      const multi = Array.isArray(options?.branchIds)
+        ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
+        : [];
+      const branchConstraints = cleanBranch
+        ? [where("branch_id", "==", cleanBranch)]
+        : multi.length === 1
+        ? [where("branch_id", "==", multi[0])]
+        : multi.length > 1
+        ? [where("branch_id", "in", multi)]
+        : [];
       const q = query(
         collection(db, this.COLLECTION),
         where("business_id", "==", business_id),
+        ...branchConstraints,
         orderBy("created_at", "desc"),
         limit(count)
       );

@@ -5,6 +5,7 @@ import {
   CurrencyCode,
   DenominationBreakdown,
   InternalTransfer,
+  InternalTransferLifecycleEvent,
   CustomerTransfer,
   TellerTransaction
 } from "../../../types/cashManagement";
@@ -54,6 +55,7 @@ export interface CloseSessionParams {
   authenticatedUid?: string;
   notes?: string;
   remitToSafeId?: string;
+  remitAmountCents?: number;
   idempotencyKey?: string;
 }
 
@@ -295,6 +297,7 @@ export function evaluateTillClosure(args: {
   customerTransfers: CustomerTransfer[];
   existingVarianceGlExists: boolean;
   existingVarianceOutboxExists?: boolean;
+  existingRemittanceTransferExists?: boolean;
   availableAccountCodes?: Set<string>;
   remitSafe?: BranchSafe | null;
   now: string;
@@ -303,6 +306,7 @@ export function evaluateTillClosure(args: {
   closedTill: CashTill;
   varianceLedgerTx?: LedgerTransaction;
   varianceOutboxEvent?: RuntimeEvent;
+  remittanceTransfer?: InternalTransfer;
   expectedClosingCents: number;
   discrepancyCents: number;
   varianceType: "ZERO" | "OVERAGE" | "SHORTAGE";
@@ -749,13 +753,32 @@ export function evaluateTillClosure(args: {
     );
   }
 
-  // Deterministic safe validation when an explicit safe remittance target is attached to closure
-  if (params.remitToSafeId && params.remitToSafeId.trim()) {
+  // Deterministic safe validation & atomic TTS remittance transfer creation (Gate TILL-02B / P0-2)
+  let remittanceTransfer: InternalTransfer | undefined;
+  let validatedRemitSafeId: string | undefined;
+  let validatedRemitAmountCents: number | undefined;
+  const rawRemitSafeId = params.remitToSafeId;
+  if (rawRemitSafeId !== undefined && rawRemitSafeId !== null && typeof rawRemitSafeId !== "string") {
+    throw new FinopsException(
+      "INVALID_REMITTANCE_SAFE_ID",
+      "L'identifiant du coffre de remise (remitToSafeId) doit être une chaîne valide."
+    );
+  }
+  const cleanRemitSafeId = typeof rawRemitSafeId === "string" ? rawRemitSafeId.trim() : "";
+
+  if (!cleanRemitSafeId && params.remitAmountCents !== undefined) {
+    throw new FinopsException(
+      "INVALID_REMITTANCE_AMOUNT",
+      "Un montant de remise ne peut pas être spécifié sans coffre destination (remitToSafeId)."
+    );
+  }
+
+  if (cleanRemitSafeId) {
     const remitSafe = args.remitSafe;
     if (!remitSafe) {
       throw new FinopsException(
         "REMITTANCE_SAFE_NOT_FOUND",
-        `Coffre destination de remise [${params.remitToSafeId}] introuvable.`
+        `Coffre destination de remise [${cleanRemitSafeId}] introuvable.`
       );
     }
     if (remitSafe.business_id !== sessionBizId) {
@@ -781,6 +804,133 @@ export function evaluateTillClosure(args: {
         "SAFE_NOT_ACTIVE",
         `Le coffre de remise [${remitSafe.id}] est inactif (statut : ${remitSafe.status}).`
       );
+    }
+
+    const remitAmountCents =
+      params.remitAmountCents === undefined ? actualClosingCents : params.remitAmountCents;
+    if (
+      typeof remitAmountCents !== "number" ||
+      !Number.isSafeInteger(remitAmountCents) ||
+      remitAmountCents < 0 ||
+      remitAmountCents > MAX_CLOSING_AMOUNT_CENTS
+    ) {
+      throw new FinopsException(
+        "INVALID_REMITTANCE_AMOUNT",
+        "Le montant de remise au coffre doit être un entier positif ou nul en centimes."
+      );
+    }
+    if (remitAmountCents > actualClosingCents) {
+      throw new FinopsException(
+        "INSUFFICIENT_AVAILABLE_BALANCE",
+        `Le montant de remise au coffre (${remitAmountCents} ¢) dépasse le solde physique compté disponible (${actualClosingCents} ¢).`
+      );
+    }
+
+    validatedRemitSafeId = remitSafe.id;
+    validatedRemitAmountCents = remitAmountCents;
+
+    if (remitAmountCents > 0) {
+      if (args.existingRemittanceTransferExists) {
+        throw new FinopsException(
+          "DUPLICATE_REMITTANCE_TRANSFER",
+          `Un transfert de remise au coffre existe déjà pour la session [${sessionId}].`
+        );
+      }
+
+      const resolvedSafeAccount = CashAccountMapping.resolveSafeAccount(till.currency);
+      const safeAccountCode =
+        remitSafe.linked_account_code && remitSafe.linked_account_code.trim()
+          ? remitSafe.linked_account_code.trim()
+          : resolvedSafeAccount.accountCode;
+      const safeAccountName =
+        remitSafe.linked_account_name && remitSafe.linked_account_name.trim()
+          ? remitSafe.linked_account_name.trim()
+          : resolvedSafeAccount.accountName;
+      const resolvedTransferBranchId = (
+        till.branch_id ||
+        currentSession.branch_id ||
+        remitSafe.branch_id ||
+        ""
+      ).trim();
+      if (!resolvedTransferBranchId) {
+        throw new FinopsException(
+          "MISSING_BRANCH_SCOPE",
+          "L'identifiant de succursale (branch_id) est obligatoire pour créer la remise au coffre."
+        );
+      }
+      const resolvedSourceBranchId = (till.branch_id || resolvedTransferBranchId).trim();
+      const resolvedDestinationBranchId = (remitSafe.branch_id || resolvedTransferBranchId).trim();
+      if (resolvedSourceBranchId !== resolvedDestinationBranchId) {
+        throw new FinopsException(
+          "BRANCH_ISOLATION_VIOLATION",
+          `Le coffre de remise [${remitSafe.id}] appartient à une autre succursale (${resolvedDestinationBranchId} != ${resolvedSourceBranchId}).`
+        );
+      }
+
+      const transferId = `trf_remit_${sessionId}`;
+      const refSuffix = sessionId.replace(/[^A-Za-z0-9]/g, "").slice(-12).toUpperCase() || "CLOSURE";
+      const transferReference = `TRF-REMIT-${refSuffix}`;
+      const initiatorRole = normalizeRole(params.operatorRole) || "TELLER";
+
+      const lifecycleHistory: InternalTransferLifecycleEvent[] = [
+        {
+          from_status: "NONE",
+          to_status: "DRAFT",
+          event_type: "TRANSFER_CREATED",
+          actor_id: operatorId.trim(),
+          actor_name: operatorName.trim(),
+          actor_role: initiatorRole,
+          timestamp: now,
+          reference: transferReference
+        },
+        {
+          from_status: "DRAFT",
+          to_status: "PENDING_RECEIPT",
+          event_type: "TRANSFER_SUBMITTED",
+          actor_id: operatorId.trim(),
+          actor_name: operatorName.trim(),
+          actor_role: initiatorRole,
+          timestamp: now,
+          reason: `Remise de clôture session ${sessionId}`,
+          reference: transferReference
+        }
+      ];
+
+      remittanceTransfer = {
+        id: transferId,
+        reference: transferReference,
+        business_id: till.business_id,
+        branch_id: resolvedTransferBranchId,
+        source_branch_id: resolvedSourceBranchId,
+        destination_branch_id: resolvedDestinationBranchId,
+        source_type: "TILL",
+        source_id: till.id,
+        source_name: till.name,
+        destination_type: "SAFE",
+        destination_id: remitSafe.id,
+        destination_name: remitSafe.name,
+        amount_cents: remitAmountCents,
+        currency: till.currency,
+        status: "PENDING_RECEIPT",
+        workflow_mode: "DESTINATION_ACCEPTANCE",
+        receipt_status: "PENDING_RECEIPT",
+        closure_session_id: sessionId,
+        funding_category: "TILL_RELIEF",
+        destination_owner_id: remitSafe.manager_id || null,
+        destination_owner_name: remitSafe.manager_name || null,
+        source_reserved_cents: remitAmountCents,
+        reservation_status: "RESERVED",
+        initiator_id: operatorId.trim(),
+        initiator_name: operatorName.trim(),
+        initiator_role: initiatorRole,
+        description: `Remise au coffre à la clôture de la session ${sessionId} (${till.name} -> ${remitSafe.name})`,
+        created_at: now,
+        lifecycle_history: lifecycleHistory,
+        debit_account_code: safeAccountCode,
+        debit_account_name: safeAccountName,
+        credit_account_code: tillAccount.accountCode,
+        credit_account_name: till.linked_account_name || tillAccount.accountName
+      };
     }
   }
 
@@ -921,7 +1071,16 @@ export function evaluateTillClosure(args: {
     variance_account_code: varianceAccountCode,
     variance_tolerance_cents: toleranceEval.toleranceCents,
     exceeds_tolerance: toleranceEval.exceedsTolerance,
-    ...(params.remitToSafeId ? { remitted_safe_id: params.remitToSafeId.trim() } : {}),
+    ...(validatedRemitSafeId ? { remitted_safe_id: validatedRemitSafeId } : {}),
+    ...(remittanceTransfer
+      ? {
+          remittance_transfer_id: remittanceTransfer.id,
+          remittance_amount_cents: remittanceTransfer.amount_cents,
+          remittance_status: "PENDING_RECEIPT"
+        }
+      : validatedRemitAmountCents === 0
+      ? { remittance_amount_cents: 0 }
+      : {}),
     denomination_breakdown: denominationBreakdown,
     status: finalSessionStatus,
     notes: notes?.trim()
@@ -943,6 +1102,7 @@ export function evaluateTillClosure(args: {
     closedTill,
     varianceLedgerTx,
     varianceOutboxEvent,
+    remittanceTransfer,
     expectedClosingCents,
     discrepancyCents,
     varianceType,

@@ -298,8 +298,9 @@ export class ServerInternalTransferEngine {
       // Read Source & Destination Entities
       let sourceName = "Source Inconnue";
       let destName = "Destination Inconnue";
-      let sourceBranchId = effectiveBranchId;
-      let destBranchId = effectiveBranchId;
+      // Server-authoritative branch IDs resolved strictly from validated DB containers (never trusted blindly from client payload)
+      let sourceBranchId = "";
+      let destBranchId = "";
       let destinationOwnerId: string | null = null;
       let destinationOwnerName: string | null = null;
 
@@ -517,7 +518,10 @@ export class ServerInternalTransferEngine {
         destName = "Compte Bancaire Commercial";
       }
 
-      const resolvedTransferBranchId = sourceBranchId || destBranchId || effectiveBranchId;
+      const resolvedSourceBranchId = (sourceBranchId || destBranchId || effectiveBranchId).trim();
+      const resolvedDestinationBranchId = (destBranchId || sourceBranchId || effectiveBranchId).trim();
+      // Backward-compatibility primary branch_id: source branch first, then destination branch (for external BANK/EQUITY_INJECTION sources).
+      const resolvedTransferBranchId = resolvedSourceBranchId || resolvedDestinationBranchId;
       if (!resolvedTransferBranchId) {
         throw new FinopsException(
           "MISSING_BRANCH_SCOPE",
@@ -584,6 +588,8 @@ export class ServerInternalTransferEngine {
         reference: transferReference,
         business_id: businessId,
         branch_id: resolvedTransferBranchId,
+        source_branch_id: resolvedSourceBranchId,
+        destination_branch_id: resolvedDestinationBranchId,
         source_type: sourceType,
         source_id: sourceId,
         source_name: sourceName,
@@ -2426,6 +2432,8 @@ export class ServerInternalTransferEngine {
       let destSessionRef: FirebaseFirestore.DocumentReference | null = null;
       let sourceSessionData: TillSession | null = null;
       let destSessionData: TillSession | null = null;
+      let closureSessionRef: FirebaseFirestore.DocumentReference | null = null;
+      let closureSessionData: TillSession | null = null;
 
       if (sourceTillData?.active_session_id) {
         sourceSessionRef = firestore.collection("till_sessions").doc(sourceTillData.active_session_id);
@@ -2438,12 +2446,28 @@ export class ServerInternalTransferEngine {
         if (dSnap.exists) destSessionData = dSnap.data() as TillSession;
       }
 
+      const isClosureRemittance =
+        transfer.source_type === "TILL" &&
+        transfer.destination_type === "SAFE" &&
+        Boolean(transfer.closure_session_id && String(transfer.closure_session_id).trim());
+      if (isClosureRemittance && transfer.closure_session_id) {
+        closureSessionRef = firestore.collection("till_sessions").doc(String(transfer.closure_session_id).trim());
+        const cSnap = await transaction.get(closureSessionRef);
+        if (cSnap.exists) {
+          closureSessionData = cSnap.data() as TillSession;
+        }
+      }
+
       // Validate container states & currency integrity
       if (sourceTillData) {
         if (sourceTillData.currency !== transfer.currency) {
           throw new FinopsException("CURRENCY_MISMATCH", `Incohérence de devise sur la caisse source (${sourceTillData.currency} != ${transfer.currency}).`);
         }
-        if (sourceTillData.status !== "OPEN" || (sourceTillData.active_session_id && sourceSessionData && sourceSessionData.status !== "ACTIVE")) {
+        if (isClosureRemittance) {
+          if (sourceTillData.status === "LOCKED") {
+            throw new FinopsException("SESSION_NOT_ACTIVE", `La caisse source [${sourceTillData.name}] est verrouillée.`);
+          }
+        } else if (sourceTillData.status !== "OPEN" || (sourceTillData.active_session_id && sourceSessionData && sourceSessionData.status !== "ACTIVE")) {
           throw new FinopsException("SESSION_NOT_ACTIVE", `La caisse source [${sourceTillData.name}] doit être ouverte avec une session active.`);
         }
       }
@@ -2696,6 +2720,13 @@ export class ServerInternalTransferEngine {
       const signature = computeServerHMACSignature(logPayload);
 
       transaction.set(transferRef, updatedTransfer, { merge: true });
+      if (closureSessionRef && closureSessionData && closureSessionData.business_id === businessId) {
+        transaction.set(
+          closureSessionRef,
+          { remittance_status: "ACCEPTED", updated_at: now },
+          { merge: true }
+        );
+      }
       transaction.set(firestore.collection("ledger_transactions").doc(glTxId), ledgerTx);
       transaction.set(firestore.collection("forensic_logs").doc(logId), {
         ...logPayload,
@@ -2840,6 +2871,16 @@ export class ServerInternalTransferEngine {
         }
       }
 
+      let closureSessionRef: FirebaseFirestore.DocumentReference | null = null;
+      let closureSessionData: TillSession | null = null;
+      if (transfer.closure_session_id && String(transfer.closure_session_id).trim()) {
+        closureSessionRef = firestore.collection("till_sessions").doc(String(transfer.closure_session_id).trim());
+        const cSnap = await transaction.get(closureSessionRef);
+        if (cSnap.exists) {
+          closureSessionData = cSnap.data() as TillSession;
+        }
+      }
+
       await this.verifyDestinationReceiverAuthorization({
         firestore,
         actor,
@@ -2900,6 +2941,13 @@ export class ServerInternalTransferEngine {
       const signature = computeServerHMACSignature(logPayload);
 
       transaction.set(transferRef, updatedTransfer, { merge: true });
+      if (closureSessionRef && closureSessionData && closureSessionData.business_id === businessId) {
+        transaction.set(
+          closureSessionRef,
+          { remittance_status: "REJECTED", updated_at: now },
+          { merge: true }
+        );
+      }
       transaction.set(firestore.collection("forensic_logs").doc(logId), {
         ...logPayload,
         userName: effectiveReceiverName,

@@ -2,6 +2,22 @@ import { collection, query, where, getDocs, limit, orderBy, QueryConstraint } fr
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { ForensicLog } from "../types";
 import { PaginatedRepository, PaginatedResult } from "./PaginatedRepository";
+import { PermissionService } from "../services/PermissionService";
+
+const FORENSIC_LOG_READ_ROLES = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "OWNER_ADMIN",
+  "ADMIN",
+  "AUDITOR"
+]);
+
+function canCurrentRoleReadForensicLogs(): boolean {
+  const role = String(PermissionService.getRole() || "").trim().toUpperCase();
+  // Before PermissionService hydration (null/"UNASSIGNED"), let Firestore Rules decide authoritatively.
+  if (!role || role === "UNASSIGNED") return true;
+  return FORENSIC_LOG_READ_ROLES.has(role);
+}
 
 import {
   getForensicHMACSecretKey,
@@ -153,7 +169,7 @@ export const ForensicLogRepository = {
    * Lists forensic audit logs for a specific business tenant.
    */
   async listByBusiness(businessId: string, limitTo: number = 50): Promise<ForensicLog[]> {
-    if (!businessId) return [];
+    if (!businessId || !canCurrentRoleReadForensicLogs()) return [];
     try {
       const logsMap = new Map<string, ForensicLog>();
 
@@ -323,7 +339,7 @@ export const ForensicLogRepository = {
     businessId: string,
     options: { pageSize?: number; lastDoc?: any; action?: string; severity?: string } = {}
   ): Promise<PaginatedResult<ForensicLog>> {
-    if (!businessId) {
+    if (!businessId || !canCurrentRoleReadForensicLogs()) {
       return { items: [], lastDoc: null, hasMore: false, totalFetched: 0 };
     }
 

@@ -98,6 +98,9 @@ export interface TillSession {
   variance_tolerance_cents?: number;
   exceeds_tolerance?: boolean;
   remitted_safe_id?: string;
+  remittance_transfer_id?: string;
+  remittance_amount_cents?: number;
+  remittance_status?: "PENDING_RECEIPT" | "ACCEPTED" | "REJECTED";
   
   // Supervisor Approval
   closure_requested_at?: string;
@@ -295,7 +298,12 @@ export interface InternalTransfer {
   /** Human-readable unique transfer reference, e.g. TRF-20261221-AB12CD */
   reference?: string;
   business_id: string;
+  /** Primary branch identifier (compatibility field; equals source_branch_id when source is a branch container, otherwise destination_branch_id). */
   branch_id: string;
+  /** Server-resolved branch of the source container (or fallback to destination_branch_id for external sources like BANK / EQUITY_INJECTION). */
+  source_branch_id?: string;
+  /** Server-resolved branch of the destination container (or fallback to source_branch_id for external destinations like BANK). */
+  destination_branch_id?: string;
   source_type: TransferSourceType;
   source_id: string;
   source_name: string;
@@ -360,6 +368,7 @@ export interface InternalTransfer {
   credit_account_name?: string;
   bank_reference?: string;
   gl_transaction_id?: string;
+  closure_session_id?: string;
   funding_category?: "BANK_WITHDRAWAL" | "INTER_SAFE" | "OWNER_INJECTION" | "TILL_RELIEF";
 }
 

@@ -57,6 +57,142 @@ const CONTAINER_ADMIN_ROLES = new Set([
   "HEAD_TELLER"
 ]);
 
+/**
+ * Authoritative server-side RBAC policy for Branch Safe administration (P0-1 / Gate TILL-02A).
+ * Strictly limited to SUPER_ADMIN, OWNER, ADMIN, and branch-scoped MANAGER.
+ * Explicitly excludes HEAD_TELLER, MASTER_HEAD_TELLER, and all other roles.
+ */
+export const SAFE_ADMIN_ROLES = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "ADMIN",
+  "MANAGER"
+]);
+
+const SAFE_BLOCKING_TRANSFER_STATUSES = new Set([
+  "PENDING_APPROVAL",
+  "PENDING",
+  "PENDING_RECEIPT",
+  "APPROVED",
+  "IN_TRANSIT"
+]);
+
+const SAFE_MANAGER_INACTIVE_STATUSES = new Set([
+  "INACTIVE",
+  "SUSPENDED",
+  "TERMINATED",
+  "ARCHIVED",
+  "DISABLED",
+  "REVOKED"
+]);
+
+function assertSafeAdminRole(
+  actor: AuthenticatedUser | null | undefined,
+  targetBusinessId: string,
+  targetBranchId?: string,
+  claimedRole?: unknown,
+  claimedBusinessId?: unknown
+) {
+  const auth = BackendAuthorizationService.authorize({
+    actor,
+    operation: "LEDGER_READ", // base auth + tenant + active + role + spoofing checks
+    targetBusinessId,
+    claimedRole,
+    claimedBusinessId
+  });
+  if (auth.role === "AUDITOR") {
+    throw new FinopsException("FORBIDDEN_ROLE", "Le rôle AUDITOR est strictement en lecture seule.");
+  }
+  if (TELLER_ROLES.has(auth.role) || (!auth.isSuperAdmin && !SAFE_ADMIN_ROLES.has(auth.role))) {
+    throw new FinopsException(
+      "FORBIDDEN_ROLE",
+      `Le rôle [${auth.role}] n'est pas autorisé à gérer les coffres-forts.`
+    );
+  }
+  if (!auth.isSuperAdmin && auth.role === "MANAGER") {
+    if (!targetBranchId || !targetBranchId.trim()) {
+      throw new FinopsException(
+        "MISSING_BRANCH_SCOPE",
+        "L'identifiant de succursale cible est obligatoire pour le rôle [MANAGER]."
+      );
+    }
+    const actorBranch = (actor?.branch_id || actor?.branchId || "").trim();
+    if (!actorBranch || actorBranch !== targetBranchId.trim()) {
+      throw new FinopsException(
+        "FORBIDDEN_BRANCH_ACCESS",
+        `Accès refusé : la succursale [${targetBranchId}] est hors du périmètre du Manager.`
+      );
+    }
+  }
+  return auth;
+}
+
+async function validateSafeManagerInTx(params: {
+  adminDb: any;
+  transaction: any;
+  businessId: string;
+  branchId: string;
+  managerId: string;
+  actor: AuthenticatedUser | null | undefined;
+  actorRole: string;
+  isSuperAdmin: boolean;
+}): Promise<{ id: string; name: string }> {
+  const { adminDb, transaction, businessId, branchId, managerId, actor, actorRole, isSuperAdmin } = params;
+  const empRef = adminDb.collection("employees").doc(managerId);
+  const empSnap = await transaction.get(empRef);
+  if (!empSnap || !empSnap.exists) {
+    throw new FinopsException(
+      "SAFE_MANAGER_NOT_FOUND",
+      `Le responsable de coffre [${managerId}] est introuvable.`
+    );
+  }
+  const employee = { id: managerId, ...empSnap.data() } as Employee & Record<string, any>;
+  const empBiz = String(employee.business_id || employee.businessId || "").trim();
+  if (!empBiz || empBiz !== businessId) {
+    throw new FinopsException(
+      "FORBIDDEN_TENANT_ACCESS",
+      "Affectation refusée : le responsable de coffre appartient à une autre entreprise."
+    );
+  }
+  const empStatus = String(employee.status || "ACTIVE").trim().toUpperCase();
+  if (
+    SAFE_MANAGER_INACTIVE_STATUSES.has(empStatus) ||
+    employee.isActive === false ||
+    employee.is_active === false ||
+    employee.active === false ||
+    employee.suspendedAt != null
+  ) {
+    throw new FinopsException(
+      "SAFE_MANAGER_INACTIVE",
+      `Affectation refusée : l'employé [${managerId}] est inactif (${empStatus}).`
+    );
+  }
+  const empBranch = String(employee.branchId || employee.branch_id || "").trim();
+  if (!empBranch) {
+    throw new FinopsException(
+      "MISSING_BRANCH_SCOPE",
+      `Affectation refusée : le responsable [${managerId}] n'est rattaché à aucune succursale.`
+    );
+  }
+  if (branchId && empBranch !== branchId) {
+    throw new FinopsException(
+      "FORBIDDEN_BRANCH_ACCESS",
+      `Affectation refusée : le responsable [${managerId}] appartient à la succursale [${empBranch}] et non [${branchId}].`
+    );
+  }
+  if (!isSuperAdmin && actorRole === "MANAGER") {
+    const actorBranch = String(actor?.branch_id || actor?.branchId || "").trim();
+    if (!actorBranch || empBranch !== actorBranch) {
+      throw new FinopsException(
+        "FORBIDDEN_BRANCH_ACCESS",
+        `Affectation refusée : le responsable [${managerId}] est hors de la succursale du Manager.`
+      );
+    }
+  }
+  const resolvedName = String(employee.name || employee.displayName || managerId).trim();
+  return { id: managerId, name: resolvedName };
+}
+
 function assertContainerAdminRole(actor: AuthenticatedUser | null | undefined, targetBusinessId: string, targetBranchId?: string, claimedRole?: unknown, claimedBusinessId?: unknown) {
   const auth = BackendAuthorizationService.authorize({
     actor,
@@ -642,7 +778,12 @@ export class CashContainerAdminService {
   }
 
   /**
-   * P0-2.3: Server-owned create/update of BranchSafe (never allows client balance_cents mutation).
+   * P0-2.3 + Gate TILL-02A (P0-1): Server-owned create/update of BranchSafe.
+   * - Restricted to SAFE_ADMIN_ROLES (SUPER_ADMIN, OWNER, ADMIN, branch-scoped MANAGER).
+   * - Explicitly rejects HEAD_TELLER, MASTER_HEAD_TELLER, and all other roles.
+   * - Validates manager_id server-side (exists, active, same tenant & authorized branch).
+   * - Blocks locking/suspending a safe while active pending transfers reference it.
+   * - Never allows client balance_cents mutation.
    */
   public static async upsertSafe(params: {
     adminDb: any;
@@ -658,7 +799,23 @@ export class CashContainerAdminService {
     }
     const targetBusinessId = resolveTargetBusinessId(params.actor, body);
     const branchId = typeof body.branch_id === "string" ? body.branch_id.trim() : typeof body.branchId === "string" ? body.branchId.trim() : "";
-    const preAuth = assertContainerAdminRole(params.actor, targetBusinessId, branchId, body.role, body.business_id ?? body.businessId);
+    const preAuth = assertSafeAdminRole(params.actor, targetBusinessId, branchId, body.role, body.business_id ?? body.businessId);
+
+    const hasManagerIdField = body.manager_id !== undefined || body.managerId !== undefined;
+    const rawManagerId = body.manager_id !== undefined ? body.manager_id : body.managerId;
+    let requestedManagerId: string | null | undefined = undefined;
+    if (hasManagerIdField) {
+      if (rawManagerId === null || rawManagerId === "") {
+        requestedManagerId = null;
+      } else if (typeof rawManagerId === "string" && rawManagerId.trim()) {
+        requestedManagerId = rawManagerId.trim();
+      } else {
+        throw new FinopsException(
+          "INVALID_SAFE_MANAGER",
+          "L'identifiant manager_id doit être une chaîne non vide valide."
+        );
+      }
+    }
 
     const currency = (String(body.currency || "HTG").trim().toUpperCase()) as "HTG" | "USD";
     const resolvedAccount = CashAccountMapping.resolveSafeAccount(currency);
@@ -668,7 +825,13 @@ export class CashContainerAdminService {
     CashAccountMapping.validateCashLocationMapping("SAFE", currency, linkedCode);
 
     const execRes = await FinancialTransactionContext.execute<
-      { existing: BranchSafe | null; safeRef: any },
+      {
+        existing: BranchSafe | null;
+        safeRef: any;
+        validatedManager?: { id: string; name: string } | null;
+        hasBlockingTransfers: boolean;
+        blockingTransferCount: number;
+      },
       { safe: BranchSafe }
     >({
       adminDb: params.adminDb,
@@ -685,6 +848,7 @@ export class CashContainerAdminService {
         name: body.name,
         currency,
         status: body.status,
+        manager_id: requestedManagerId,
         balance_cents: body.balance_cents
       },
       nowMs: params.nowMs,
@@ -696,14 +860,61 @@ export class CashContainerAdminService {
           if (existing.business_id !== auth.businessId) {
             throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Accès inter-tenant interdit sur ce coffre.");
           }
-          assertContainerAdminRole(params.actor, auth.businessId, existing.branch_id);
+          assertSafeAdminRole(params.actor, auth.businessId, existing.branch_id);
         } else if (!branchId) {
           throw new FinopsException(
             "MISSING_BRANCH_SCOPE",
             "Tout nouveau coffre-fort doit être rattaché à une succursale (branch_id)."
           );
         }
-        return { existing, safeRef };
+
+        const effectiveBranchId = existing?.branch_id || branchId;
+        let validatedManager: { id: string; name: string } | null = null;
+        if (typeof requestedManagerId === "string") {
+          validatedManager = await validateSafeManagerInTx({
+            adminDb: params.adminDb,
+            transaction,
+            businessId: auth.businessId,
+            branchId: effectiveBranchId,
+            managerId: requestedManagerId,
+            actor: params.actor,
+            actorRole: auth.role,
+            isSuperAdmin: auth.isSuperAdmin
+          });
+        }
+
+        // Check active pending transfers referencing this safe when requesting LOCKED or SUSPENDED
+        const requestedStatus =
+          body.status === "LOCKED" || body.status === "SUSPENDED" ? body.status : null;
+        let hasBlockingTransfers = false;
+        let blockingTransferCount = 0;
+        if (existing && requestedStatus && existing.status !== requestedStatus) {
+          const transfersCol = params.adminDb.collection("internal_transfers");
+          if (typeof transfersCol?.where === "function") {
+            const trSnap = await transaction.get(
+              transfersCol.where("business_id", "==", auth.businessId)
+            );
+            const docs = trSnap?.docs || [];
+            for (const d of docs) {
+              const tr = typeof d.data === "function" ? d.data() : d.data;
+              if (!tr) continue;
+              const srcType = String(tr.source_type || "").trim().toUpperCase();
+              const dstType = String(tr.destination_type || "").trim().toUpperCase();
+              const touchesSafe =
+                (srcType === "SAFE" && String(tr.source_id || "").trim() === safeId) ||
+                (dstType === "SAFE" && String(tr.destination_id || "").trim() === safeId);
+              if (!touchesSafe) continue;
+              const st = String(tr.status || "").trim().toUpperCase();
+              const receiptSt = String(tr.receipt_status || "").trim().toUpperCase();
+              if (SAFE_BLOCKING_TRANSFER_STATUSES.has(st) || receiptSt === "REFUSED") {
+                hasBlockingTransfers = true;
+                blockingTransferCount++;
+              }
+            }
+          }
+        }
+
+        return { existing, safeRef, validatedManager, hasBlockingTransfers, blockingTransferCount };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
         const existing = reads.existing;
@@ -723,6 +934,25 @@ export class CashContainerAdminService {
           }
         }
 
+        const nextStatus =
+          body.status === "LOCKED" || body.status === "SUSPENDED"
+            ? body.status
+            : body.status === "ACTIVE"
+            ? "ACTIVE"
+            : existing?.status || "ACTIVE";
+
+        if (
+          existing &&
+          (nextStatus === "LOCKED" || nextStatus === "SUSPENDED") &&
+          existing.status !== nextStatus &&
+          reads.hasBlockingTransfers
+        ) {
+          throw new FinopsException(
+            "SAFE_PENDING_TRANSFERS_BLOCKADE",
+            `Impossible de ${nextStatus === "LOCKED" ? "verrouiller" : "suspendre"} le coffre [${safeId}] : ${reads.blockingTransferCount} transfert(s) actif(s) ou incident(s) de réception en attente.`
+          );
+        }
+
         const safeDoc: BranchSafe = {
           ...(existing || {}),
           id: safeId,
@@ -740,11 +970,6 @@ export class CashContainerAdminService {
           currency: existing?.currency || currency,
           linked_account_code: existing?.linked_account_code || linkedCode,
           linked_account_name: existing?.linked_account_name || resolvedAccount.accountName,
-          ...(typeof body.manager_name === "string" && body.manager_name.trim()
-            ? { manager_name: body.manager_name.trim() }
-            : existing?.manager_name
-            ? { manager_name: existing.manager_name }
-            : {}),
           balance_cents: existing ? (existing.balance_cents ?? 0) : 0,
           min_limit_cents:
             typeof body.min_limit_cents === "number"
@@ -754,12 +979,20 @@ export class CashContainerAdminService {
             typeof body.max_limit_cents === "number"
               ? body.max_limit_cents
               : existing?.max_limit_cents ?? 0,
-          status: body.status === "LOCKED" || body.status === "SUSPENDED" ? body.status : "ACTIVE",
+          status: nextStatus,
           created_at: existing?.created_at || serverIsoDate,
           updated_at: serverIsoDate
         };
 
-        transaction.set(reads.safeRef, safeDoc, { merge: true });
+        if (reads.validatedManager) {
+          safeDoc.manager_id = reads.validatedManager.id;
+          safeDoc.manager_name = reads.validatedManager.name;
+        } else if (requestedManagerId === null) {
+          delete safeDoc.manager_id;
+          delete safeDoc.manager_name;
+        }
+
+        transaction.set(reads.safeRef, safeDoc);
 
         return {
           result: { safe: safeDoc },
@@ -768,8 +1001,18 @@ export class CashContainerAdminService {
             referenceId: safeId,
             status: "SUCCESS",
             details: `${existing ? "Mise à jour" : "Création"} coffre ${safeDoc.name} (${safeDoc.currency})`,
-            beforeState: existing ? { status: existing.status, balance_cents: existing.balance_cents } : null,
-            afterState: { status: safeDoc.status, balance_cents: safeDoc.balance_cents }
+            beforeState: existing
+              ? {
+                  status: existing.status,
+                  balance_cents: existing.balance_cents,
+                  manager_id: existing.manager_id || null
+                }
+              : null,
+            afterState: {
+              status: safeDoc.status,
+              balance_cents: safeDoc.balance_cents,
+              manager_id: safeDoc.manager_id || null
+            }
           }
         };
       }
