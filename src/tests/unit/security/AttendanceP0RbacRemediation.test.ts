@@ -270,13 +270,49 @@ import { AttendanceRepository } from "../../../repositories/AttendanceRepository
 import { PermissionService } from "../../../services/PermissionService";
 import { PermissionRepository } from "../../../repositories";
 import { verifyScannedBadgeSecurity } from "../../../domains/attendance/clientActorResolver";
+import {
+  AUTH_SESSIONS_COLLECTION,
+  SESSION_IDLE_TTL_MS,
+  UNIQUE_SESSION_COOKIE_NAME,
+  generateOpaqueCookieSecret,
+  hashSessionToken
+} from "../../../domains/security/UniqueSessionService";
 
 describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
   let server: any;
   let baseUrl: string;
+  const mockFtdsSessionSecrets = new Map<string, string>();
 
   const BIZ_ALPHA = "biz_alpha";
   const BIZ_BETA = "biz_beta";
+
+  function seedActiveFtdsSession(uid: string, businessId: string | null): string {
+    const secret = generateOpaqueCookieSecret();
+    const nowMs = Date.now();
+    const expiresAtMs = nowMs + SESSION_IDLE_TTL_MS;
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(expiresAtMs).toISOString();
+    mockFtdsSessionSecrets.set(uid, secret);
+    mockAdminStore.set(`${AUTH_SESSIONS_COLLECTION}/${uid}`, {
+      uid,
+      sessionId: `asid_${uid}`,
+      sessionTokenHash: hashSessionToken(secret),
+      status: "ACTIVE",
+      deviceId: "test_device",
+      activeBusinessId: businessId,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+      expiresAt: expiresIso,
+      createdAtMs: nowMs,
+      lastSeenAtMs: nowMs,
+      expiresAtMs,
+      version: 1,
+      releasedAt: null,
+      expiredAt: null,
+      revokedAt: null
+    });
+    return secret;
+  }
 
   function seedUserAndEmployee(params: {
     uid: string;
@@ -367,15 +403,31 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
       ...(params.businessId ? { business_id: params.businessId } : {}),
       ...(params.branchId ? { branch_id: params.branchId } : {})
     });
+
+    seedActiveFtdsSession(params.uid, params.businessId);
   }
 
-  async function postAttendance(endpoint: string, token: string, body: Record<string, any>) {
+  async function postAttendance(
+    endpoint: string,
+    token: string,
+    body: Record<string, any>,
+    opts?: { includeSessionCookie?: boolean; sessionCookie?: string }
+  ) {
+    const uid = mockAuthTokens.get(token)?.uid;
+    const sessionSecret =
+      opts?.includeSessionCookie === false
+        ? undefined
+        : opts?.sessionCookie ?? (uid ? mockFtdsSessionSecrets.get(uid) : undefined);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`
+    };
+    if (sessionSecret) {
+      headers.Cookie = `${UNIQUE_SESSION_COOKIE_NAME}=${sessionSecret}`;
+    }
     const res = await fetch(`${baseUrl}${endpoint}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`
-      },
+      headers,
       body: JSON.stringify(body)
     });
     const json = await res.json();
@@ -388,6 +440,7 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
     mockAdminStore.clear();
     mockClientStore.clear();
     mockAuthTokens.clear();
+    mockFtdsSessionSecrets.clear();
     mockAuthState.currentUser = null;
     vi.clearAllMocks();
 
@@ -932,6 +985,34 @@ describe("FINOPS Attendance P0 RBAC & Badge Kiosk Remediation Suite", () => {
   });
 
   it("Override Endpoint: enforces OWNER/MANAGER authority and rejects SUPERVISOR/TELLER/EMPLOYEE overrides", async () => {
+    const noSessionOverride = await postAttendance(
+      "/api/attendance/override",
+      "tok_owner_alpha",
+      {
+        employeeId: "emp_alpha_b1",
+        date: "2026-11-23",
+        checkIn: "08:00",
+        reason: "Missing FTDS session cookie"
+      },
+      { includeSessionCookie: false }
+    );
+    expect(noSessionOverride.status).toBe(401);
+    expect(noSessionOverride.json.code).toBe("SESSION_REQUIRED");
+
+    const badSessionOverride = await postAttendance(
+      "/api/attendance/override",
+      "tok_owner_alpha",
+      {
+        employeeId: "emp_alpha_b1",
+        date: "2026-11-23",
+        checkIn: "08:00",
+        reason: "Mismatched FTDS session cookie"
+      },
+      { sessionCookie: "ftds_invalid_cookie_secret" }
+    );
+    expect(badSessionOverride.status).toBe(401);
+    expect(badSessionOverride.json.code).toBe("SESSION_INVALID");
+
     const deniedSup = await postAttendance("/api/attendance/override", "tok_supervisor_alpha_team1", {
       employeeId: "emp_alpha_b1",
       date: "2026-11-23",
