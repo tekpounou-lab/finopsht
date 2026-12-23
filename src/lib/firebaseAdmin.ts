@@ -482,9 +482,11 @@ export function resolveFirebaseAdminConfig(
   resolveOptions?: ResolveFirebaseAdminOptions
 ): FirebaseAdminResolutionResult {
   const isEmulatorOnly = env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() === "true";
-  const isCloudRun = Boolean(env.K_SERVICE) && !String(env.K_SERVICE).startsWith("ais-");
+  const isAiStudio = Boolean(env.K_SERVICE) && String(env.K_SERVICE).startsWith("ais-");
+  const isCloudRun = Boolean(env.K_SERVICE) && !isAiStudio;
+  const isVercel = !isAiStudio && !isCloudRun && (env.VERCEL === "1" || Boolean(env.VERCEL_ENV));
   const isVercelPreview =
-    !isEmulatorOnly && !isCloudRun && env.VERCEL_ENV?.trim().toLowerCase() === "preview";
+    !isEmulatorOnly && isVercel && env.VERCEL_ENV?.trim().toLowerCase() === "preview";
 
   // Strict fail-closed emulator-only mode: must be evaluated before ANY cloud/ADC/WIF path
   if (isEmulatorOnly) {
@@ -607,7 +609,6 @@ export function resolveFirebaseAdminConfig(
     }
   }
 
-  const isVercel = env.VERCEL === "1" || Boolean(env.VERCEL_ENV);
   const runtime: "cloud_run" | "vercel" | "local" = isCloudRun
     ? "cloud_run"
     : isVercel
@@ -636,9 +637,9 @@ export function resolveFirebaseAdminConfig(
     };
   }
 
-  // 1. Passwordless Vercel OIDC / Google Workload Identity Federation (preferred when configured)
+  // 1. Passwordless Vercel OIDC / Google Workload Identity Federation (strictly Vercel runtimes only)
   const wifEnv = inspectVercelWifEnv(env);
-  if (wifEnv.complete && wifEnv.params) {
+  if (isVercel && wifEnv.complete && wifEnv.params) {
     if (
       isVercelPreview &&
       (wifEnv.params.projectNumber.trim() === PRODUCTION_PROJECT_NUMBER ||
@@ -769,7 +770,7 @@ export function resolveFirebaseAdminConfig(
     }
   }
 
-  // 5. Fail fast on Vercel if neither WIF nor explicit static credentials are present
+  // 5. Fail fast on Vercel (or AI Studio without explicit credentials): never fall back implicitly
   if (isVercel) {
     if (wifEnv.anyProvided) {
       throw new Error(
@@ -778,6 +779,12 @@ export function resolveFirebaseAdminConfig(
     }
     throw new Error(
       "FIREBASE_ADMIN_NOT_CONFIGURED: Firebase Admin credentials are missing in Vercel runtime. Configure Vercel WIF (GCP_PROJECT_NUMBER, GCP_WORKLOAD_IDENTITY_POOL_ID, GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID, GCP_SERVICE_ACCOUNT_EMAIL) or set static fallback credentials."
+    );
+  }
+
+  if (isAiStudio) {
+    throw new Error(
+      "FIREBASE_ADMIN_AI_STUDIO_NOT_CONFIGURED: Vercel WIF and implicit Production/Preview fallback are forbidden in Google AI Studio (ais-*). Configure explicit non-Vercel credentials or run with FINOPS_EMULATOR_ONLY=true."
     );
   }
 
@@ -876,7 +883,7 @@ export function getAdminFirestore(): Firestore {
   const isPreviewEnv =
     process.env.VERCEL_ENV?.trim().toLowerCase() === "preview" &&
     process.env.FINOPS_EMULATOR_ONLY?.trim().toLowerCase() !== "true" &&
-    !(Boolean(process.env.K_SERVICE) && !String(process.env.K_SERVICE).startsWith("ais-"));
+    !Boolean(process.env.K_SERVICE);
   const dbId = isPreviewEnv
     ? cachedResolvedConfig?.firestoreDatabaseId || ""
     : cachedResolvedConfig?.firestoreDatabaseId ||
