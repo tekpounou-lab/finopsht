@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { 
   Users, 
   DollarSign, 
@@ -67,6 +67,8 @@ export default function SuperAdminPlanManager({
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE" | "ARCHIVED">("ALL");
   const [auditReport, setAuditReport] = useState<SubscriptionAuditReport | null>(null);
   const [isAuditing, setIsAuditing] = useState(false);
+  const [isSyncingDefaults, setIsSyncingDefaults] = useState(false);
+  const isSyncingDefaultsRef = useRef(false);
   const [commercialLogs, setCommercialLogs] = useState<PlanCommercialAuditEntry[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
 
@@ -87,6 +89,20 @@ export default function SuperAdminPlanManager({
       loadCommercialLogs();
     }
   }, [subTab, loadCommercialLogs]);
+
+  const handleSyncDefaults = async () => {
+    if (isSyncingDefaultsRef.current) return;
+    isSyncingDefaultsRef.current = true;
+    setIsSyncingDefaults(true);
+    try {
+      await onSeedDefaults();
+    } catch {
+      // Precise error toast is surfaced by parent handler
+    } finally {
+      isSyncingDefaultsRef.current = false;
+      setIsSyncingDefaults(false);
+    }
+  };
 
   const handleRunAudit = async () => {
     try {
@@ -186,12 +202,13 @@ export default function SuperAdminPlanManager({
             {isAuditing ? "Audit en cours..." : "Lancer Audit Intégrité"}
           </button>
           <button
-            onClick={onSeedDefaults}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-mono font-bold rounded-xl border border-slate-700 transition flex items-center gap-1.5 cursor-pointer"
-            title="Réinitialiser le catalogue avec les forfaits certifiés"
+            onClick={handleSyncDefaults}
+            disabled={isSyncingDefaults}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-mono font-bold rounded-xl border border-slate-700 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Synchroniser le catalogue avec les forfaits standards via le serveur sécurisé"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Synchroniser Standards
+            <RotateCcw className={`w-3.5 h-3.5 ${isSyncingDefaults ? "animate-spin" : ""}`} />
+            {isSyncingDefaults ? "Synchronisation..." : "Synchroniser Standards"}
           </button>
           <button
             onClick={handleCreateNew}

@@ -1,4 +1,4 @@
-import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, deleteDoc } from "firebase/firestore";
 import { auth, db, handleFirestoreError, isDeterministicFirestoreError, OperationType } from "../lib/firebase";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 import { normalizeSaasModuleList } from "../constants/saasModules";
@@ -73,30 +73,37 @@ export class SubscriptionPlanRepository {
   private static collectionName = "subscription_plans";
 
   /**
-   * Seeds default subscription plans into Firestore collection `subscription_plans` (Super Admin only).
+   * Synchronizes the 6 standard subscription plans exclusively via the authoritative
+   * Gate 26N server pipeline (`savePlan` -> `safeFetchJson` -> `PUT /api/superadmin/plans/:planId`).
+   *
+   * Strictly fail-closed: NO direct client-side Firestore `setDoc()` write or local fallback.
+   * Returns only the server-confirmed plan documents.
    */
-  static async seedDefaultPlans(): Promise<SubscriptionPlanDocument[]> {
-    if (!auth?.currentUser) {
-      handleFirestoreError(
-        new Error("Missing or insufficient permissions: Super Admin authentication is required to seed subscription_plans."),
-        OperationType.WRITE,
-        this.collectionName
-      );
+  static async seedDefaultPlans(
+    actor?: { uid: string; email: string; name: string }
+  ): Promise<SubscriptionPlanDocument[]> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification SUPER_ADMIN requise pour synchroniser les forfaits standards.");
     }
 
+    if (actor && actor.uid && auth.currentUser.uid && actor.uid !== auth.currentUser.uid) {
+      throw new Error("Incohérence d'identité : l'acteur transmis ne correspond pas à la session authentifiée.");
+    }
+
+    const persistedPlans: SubscriptionPlanDocument[] = [];
     for (const plan of DEFAULT_SUBSCRIPTION_PLANS) {
-      try {
-        const docRef = doc(db, this.collectionName, plan.id);
-        await setDoc(docRef, {
+      const saved = await this.savePlan(
+        {
           ...plan,
-          updatedAt: serverTimestamp()
-        }, { merge: true });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `${this.collectionName}/${plan.id}`);
-      }
+          id: plan.id,
+          code: plan.code || plan.id,
+        },
+        actor
+      );
+      persistedPlans.push(saved);
     }
 
-    return [...DEFAULT_SUBSCRIPTION_PLANS].sort((a, b) => a.priceUsd - b.priceUsd);
+    return persistedPlans.sort((a, b) => a.priceUsd - b.priceUsd);
   }
 
   /**

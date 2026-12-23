@@ -229,12 +229,19 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
 
   const handleSeedDefaults = useCallback(async () => {
     try {
-      await SubscriptionPlanRepository.seedDefaultPlans();
+      const persisted = await SubscriptionPlanRepository.seedDefaultPlans(
+        getAuthenticatedSuperAdminActor()
+      );
       await loadPlans();
-      toast.success("Catalogue de forfaits réinitialisé avec les normes standards.");
-    } catch (err) {
+      const { FeatureResolver } = await import("../services/FeatureResolver");
+      FeatureResolver.clearCache();
+      toast.success(
+        `${persisted.length} forfait(s) standards synchronisé(s) et confirmé(s) par le serveur.`
+      );
+    } catch (err: any) {
       console.error("Failed to seed default plans:", err);
-      toast.error("Échec de la réinitialisation des forfaits.");
+      toast.error(err?.message || "Échec de la réinitialisation des forfaits.");
+      throw err;
     }
   }, [loadPlans]);
 
