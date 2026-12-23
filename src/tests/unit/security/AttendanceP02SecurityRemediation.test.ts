@@ -341,13 +341,49 @@ import { PermissionService } from "../../../services/PermissionService";
 import { PermissionRepository } from "../../../repositories";
 import { ROLE_PERMISSIONS } from "../../../permissions/role.permissions";
 import { queueAttendanceLog, syncAttendanceQueue } from "../../../lib/offlineSync";
+import {
+  AUTH_SESSIONS_COLLECTION,
+  SESSION_IDLE_TTL_MS,
+  UNIQUE_SESSION_COOKIE_NAME,
+  generateOpaqueCookieSecret,
+  hashSessionToken
+} from "../../../domains/security/UniqueSessionService";
 
 describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => {
   let server: any;
   let baseUrl: string;
+  const mockFtdsSessionSecrets = new Map<string, string>();
 
   const BIZ_ALPHA = "biz_alpha";
   const BIZ_BETA = "biz_beta";
+
+  function seedActiveFtdsSession(uid: string, businessId: string | null): string {
+    const secret = generateOpaqueCookieSecret();
+    const nowMs = Date.now();
+    const expiresAtMs = nowMs + SESSION_IDLE_TTL_MS;
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(expiresAtMs).toISOString();
+    mockFtdsSessionSecrets.set(uid, secret);
+    mockAdminStore.set(`${AUTH_SESSIONS_COLLECTION}/${uid}`, {
+      uid,
+      sessionId: `asid_${uid}`,
+      sessionTokenHash: hashSessionToken(secret),
+      status: "ACTIVE",
+      deviceId: "test_device",
+      activeBusinessId: businessId,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+      expiresAt: expiresIso,
+      createdAtMs: nowMs,
+      lastSeenAtMs: nowMs,
+      expiresAtMs,
+      version: 1,
+      releasedAt: null,
+      expiredAt: null,
+      revokedAt: null
+    });
+    return secret;
+  }
 
   function seedUserAndEmployee(params: {
     uid: string;
@@ -400,15 +436,31 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
       ...(params.businessId ? { business_id: params.businessId } : {}),
       ...(params.branchId ? { branch_id: params.branchId } : {})
     });
+
+    seedActiveFtdsSession(params.uid, params.businessId);
   }
 
-  async function postJson(endpoint: string, token: string, body: Record<string, any>) {
+  async function postJson(
+    endpoint: string,
+    token: string,
+    body: Record<string, any>,
+    opts?: { includeSessionCookie?: boolean; sessionCookie?: string }
+  ) {
+    const uid = mockAuthTokens.get(token)?.uid;
+    const sessionSecret =
+      opts?.includeSessionCookie === false
+        ? undefined
+        : opts?.sessionCookie ?? (uid ? mockFtdsSessionSecrets.get(uid) : undefined);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`
+    };
+    if (sessionSecret) {
+      headers.Cookie = `${UNIQUE_SESSION_COOKIE_NAME}=${sessionSecret}`;
+    }
     const res = await fetch(`${baseUrl}${endpoint}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`
-      },
+      headers,
       body: JSON.stringify(body)
     });
     const json = await res.json();
@@ -421,6 +473,7 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
     mockAdminStore.clear();
     mockClientStore.clear();
     mockAuthTokens.clear();
+    mockFtdsSessionSecrets.clear();
     mockAuthState.currentUser = null;
     mockHooks.failAuditWrite = false;
     mockHooks.failPayrollQuery = false;
@@ -915,6 +968,7 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
       ).toString("base64");
 
       vi.setSystemTime(new Date("2026-11-24T14:00:00.000Z"));
+      seedActiveFtdsSession("owner_alpha", BIZ_ALPHA);
       const okB64 = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
         employeeId: "emp_alpha_b1",
         method: "QR",
@@ -942,6 +996,7 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
 
       // Delimited payload with forged signature still fails with 403
       vi.setSystemTime(new Date("2026-11-25T14:00:00.000Z"));
+      seedActiveFtdsSession("owner_alpha", BIZ_ALPHA);
       const badDelim = await postJson("/api/attendance/check-in", "tok_owner_alpha", {
         employeeId: "emp_alpha_b2",
         method: "QR",
@@ -1027,6 +1082,35 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
       expect(ci.status).toBe(200);
       const sessionId = ci.json.session.sessionId;
 
+      // FTDS negative check: missing or invalid session cookie must return 401
+      const noSessionReq = await postJson(
+        "/api/attendance/adjustments",
+        "tok_manager_alpha_b1",
+        {
+          sessionId,
+          employeeId: "emp_alpha_b1",
+          requestedHours: 9.5,
+          reason: "Missing FTDS session cookie"
+        },
+        { includeSessionCookie: false }
+      );
+      expect(noSessionReq.status).toBe(401);
+      expect(noSessionReq.json.code).toBe("SESSION_REQUIRED");
+
+      const badSessionReq = await postJson(
+        "/api/attendance/adjustments",
+        "tok_manager_alpha_b1",
+        {
+          sessionId,
+          employeeId: "emp_alpha_b1",
+          requestedHours: 9.5,
+          reason: "Mismatched FTDS session cookie"
+        },
+        { sessionCookie: "ftds_invalid_cookie_secret" }
+      );
+      expect(badSessionReq.status).toBe(401);
+      expect(badSessionReq.json.code).toBe("SESSION_INVALID");
+
       // Requester: manager_alpha_b1 creates an adjustment request
       const reqRes = await postJson("/api/attendance/adjustments", "tok_manager_alpha_b1", {
         sessionId,
@@ -1038,6 +1122,16 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
       const requestId = reqRes.json.request.requestId;
       expect(reqRes.json.request.status).toBe("REQUESTED");
       expect(reqRes.json.request.requestedBy).toBe("manager_alpha_b1");
+
+      // FTDS negative check on approve endpoint without cookie
+      const noSessionApprove = await postJson(
+        "/api/attendance/adjustments/approve",
+        "tok_owner_alpha_2",
+        { requestId, decision: "APPROVED" },
+        { includeSessionCookie: false }
+      );
+      expect(noSessionApprove.status).toBe(401);
+      expect(noSessionApprove.json.code).toBe("SESSION_REQUIRED");
 
       // Self-approval by requester -> MAKER_CHECKER_VIOLATION (403)
       const selfApprove = await postJson("/api/attendance/adjustments/approve", "tok_manager_alpha_b1", {
@@ -1225,6 +1319,33 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
     });
 
     it("6.4 Bulk Import & Delete enforce strict RBAC, tenant isolation, and payroll locks", async () => {
+      // FTDS negative checks: missing/invalid cookie rejected with 401
+      const noSessionBulk = await postJson(
+        "/api/attendance/bulk-import",
+        "tok_owner_alpha",
+        {
+          businessId: BIZ_ALPHA,
+          records: [{ id: "rec_bulk_unauth", employeeId: "emp_alpha_b1", date: "2026-11-23", realHours: 8 }]
+        },
+        { includeSessionCookie: false }
+      );
+      expect(noSessionBulk.status).toBe(401);
+      expect(noSessionBulk.json.code).toBe("SESSION_REQUIRED");
+      expect(mockAdminStore.get("attendance_logs/rec_bulk_unauth")).toBeUndefined();
+
+      const badSessionBulk = await postJson(
+        "/api/attendance/bulk-import",
+        "tok_owner_alpha",
+        {
+          businessId: BIZ_ALPHA,
+          records: [{ id: "rec_bulk_unauth", employeeId: "emp_alpha_b1", date: "2026-11-23", realHours: 8 }]
+        },
+        { sessionCookie: "ftds_invalid_cookie_secret" }
+      );
+      expect(badSessionBulk.status).toBe(401);
+      expect(badSessionBulk.json.code).toBe("SESSION_INVALID");
+      expect(mockAdminStore.get("attendance_logs/rec_bulk_unauth")).toBeUndefined();
+
       // SUPERVISOR cannot bulk import or delete
       const supBulk = await postJson("/api/attendance/bulk-import", "tok_supervisor_alpha_ops", {
         businessId: BIZ_ALPHA,
@@ -1256,6 +1377,17 @@ describe("FINOPS Attendance P0.2 Security & Integrity Remediation Suite", () => 
       });
       expect(betaDel.status).toBe(403);
       expect(betaDel.json.code).toBe("CROSS_TENANT_ATTENDANCE_DENIED");
+
+      // FTDS negative check: delete without cookie rejected with 401
+      const noSessionDel = await postJson(
+        "/api/attendance/delete",
+        "tok_owner_alpha",
+        { recordIds: ["rec_bulk_1"], reason: "Missing FTDS cookie" },
+        { includeSessionCookie: false }
+      );
+      expect(noSessionDel.status).toBe(401);
+      expect(noSessionDel.json.code).toBe("SESSION_REQUIRED");
+      expect(mockAdminStore.get("attendance_logs/rec_bulk_1")).toBeDefined();
 
       // Alpha OWNER can delete unlocked rec_bulk_1
       const ownerDel = await postJson("/api/attendance/delete", "tok_owner_alpha", {
