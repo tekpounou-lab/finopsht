@@ -26,6 +26,7 @@ interface TransferPayoutDialogProps {
   operatorName: string;
   operatorRole?: string;
   operatorBranchId?: string;
+  operatorAuthorizedBranchIds?: string[];
   onSuccess?: () => void;
 }
 
@@ -39,6 +40,7 @@ export const TransferPayoutDialog: React.FC<TransferPayoutDialogProps> = ({
   operatorName,
   operatorRole,
   operatorBranchId,
+  operatorAuthorizedBranchIds,
   onSuccess
 }) => {
   const [step, setStep] = useState<"SEARCH" | "CONFIRM" | "SUCCESS">("SEARCH");
@@ -55,9 +57,37 @@ export const TransferPayoutDialog: React.FC<TransferPayoutDialogProps> = ({
     e.preventDefault();
     if (!reference.trim()) return;
 
+    const normalizedOpRole = (operatorRole || "").trim().toUpperCase();
+    const allowlist = Array.isArray(operatorAuthorizedBranchIds)
+      ? Array.from(new Set(operatorAuthorizedBranchIds.map((b) => String(b || "").trim()).filter(Boolean)))
+      : [];
+    const primaryBranch = (operatorBranchId || branchId || till.branch_id || "").trim();
+    const scopedBranchIds =
+      allowlist.length > 0
+        ? Array.from(new Set([...(primaryBranch ? [primaryBranch] : []), ...allowlist]))
+        : undefined;
+    const isTenantWideRole = [
+      "SUPER_ADMIN",
+      "OWNER",
+      "OWNER_ADMIN",
+      "ADMIN",
+      "ACCOUNTANT",
+      "AUDITOR"
+    ].includes(normalizedOpRole);
+
     setIsSearching(true);
     try {
-      const result = await CustomerTransferRepository.getByReference(businessId, reference.trim());
+      const result = await CustomerTransferRepository.getByReference(
+        businessId,
+        reference.trim(),
+        isTenantWideRole
+          ? { role: normalizedOpRole }
+          : {
+              role: normalizedOpRole,
+              ...(primaryBranch ? { branchId: primaryBranch } : {}),
+              ...(scopedBranchIds && scopedBranchIds.length > 0 ? { branchIds: scopedBranchIds } : {})
+            }
+      );
       if (result) {
         if (result.status !== "READY_FOR_PAYOUT") {
           toast.error(`Ce transfert n'est pas payable (Statut: ${result.status})`);
@@ -72,8 +102,13 @@ export const TransferPayoutDialog: React.FC<TransferPayoutDialogProps> = ({
       } else {
         toast.error("Aucun transfert trouvé avec cette référence.");
       }
-    } catch (err) {
-      toast.error("Erreur lors de la recherche du transfert.");
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      if (msg.includes("CUSTOMER_TRANSFER_BRANCH_SCOPE_REQUIRED")) {
+        toast.error("Périmètre de succursale manquant pour rechercher ce transfert.");
+      } else {
+        toast.error("Erreur lors de la recherche du transfert.");
+      }
     } finally {
       setIsSearching(false);
     }
