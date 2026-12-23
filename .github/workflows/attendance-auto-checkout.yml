@@ -1,0 +1,155 @@
+name: Attendance Auto-Checkout Reconciliation
+
+on:
+  schedule:
+    # Main periodic reconciliation (every 15 minutes UTC)
+    - cron: "*/15 * * * *"
+    # Haiti (America/Port-au-Prince) midnight candidates:
+    # 04:00 UTC = 00:00 EDT (UTC-4), 05:00 UTC = 00:00 EST (UTC-5)
+    - cron: "0 4 * * *"
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Reconciliation mode to trigger"
+        required: true
+        default: "SCHEDULED"
+        type: choice
+        options:
+          - SCHEDULED
+          - MIDNIGHT_SWEEP
+
+permissions: {}
+
+concurrency:
+  group: attendance-auto-checkout
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    name: Call FINOPS Auto-Checkout API
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger server-side auto-checkout reconciliation
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          TARGET_URL: https://finopsht.vercel.app/api/attendance/auto-checkout/reconcile
+          TARGET_TIMEZONE: America/Port-au-Prince
+        run: |
+          node <<'EOF'
+          const secret = (process.env.CRON_SECRET || "").trim();
+          if (!secret) {
+            console.error("ERROR: CRON_SECRET GitHub repository secret is missing or empty.");
+            process.exit(1);
+          }
+
+          const eventName = process.env.EVENT_NAME || "";
+          const schedule = process.env.EVENT_SCHEDULE || "";
+          const dispatchMode = (process.env.DISPATCH_MODE || "").trim().toUpperCase();
+          const tz = process.env.TARGET_TIMEZONE || "America/Port-au-Prince";
+          const url = process.env.TARGET_URL;
+
+          const isMidnightCandidate = schedule === "0 4 * * *" || schedule === "0 5 * * *";
+          let mode = "SCHEDULED";
+
+          if (eventName === "workflow_dispatch") {
+            mode = dispatchMode === "MIDNIGHT_SWEEP" ? "MIDNIGHT_SWEEP" : "SCHEDULED";
+          } else if (isMidnightCandidate) {
+            const parts = new Intl.DateTimeFormat("en-US", {
+              timeZone: tz,
+              hour12: false,
+              hour: "2-digit"
+            }).formatToParts(new Date());
+            let localHour = parts.find((p) => p.type === "hour")?.value || "";
+            if (localHour === "24") localHour = "00";
+
+            if (localHour !== "00") {
+              console.log(
+                `SKIPPED: Schedule "${schedule}" triggered, but current local hour in ${tz} is ${localHour} (not 00). Avoiding duplicate MIDNIGHT_SWEEP.`
+              );
+              process.exit(0);
+            }
+            mode = "MIDNIGHT_SWEEP";
+          }
+
+          const maxAttempts = 3;
+          const requestTimeoutMs = 25000;
+
+          async function sleep(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          async function main() {
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+              try {
+                const res = await fetch(url, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${secret}`
+                  },
+                  body: JSON.stringify({ mode }),
+                  signal: controller.signal
+                });
+                clearTimeout(timer);
+
+                const rawBody = await res.text();
+                let parsed = null;
+                try {
+                  parsed = JSON.parse(rawBody);
+                } catch {}
+
+                if (res.ok) {
+                  const s = parsed?.summary || {};
+                  console.log(
+                    JSON.stringify({
+                      ok: true,
+                      mode,
+                      attempt,
+                      httpStatus: res.status,
+                      runId: s.runId || null,
+                      businessesScanned: s.businessesScanned ?? null,
+                      totalClosed: s.totalClosed ?? s.closedCount ?? null,
+                      totalSkippedNotDue: s.totalSkippedNotDue ?? s.skippedNotDueCount ?? null,
+                      totalSkippedAlreadyClosed: s.totalSkippedAlreadyClosed ?? s.skippedAlreadyClosedCount ?? null,
+                      totalSkippedPayrollLocked: s.totalSkippedPayrollLocked ?? s.skippedPayrollLockedCount ?? null,
+                      totalErrors: s.totalErrors ?? s.errorCount ?? null
+                    })
+                  );
+                  if (Number(s.totalErrors ?? s.errorCount ?? 0) > 0) {
+                    console.warn("WARNING: Reconciliation completed with partial errors; next scheduled run will retry safely.");
+                  }
+                  return;
+                }
+
+                const errCode = parsed?.code || parsed?.error || "UNKNOWN_ERROR";
+                console.error(`Attempt ${attempt}/${maxAttempts} failed: HTTP ${res.status} (${errCode})`);
+
+                // Do not retry deterministic 4xx client/auth errors (401/403/400/404)
+                const shouldRetry = res.status >= 500 || res.status === 429;
+                if (!shouldRetry || attempt === maxAttempts) {
+                  process.exit(1);
+                }
+              } catch (err) {
+                clearTimeout(timer);
+                const errType = err?.name === "AbortError" ? "REQUEST_TIMEOUT" : "NETWORK_ERROR";
+                console.error(`Attempt ${attempt}/${maxAttempts} failed: ${errType}`);
+                if (attempt === maxAttempts) {
+                  process.exit(1);
+                }
+              }
+              await sleep(2000 * Math.pow(2, attempt - 1));
+            }
+          }
+
+          main().catch(() => {
+            console.error("FATAL: Unexpected workflow error.");
+            process.exit(1);
+          });
+          EOF
