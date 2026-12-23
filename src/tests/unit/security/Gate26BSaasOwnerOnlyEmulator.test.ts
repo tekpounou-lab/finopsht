@@ -31,6 +31,7 @@ const BIZ_A = "biz_g26bsaas_a";
 const BIZ_B = "biz_g26bsaas_b";
 const BIZ_EXPIRED = "biz_g26bsaas_exp";
 const BIZ_SUSPENDED = "biz_g26bsaas_sus";
+const BIZ_STARTER = "biz_g26bsaas_starter";
 
 async function signInWithCustomTokenEmulator(customToken: string): Promise<string> {
   const res = await fetch(
@@ -71,6 +72,8 @@ describe("Gate 26B — SaaS OWNER-Only Subscription Model (Real Emulator)", () =
     ownerExp: { uid: "g26bs_owner_exp", email: "owner.exp@g26bs.test", role: "OWNER", biz: BIZ_EXPIRED, status: "ACTIVE" },
     empExp: { uid: "g26bs_emp_exp", email: "emp.exp@g26bs.test", role: "EMPLOYEE", biz: BIZ_EXPIRED, status: "ACTIVE" },
     empSus: { uid: "g26bs_emp_sus", email: "emp.sus@g26bs.test", role: "EMPLOYEE", biz: BIZ_SUSPENDED, status: "ACTIVE" },
+    ownerStarter: { uid: "g26bs_owner_starter", email: "owner.starter@g26bs.test", role: "OWNER", biz: BIZ_STARTER, status: "ACTIVE" },
+    empStarter: { uid: "g26bs_emp_starter", email: "emp.starter@g26bs.test", role: "EMPLOYEE", biz: BIZ_STARTER, status: "ACTIVE" },
   } as const;
 
   const tokens: Record<string, string> = {};
@@ -120,24 +123,25 @@ describe("Gate 26B — SaaS OWNER-Only Subscription Model (Real Emulator)", () =
     const futureIso = new Date(Date.now() + 30 * 86400_000).toISOString();
     const pastIso = new Date(Date.now() - 10 * 86400_000).toISOString();
 
-    for (const [bizId, ownerUid, subStatus, endDate] of [
-      [BIZ_A, users.ownerA.uid, "ACTIVE", futureIso],
-      [BIZ_B, "g26bs_owner_b", "ACTIVE", futureIso],
-      [BIZ_EXPIRED, users.ownerExp.uid, "ACTIVE", pastIso],
-      [BIZ_SUSPENDED, "g26bs_owner_sus", "SUSPENDED", futureIso],
+    for (const [bizId, ownerUid, planCode, subStatus, endDate] of [
+      [BIZ_A, users.ownerA.uid, "ENTERPRISE", "ACTIVE", futureIso],
+      [BIZ_B, "g26bs_owner_b", "ENTERPRISE", "ACTIVE", futureIso],
+      [BIZ_EXPIRED, users.ownerExp.uid, "ENTERPRISE", "ACTIVE", pastIso],
+      [BIZ_SUSPENDED, "g26bs_owner_sus", "ENTERPRISE", "SUSPENDED", futureIso],
+      [BIZ_STARTER, users.ownerStarter.uid, "STARTER", "ACTIVE", futureIso],
     ] as const) {
       batch.set(adminDb.collection("businesses").doc(bizId), {
         id: bizId,
         name: `Tenant ${bizId}`,
         status: "ACTIVE",
         ownerId: ownerUid,
-        plan: "ENTERPRISE",
+        plan: planCode,
         timezone: "America/Port-au-Prince",
       });
       batch.set(adminDb.collection("subscriptions").doc(bizId), {
         business_id: bizId,
         businessId: bizId,
-        plan: "ENTERPRISE",
+        plan: planCode,
         status: subStatus,
         endDate,
         expiresAt: endDate,
@@ -181,7 +185,7 @@ describe("Gate 26B — SaaS OWNER-Only Subscription Model (Real Emulator)", () =
     }
 
     // Claim active unique sessions for non-disabled actors used in mutation tests
-    for (const key of ["ownerA", "adminA", "managerA", "accountantA", "auditorA", "tellerA", "employeeA", "ownerExp", "empExp"] as const) {
+    for (const key of ["ownerA", "adminA", "managerA", "accountantA", "auditorA", "tellerA", "employeeA", "ownerExp", "empExp", "ownerStarter", "empStarter"] as const) {
       await claimSession(key);
     }
   }, 60000);
@@ -362,5 +366,81 @@ describe("Gate 26B — SaaS OWNER-Only Subscription Model (Real Emulator)", () =
     expect(serverSrc).toContain("MISSING_TENANT_CONTEXT");
     expect(navSrc).not.toContain('"/pricing"');
     expect(navSrc).not.toContain('"/billing"');
+
+    const featSubSrc = fs.readFileSync(
+      path.resolve("src/components/admin/settings/sections/FeatureSubscriptionSection.tsx"),
+      "utf8"
+    );
+    expect(featSubSrc).toContain("{canUpgrade && showPlansModal && (");
+    expect(featSubSrc).toContain(") : canUpgrade ? (");
+  });
+
+  it("9. Module NOT included in tenant plan (STARTER) is blocked server-side (403 MODULE_NOT_ENTITLED) while workspace stays accessible", async () => {
+    for (const key of ["ownerStarter", "empStarter"] as const) {
+      const ent = await fetch(`${baseUrl}/api/subscriptions/entitlements`, { headers: authHeaders(key) });
+      expect(ent.status).toBe(200);
+      const entJson: any = await ent.json();
+      expect(entJson.entitlements.isEntitled).toBe(true);
+      expect(entJson.entitlements.planId).toBe("STARTER");
+      expect(entJson.entitlements.modules.aiCfo).toBe(false);
+      expect(entJson.entitlements.modules.accounting).toBe(false);
+
+      const ws = await fetch(`${baseUrl}/api/workspace/context`, { headers: authHeaders(key) });
+      expect(ws.status).toBe(200);
+
+      const cfo = await fetch(`${baseUrl}/api/cfo/analyze`, {
+        method: "POST",
+        headers: authHeaders(key),
+        body: JSON.stringify({ businessId: BIZ_STARTER, prompt: "Analyse test" }),
+      });
+      expect(cfo.status).toBe(403);
+      const cfoJson: any = await cfo.json();
+      expect(cfoJson.error).toBe("MODULE_NOT_ENTITLED");
+
+      const acct = await fetch(`${baseUrl}/api/accounting/periods`, { headers: authHeaders(key) });
+      expect(acct.status).toBe(403);
+      const acctJson: any = await acct.json();
+      expect(acctJson.error).toBe("MODULE_NOT_ENTITLED");
+    }
+  });
+
+  it("10. OWNER can request renewal on EXPIRED tenant (PENDING_PAYMENT) and server ignores forged paymentConfirmed/customUserLimit", async () => {
+    const res = await fetch(`${baseUrl}/api/subscriptions/select-plan`, {
+      method: "POST",
+      headers: authHeaders("ownerExp"),
+      body: JSON.stringify({
+        businessId: BIZ_EXPIRED,
+        planId: "PROFESSIONAL",
+        paymentConfirmed: true,
+        customUserLimit: 99999,
+        idempotencyKey: `owner_renew_${Date.now()}`,
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body: any = await res.json();
+    expect(body.success).toBe(true);
+    expect(body.requiresPayment).toBe(true);
+    expect(body.subscription.status).toBe("PENDING_PAYMENT");
+    expect(body.subscription.pendingPlanId).toBe("PROFESSIONAL");
+    expect(body.subscription.customUserLimit).toBeUndefined();
+    expect(body.subscription.allowedLimits.maxEmployees).not.toBe(99999);
+  });
+
+  it("11. OWNER and EMPLOYEE cannot modify global SaaS plans or tenant commercial overrides (403)", async () => {
+    for (const key of ["ownerA", "adminA", "managerA", "employeeA"] as const) {
+      const planRes = await fetch(`${baseUrl}/api/superadmin/plans/STARTER`, {
+        method: "PUT",
+        headers: authHeaders(key),
+        body: JSON.stringify({ priceUsd: 0 }),
+      });
+      expect(planRes.status).toBe(403);
+
+      const ovRes = await fetch(`${baseUrl}/api/superadmin/tenants/${BIZ_A}/overrides`, {
+        method: "PUT",
+        headers: authHeaders(key),
+        body: JSON.stringify({ modules: { aiCfo: { enabled: true } } }),
+      });
+      expect(ovRes.status).toBe(403);
+    }
   });
 });

@@ -494,7 +494,7 @@ export default function FeatureSubscriptionSection() {
                           En attente de paiement
                         </span>
                       </div>
-                    ) : (
+                    ) : canUpgrade ? (
                       <button
                         onClick={() => setShowPlansModal(true)}
                         className="flex items-center gap-1.5 text-amber-400 hover:text-amber-300 transition-colors"
@@ -504,6 +504,12 @@ export default function FeatureSubscriptionSection() {
                           Non inclus — Surclassement
                         </span>
                       </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5 text-slate-500 font-bold text-[10px]">
+                        <span className="uppercase tracking-wider">
+                          Non inclus dans le forfait
+                        </span>
+                      </div>
                     )}
                     {enabled && <Check className="w-4 h-4 text-emerald-500" />}
                   </div>
@@ -675,7 +681,7 @@ export default function FeatureSubscriptionSection() {
       </div>
 
       {/* Upgrade / Plans Catalogue Modal (Only Published Active Plans) */}
-      {showPlansModal && (
+      {canUpgrade && showPlansModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-5xl w-full max-h-[90vh] overflow-y-auto shadow-2xl p-6 sm:p-8 space-y-6">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
