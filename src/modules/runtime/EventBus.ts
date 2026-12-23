@@ -35,7 +35,12 @@ class EnterpriseEventBus {
       event.type === "SYSTEM_INIT" ||
       event.type === "ModuleLoaded" ||
       event.type === "RuntimeStatusChanged" ||
-      event.type === "Heartbeat";
+      event.type === "Heartbeat" ||
+      (
+        event.type === "CACHE_SWEEP_COMPLETE" &&
+        event.module === "CacheInvalidationService" &&
+        event.aggregate === "SystemCache"
+      );
 
     const bizId = event.businessId || (event.payload as any)?.business_id || (event.payload as any)?.businessId;
     if (bizId && bizId !== "global") {
