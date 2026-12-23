@@ -213,10 +213,11 @@ describeIfEmulator("Gate 14B/14C — Firestore Rules 12-Scenario RBAC & Ledger M
         status: "ACTIVE"
       });
 
-      // Ledger transactions (company-level, emp1-owned, emp2-owned, other tenant)
+      // Ledger transactions (company-level br_1, emp1-owned, emp2-owned, other tenant)
       await setDoc(doc(db, "ledger_transactions", "tx_biz_a"), {
         id: "tx_biz_a",
         business_id: "biz_a",
+        branch_id: "br_1",
         amount: 1000,
         currency: "HTG",
         date: "2026-12-15"
@@ -259,6 +260,7 @@ describeIfEmulator("Gate 14B/14C — Firestore Rules 12-Scenario RBAC & Ledger M
       await setDoc(doc(db, "internal_transfers", "tr_biz_a"), {
         id: "tr_biz_a",
         business_id: "biz_a",
+        branch_id: "br_1",
         status: "PENDING_APPROVAL",
         amount: 5000
       });
@@ -435,37 +437,63 @@ describeIfEmulator("Gate 14B/14C — Firestore Rules 12-Scenario RBAC & Ledger M
     );
   });
 
-  it("Gate 14C Ledger Matrix: all authorized roles read tenant ledger (get + list), writes denied, cross-tenant denied", async () => {
-    const tenantReaderUids = [
+  it("Gate 14C Ledger Matrix: tenant-wide roles read full tenant ledger, branch-scoped roles read own branch only, writes & cross-tenant denied", async () => {
+    const tenantWideUids = [
       "uid_owner_a",
-      "uid_manager_a",
       "uid_accountant_a",
       "uid_auditor_a",
-      "uid_junior_teller_a",
-      "uid_senior_teller_a",
-      "uid_head_teller_a",
       "uid_mht_a"
     ];
+    const branchScopedUids = [
+      "uid_manager_a",
+      "uid_junior_teller_a",
+      "uid_senior_teller_a",
+      "uid_head_teller_a"
+    ];
 
-    for (const uid of tenantReaderUids) {
+    for (const uid of tenantWideUids) {
       const db = testEnv.authenticatedContext(uid, {
         email: `${uid}@biz.test`,
         email_verified: true
       }).firestore();
 
-      // Own-tenant get + list allowed
       await assertSucceeds(getDoc(doc(db, "ledger_transactions", "tx_biz_a")));
       await assertSucceeds(
         getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", "biz_a")))
       );
-
-      // Cross-tenant get + list strictly denied
       await assertFails(getDoc(doc(db, "ledger_transactions", "tx_biz_b")));
       await assertFails(
         getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", "biz_b")))
       );
+      await assertFails(setDoc(doc(db, "ledger_transactions", `tx_new_${uid}`), { business_id: "biz_a" }));
+      await assertFails(updateDoc(doc(db, "ledger_transactions", "tx_biz_a"), { amount: 1 }));
+      await assertFails(deleteDoc(doc(db, "ledger_transactions", "tx_biz_a")));
+    }
 
-      // Client create, update, delete strictly denied
+    for (const uid of branchScopedUids) {
+      const db = testEnv.authenticatedContext(uid, {
+        email: `${uid}@biz.test`,
+        email_verified: true
+      }).firestore();
+
+      await assertSucceeds(getDoc(doc(db, "ledger_transactions", "tx_biz_a")));
+      await assertSucceeds(
+        getDocs(
+          query(
+            collection(db, "ledger_transactions"),
+            where("business_id", "==", "biz_a"),
+            where("branch_id", "==", "br_1")
+          )
+        )
+      );
+      // Unscoped tenant-wide list strictly denied for branch-scoped roles (Gate TILL-02C)
+      await assertFails(
+        getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", "biz_a")))
+      );
+      await assertFails(getDoc(doc(db, "ledger_transactions", "tx_biz_b")));
+      await assertFails(
+        getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", "biz_b")))
+      );
       await assertFails(setDoc(doc(db, "ledger_transactions", `tx_new_${uid}`), { business_id: "biz_a" }));
       await assertFails(updateDoc(doc(db, "ledger_transactions", "tx_biz_a"), { amount: 1 }));
       await assertFails(deleteDoc(doc(db, "ledger_transactions", "tx_biz_a")));

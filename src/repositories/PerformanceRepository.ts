@@ -87,8 +87,11 @@ export class PerformanceRepository {
     );
 
     try {
-      // Indexed bounded query on ledger_transactions: (business_id ASC, date DESC)
+      // Indexed bounded query on ledger_transactions: (business_id ASC, [branch_id ASC], date DESC)
       const txConstraints: QueryConstraint[] = [where("business_id", "==", businessId)];
+      if (filters?.branchId && filters.branchId !== "ALL") {
+        txConstraints.push(where("branch_id", "==", filters.branchId));
+      }
       if (bounds.queryStartDate) txConstraints.push(where("date", ">=", bounds.queryStartDate));
       if (bounds.queryEndDate) txConstraints.push(where("date", "<=", bounds.queryEndDate));
       txConstraints.push(orderBy("date", "desc"), limit(bounds.limits.transactions));

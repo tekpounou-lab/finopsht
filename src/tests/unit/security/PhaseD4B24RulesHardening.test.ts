@@ -30,10 +30,11 @@ describe("Phase D4-B-2.4: Firestore Security Rules Client Write Protection Suite
       expect(match).not.toBeNull();
     });
 
-    it("1.2 preserves tenant-scoped read access for legitimate UI queries", () => {
+    it("1.2 enforces branch & role-scoped read access for /internal_transfers", () => {
       expect(match).not.toBeNull();
       const block = match![1];
-      expect(block).toContain("allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));");
+      expect(block).toContain("allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadInternalTransferDoc(resource.data)));");
+      expect(block).toContain("allow list: if isAuthenticated() && (isSuperAdmin() || canReadInternalTransferDoc(resource.data));");
     });
 
     it("1.3 explicitly denies direct client create and delete", () => {
@@ -65,10 +66,11 @@ describe("Phase D4-B-2.4: Firestore Security Rules Client Write Protection Suite
       expect(match).not.toBeNull();
     });
 
-    it("2.2 preserves tenant-scoped read access", () => {
+    it("2.2 enforces branch & role-scoped read access for /cash_transfers", () => {
       expect(match).not.toBeNull();
       const block = match![1];
-      expect(block).toContain("allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));");
+      expect(block).toContain("allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadInternalTransferDoc(resource.data)));");
+      expect(block).toContain("allow list: if isAuthenticated() && (isSuperAdmin() || canReadInternalTransferDoc(resource.data));");
     });
 
     it("2.3 explicitly denies direct client create, update, and delete", () => {

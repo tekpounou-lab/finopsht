@@ -110,7 +110,12 @@ export class TillSessionAdminService {
   public static async closeSessionWithAdmin(
     adminDb: any,
     params: CloseSessionParams
-  ): Promise<{ till: CashTill; session: TillSession; varianceLedgerTx?: LedgerTransaction }> {
+  ): Promise<{
+    till: CashTill;
+    session: TillSession;
+    varianceLedgerTx?: LedgerTransaction;
+    remittanceTransfer?: InternalTransfer;
+  }> {
     const lockKeys = [`session:${params.sessionId}`];
     if (params.tillId) lockKeys.push(`till:${params.tillId}`);
 
@@ -230,12 +235,30 @@ export class TillSessionAdminService {
           }
         }
 
-        if (params.remitToSafeId && params.remitToSafeId.trim()) {
-          const safeRef = adminDb.doc(`branch_safes/${params.remitToSafeId.trim()}`);
+        if (
+          params.remitToSafeId !== undefined &&
+          params.remitToSafeId !== null &&
+          typeof params.remitToSafeId !== "string"
+        ) {
+          throw new FinopsException(
+            "INVALID_REMITTANCE_SAFE_ID",
+            "L'identifiant du coffre de remise (remitToSafeId) doit être une chaîne valide."
+          );
+        }
+        const cleanRemitSafeId =
+          typeof params.remitToSafeId === "string" ? params.remitToSafeId.trim() : "";
+        const remitTransferId = `trf_remit_${params.sessionId}`;
+        const remitTransferRef = adminDb.doc(`internal_transfers/${remitTransferId}`);
+        let existingRemittanceTransferExists = false;
+
+        if (cleanRemitSafeId) {
+          const safeRef = adminDb.doc(`branch_safes/${cleanRemitSafeId}`);
           const safeSnap = await tx.get(safeRef);
           if (safeSnap?.exists) {
-            remitSafe = { id: safeSnap.id || params.remitToSafeId.trim(), ...safeSnap.data() } as BranchSafe;
+            remitSafe = { id: safeSnap.id || cleanRemitSafeId, ...safeSnap.data() } as BranchSafe;
           }
+          const existingRemitSnap = await tx.get(remitTransferRef);
+          existingRemittanceTransferExists = Boolean(existingRemitSnap?.exists);
         }
 
         if (
@@ -270,6 +293,7 @@ export class TillSessionAdminService {
           customerTransfers,
           existingVarianceGlExists,
           existingVarianceOutboxExists,
+          existingRemittanceTransferExists,
           availableAccountCodes,
           remitSafe,
           now
@@ -290,10 +314,47 @@ export class TillSessionAdminService {
           });
         }
 
+        if (evaluated.remittanceTransfer) {
+          const cleanRemitTransfer = stripUndefined(evaluated.remittanceTransfer);
+          tx.set(remitTransferRef, cleanRemitTransfer);
+          const remitLogId = `flog_remit_${params.sessionId}`;
+          const remitLogPayload = {
+            id: remitLogId,
+            business_id: evaluated.closedTill.business_id,
+            action: "TILL_CLOSURE_REMITTANCE_CREATED",
+            actorId: verifiedParams.operatorId,
+            timestamp: now,
+            details: `Remise de clôture TTS [${cleanRemitTransfer.reference}] créée en PENDING_RECEIPT : ${cleanRemitTransfer.source_name} -> ${cleanRemitTransfer.destination_name} (${cleanRemitTransfer.amount_cents} ¢ ${cleanRemitTransfer.currency}).`,
+            afterState: {
+              sessionId: params.sessionId,
+              transferId: cleanRemitTransfer.id,
+              reference: cleanRemitTransfer.reference,
+              destinationSafeId: cleanRemitTransfer.destination_id,
+              amountCents: cleanRemitTransfer.amount_cents,
+              currency: cleanRemitTransfer.currency,
+              status: "PENDING_RECEIPT",
+              reservationStatus: "RESERVED"
+            },
+            keyVersion: "v2_server"
+          };
+          const remitSignature = await computeHMACSignature(
+            remitLogPayload,
+            getForensicHMACSecretKey(evaluated.closedTill.business_id)
+          );
+          tx.set(adminDb.doc(`forensic_logs/${remitLogId}`), {
+            ...remitLogPayload,
+            userName: verifiedParams.operatorName || verifiedParams.operatorId,
+            userRole: verifiedParams.operatorRole || "TELLER",
+            signature: remitSignature,
+            _server_timestamp: now
+          });
+        }
+
         return {
           till: evaluated.closedTill,
           session: evaluated.closedSession,
           varianceLedgerTx: evaluated.varianceLedgerTx,
+          remittanceTransfer: evaluated.remittanceTransfer,
           expectedClosingCents: evaluated.expectedClosingCents,
           discrepancyCents: evaluated.discrepancyCents,
           varianceType: evaluated.varianceType
@@ -317,7 +378,9 @@ export class TillSessionAdminService {
           expectedClosingCents: result.expectedClosingCents,
           actualClosingCents: params.actualClosingCents,
           discrepancyCents: result.discrepancyCents,
-          varianceLedgerTxId: result.varianceLedgerTx?.id || null
+          varianceLedgerTxId: result.varianceLedgerTx?.id || null,
+          remittedSafeId: result.session.remitted_safe_id || null,
+          remittanceTransferId: result.remittanceTransfer?.id || null
         },
         timestamp: now
       });
@@ -325,7 +388,8 @@ export class TillSessionAdminService {
       return {
         till: result.till,
         session: result.session,
-        varianceLedgerTx: result.varianceLedgerTx
+        varianceLedgerTx: result.varianceLedgerTx,
+        ...(result.remittanceTransfer ? { remittanceTransfer: result.remittanceTransfer } : {})
       };
     } finally {
       if (extraTillLock) {

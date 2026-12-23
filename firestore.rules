@@ -450,6 +450,103 @@ service cloud.firestore {
         isBranchScopedCashAuthorizedForBiz(oldData, oldBiz);
     }
 
+    // === GATE TILL-02C: BRANCH & ROLE-SCOPED CASH/TILL/LEDGER/FORENSIC READ HELPERS ===
+    // Flat single-pass let bindings (<= 9 vars/fn, well below Firestore's 10-var & 1000-expr limits).
+    function isDocBranchAllowed(br, actorBr, prof) {
+      return br is string && br != '' && (
+        (actorBr != '' && br == actorBr) ||
+        br in prof.get('authorizedBranchIds', []) ||
+        br in prof.get('authorizedBranches', [])
+      );
+    }
+
+    function hasBranchAllowlist(prof) {
+      return (prof.get('authorizedBranchIds', []) is list && prof.get('authorizedBranchIds', []).size() > 0) ||
+        (prof.get('authorizedBranches', []) is list && prof.get('authorizedBranches', []).size() > 0);
+    }
+
+    function canReadCashDoc(data) {
+      let b = getBusinessId(data);
+      let tok = request.auth.token;
+      let prof = hasUserData() ? getMyProfile() : {};
+      let role = tok.get('role', '') != '' ? tok.get('role', '').lower() : prof.get('role', '').lower();
+      let actorBiz = tok.get('businessId', tok.get('business_id', '')) != ''
+        ? tok.get('businessId', tok.get('business_id', ''))
+        : (prof.get('businessId', '') != '' ? prof.get('businessId', '') : prof.get('business_id', ''));
+      let actorBr = tok.get('branch_id', tok.get('branchId', '')) != ''
+        ? tok.get('branch_id', tok.get('branchId', ''))
+        : prof.get('branch_id', prof.get('branchId', ''));
+      let brOk = isDocBranchAllowed(data.get('branch_id', data.get('branchId', '')), actorBr, prof);
+      return isAuthenticated() && !(b in ['none', '', null]) && (
+        (actorBiz == b && (
+          role in ['owner', 'owner_admin', 'admin', 'accountant', 'auditor'] ||
+          (role == 'master_head_teller' && (!hasBranchAllowlist(prof) || brOk)) ||
+          (role in ['manager', 'head_teller', 'senior_teller', 'junior_teller', 'teller'] && brOk)
+        )) ||
+        isDocBusinessOwner(b)
+      );
+    }
+
+    function canReadInternalTransferDoc(data) {
+      let b = getBusinessId(data);
+      let tok = request.auth.token;
+      let prof = hasUserData() ? getMyProfile() : {};
+      let role = tok.get('role', '') != '' ? tok.get('role', '').lower() : prof.get('role', '').lower();
+      let actorBiz = tok.get('businessId', tok.get('business_id', '')) != ''
+        ? tok.get('businessId', tok.get('business_id', ''))
+        : (prof.get('businessId', '') != '' ? prof.get('businessId', '') : prof.get('business_id', ''));
+      let actorBr = tok.get('branch_id', tok.get('branchId', '')) != ''
+        ? tok.get('branch_id', tok.get('branchId', ''))
+        : prof.get('branch_id', prof.get('branchId', ''));
+      let brOk = isDocBranchAllowed(data.get('branch_id', data.get('branchId', '')), actorBr, prof) ||
+        isDocBranchAllowed(data.get('source_branch_id', data.get('sourceBranchId', '')), actorBr, prof) ||
+        isDocBranchAllowed(data.get('destination_branch_id', data.get('destinationBranchId', '')), actorBr, prof);
+      return isAuthenticated() && !(b in ['none', '', null]) && (
+        (actorBiz == b && (
+          role in ['owner', 'owner_admin', 'admin', 'accountant', 'auditor'] ||
+          (role == 'master_head_teller' && (!hasBranchAllowlist(prof) || brOk)) ||
+          (role in ['manager', 'head_teller', 'senior_teller', 'junior_teller', 'teller'] && brOk)
+        )) ||
+        isDocBusinessOwner(b)
+      );
+    }
+
+    function canReadBranchSafeDoc(data) {
+      let b = getBusinessId(data);
+      let tok = request.auth.token;
+      let prof = hasUserData() ? getMyProfile() : {};
+      let role = tok.get('role', '') != '' ? tok.get('role', '').lower() : prof.get('role', '').lower();
+      let actorBiz = tok.get('businessId', tok.get('business_id', '')) != ''
+        ? tok.get('businessId', tok.get('business_id', ''))
+        : (prof.get('businessId', '') != '' ? prof.get('businessId', '') : prof.get('business_id', ''));
+      let actorBr = tok.get('branch_id', tok.get('branchId', '')) != ''
+        ? tok.get('branch_id', tok.get('branchId', ''))
+        : prof.get('branch_id', prof.get('branchId', ''));
+      let brOk = isDocBranchAllowed(data.get('branch_id', data.get('branchId', '')), actorBr, prof);
+      // Tellers (incl. HEAD_TELLER / MASTER_HEAD_TELLER) are strictly denied direct branch_safes reads.
+      return isAuthenticated() && !(b in ['none', '', null]) && (
+        (actorBiz == b && (
+          role in ['owner', 'owner_admin', 'admin', 'accountant', 'auditor'] ||
+          (role == 'manager' && brOk)
+        )) ||
+        isDocBusinessOwner(b)
+      );
+    }
+
+    function canReadForensicLogDoc(data) {
+      let b = getBusinessId(data);
+      let tok = request.auth.token;
+      let prof = hasUserData() ? getMyProfile() : {};
+      let role = tok.get('role', '') != '' ? tok.get('role', '').lower() : prof.get('role', '').lower();
+      let actorBiz = tok.get('businessId', tok.get('business_id', '')) != ''
+        ? tok.get('businessId', tok.get('business_id', ''))
+        : (prof.get('businessId', '') != '' ? prof.get('businessId', '') : prof.get('business_id', ''));
+      return isAuthenticated() && !(b in ['none', '', null]) && (
+        (actorBiz == b && role in ['owner', 'owner_admin', 'admin', 'auditor']) ||
+        isDocBusinessOwner(b)
+      );
+    }
+
     function getActorRoleLower() {
       let tokRole = request.auth.token.get('role', '');
       return tokRole != ''
@@ -764,8 +861,8 @@ service cloud.firestore {
     }
 
     match /forensic_logs/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadForensicLogDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadForensicLogDoc(resource.data));
       allow create: if false; // Server-authoritative Admin SDK only (blocks client-forged forensic seals)
       allow update, delete: if false;
     }
@@ -1410,44 +1507,45 @@ service cloud.firestore {
 
     // === CASH MANAGEMENT & TREASURY ===
     match /cash_tills/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/cash/tills, /api/cash/sessions/*, /api/cash/teller-transactions)
     }
 
     match /cash_registers/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // P0-2.7: Legacy alias locked to Server Admin SDK only; getBusinessId(request.resource.data) == getBusinessId(resource.data)
     }
 
     match /branch_safes/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadBranchSafeDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadBranchSafeDoc(resource.data));
       allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/cash/safes, /api/transfers/internal/*)
     }
 
     match /till_sessions/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // P0-2.5: Server Admin SDK only (/api/cash/sessions/*)
     }
 
     match /internal_transfers/{id} {
-      allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadInternalTransferDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadInternalTransferDoc(resource.data));
       allow create, delete: if false; // Forced through trusted server API /api/cash/transfers/internal/* (Server Admin SDK only)
       allow update: if false; // Denied to client SDK; getBusinessId(request.resource.data) == getBusinessId(resource.data)
     }
 
     match /teller_transactions/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // Immutable financial transaction records (Server Admin SDK only)
     }
 
     match /customer_transfers/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // Forced through trusted server API /api/cash/transfers/*
     }
 
@@ -1465,26 +1563,27 @@ service cloud.firestore {
     }
 
     match /cash_transfers/{id} {
-      allow read: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadInternalTransferDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadInternalTransferDoc(resource.data));
       allow create, delete: if false; // Forced through trusted server API /api/cash/transfers/* (Server Admin SDK only)
       allow update: if false; // Denied to client SDK; getBusinessId(request.resource.data) == getBusinessId(resource.data)
     }
 
     match /cash_settlements/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // P0-2.7: Server Admin SDK only (/api/cash/settlements)
     }
 
     match /cash_movements/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // V2 Hardening: Server Admin SDK only (zero client-side cash movement bypass)
     }
 
     match /cash_closures/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadCashDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadCashDoc(resource.data));
       allow create, update, delete: if false; // V2 Hardening: Server Admin SDK only (unified closure via /api/cash/sessions/close)
     }
 
@@ -1567,24 +1666,24 @@ service cloud.firestore {
     function canReadLedgerTransaction(data) {
       let d = data;
       let b = getBusinessId(d);
-      let role = getActorRoleLower();
-      return isAuthenticated() && (
-        isSuperAdmin() ||
-        (
-          !(b in ['none', '', null]) && (
-            (
-              hasTokenOrProfileTenant(b) && (
-                role in [
-                  'owner', 'admin', 'manager', 'owner_admin',
-                  'accountant', 'hr_payroll', 'auditor',
-                  'head_teller', 'master_head_teller', 'senior_teller', 'junior_teller', 'teller'
-                ] ||
-                isSelfEmployeeRecord(d)
-              )
-            ) ||
-            isDocBusinessOwner(b)
-          )
-        )
+      let tok = request.auth.token;
+      let prof = hasUserData() ? getMyProfile() : {};
+      let role = tok.get('role', '') != '' ? tok.get('role', '').lower() : prof.get('role', '').lower();
+      let actorBiz = tok.get('businessId', tok.get('business_id', '')) != ''
+        ? tok.get('businessId', tok.get('business_id', ''))
+        : (prof.get('businessId', '') != '' ? prof.get('businessId', '') : prof.get('business_id', ''));
+      let actorBr = tok.get('branch_id', tok.get('branchId', '')) != ''
+        ? tok.get('branch_id', tok.get('branchId', ''))
+        : prof.get('branch_id', prof.get('branchId', ''));
+      let brOk = isDocBranchAllowed(d.get('branch_id', d.get('branchId', '')), actorBr, prof);
+      return isAuthenticated() && !(b in ['none', '', null]) && (
+        (actorBiz == b && (
+          role in ['owner', 'owner_admin', 'admin', 'accountant', 'hr_payroll', 'auditor'] ||
+          (role == 'master_head_teller' && (!hasBranchAllowlist(prof) || brOk)) ||
+          (role in ['manager', 'head_teller', 'senior_teller', 'junior_teller', 'teller'] && brOk) ||
+          isSelfEmployeeRecord(d)
+        )) ||
+        isDocBusinessOwner(b)
       );
     }
 

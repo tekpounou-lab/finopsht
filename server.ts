@@ -1191,7 +1191,11 @@ export async function createApp() {
     ) {
       return 403;
     }
-    if (code === "TILL_NOT_FOUND" || code === "TRANSACTION_TYPE_NOT_FOUND") return 404;
+    if (
+      code === "TILL_NOT_FOUND" ||
+      code === "TRANSACTION_TYPE_NOT_FOUND" ||
+      code === "SAFE_MANAGER_NOT_FOUND"
+    ) return 404;
     if (
       code === "TILL_ALREADY_OPEN" ||
       code === "TILL_LOCKED" ||
@@ -1207,6 +1211,8 @@ export async function createApp() {
       code === "DUPLICATE_CURRENCY_ASSIGNMENT" ||
       code === "INSUFFICIENT_TILL_BALANCE" ||
       code === "INSUFFICIENT_AVAILABLE_BALANCE" ||
+      code === "SAFE_PENDING_TRANSFERS_BLOCKADE" ||
+      code === "SAFE_MANAGER_INACTIVE" ||
       code === "IDEMPOTENCY_ACTOR_MISMATCH" ||
       code === "IDEMPOTENCY_OPERATION_MISMATCH" ||
       code === "IDEMPOTENCY_PAYLOAD_MISMATCH" ||
@@ -1327,7 +1333,9 @@ export async function createApp() {
   });
 
   // V2: Authoritative Server-Side Till Balance (GL + pending_reserved + available_balance)
-  app.get("/api/cash/tills/:tillId/balance", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  // Gate TILL-02A (P0-4): Active unique session (FTDS) required; device check intentionally NOT enforced on read-only GETs
+  // so authorized consultation sessions remain usable while unauthenticated/revoked/stale sessions are rejected (401).
+  app.get("/api/cash/tills/:tillId/balance", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId =
         typeof req.query.businessId === "string"
@@ -1353,7 +1361,8 @@ export async function createApp() {
   });
 
   // V2: Authoritative Server-Side Till Statement (paginated >1,000 rows, independent display filter, Haiti timezone)
-  app.get("/api/cash/tills/:tillId/statement", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  // Gate TILL-02A (P0-4): Active unique session (FTDS) required; device check intentionally NOT enforced on read-only GETs.
+  app.get("/api/cash/tills/:tillId/statement", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId =
         typeof req.query.businessId === "string"
@@ -1398,7 +1407,8 @@ export async function createApp() {
   });
 
   // Unified Operational Cashier Context (server-verified till, session, role/profile, allowed catalog & accounting preview)
-  app.get("/api/cash/tills/:tillId/operational-context", authenticateToken, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
+  // Gate TILL-02A (P0-4): Active unique session (FTDS) required; device check intentionally NOT enforced on read-only GETs.
+  app.get("/api/cash/tills/:tillId/operational-context", authenticateToken, requireActiveUniqueSession, requireModuleEntitlement("cashManagement"), async (req: AuthenticatedRequest, res) => {
     try {
       const businessId =
         typeof req.query.businessId === "string"
@@ -1624,6 +1634,8 @@ export async function createApp() {
         claimedOperatorProfile: body.operatorProfile ?? body.claimedProfile ?? closeProfileInfo.rawValue,
         authenticatedUid: req.user.uid,
         notes: body.notes,
+        remitToSafeId: body.remitToSafeId,
+        remitAmountCents: body.remitAmountCents,
         idempotencyKey: body.idempotencyKey
       });
 
@@ -1697,10 +1709,12 @@ export async function createApp() {
         code === "TILL_NOT_OPEN" ||
         code === "ACTIVE_SESSION_MISMATCH" ||
         code === "DUPLICATE_VARIANCE_GL_ENTRY" ||
+        code === "DUPLICATE_REMITTANCE_TRANSFER" ||
         code === "PENDING_TRANSFERS_BLOCKADE" ||
         code === "CONCURRENT_CLOSURE_CONFLICT" ||
         code === "TILL_BALANCE_DIVERGENCE" ||
-        code === "SAFE_NOT_ACTIVE"
+        code === "SAFE_NOT_ACTIVE" ||
+        code === "INSUFFICIENT_AVAILABLE_BALANCE"
       ) {
         return res.status(409).json({
           success: false,
@@ -1733,7 +1747,9 @@ export async function createApp() {
         code === "INVALID_VARIANCE_LEDGER_ENTRY" ||
         code === "MISSING_VARIANCE_ACCOUNT" ||
         code === "MISSING_BRANCH_SCOPE" ||
-        code === "REMITTANCE_SAFE_NOT_FOUND"
+        code === "REMITTANCE_SAFE_NOT_FOUND" ||
+        code === "INVALID_REMITTANCE_SAFE_ID" ||
+        code === "INVALID_REMITTANCE_AMOUNT"
       ) {
         return res.status(400).json({
           success: false,

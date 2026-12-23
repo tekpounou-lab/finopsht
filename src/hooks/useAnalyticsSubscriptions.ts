@@ -36,6 +36,8 @@ export interface AnalyticsSubscriptions {
   error: string | null;
 }
 
+import { canMountGlobalLedgerListener } from "./useRealtimeEnterpriseSync";
+
 export const ANALYTICS_LEDGER_LIMIT = 500;
 
 /**
@@ -79,7 +81,10 @@ export function buildAnalyticsLedgerQuery(businessId: string) {
   );
 }
 
-export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscriptions {
+export function useAnalyticsSubscriptions(
+  businessId: string,
+  role?: string | null
+): AnalyticsSubscriptions {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
@@ -160,20 +165,26 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       }
     );
 
-    // 2. Transactions query (Gate 15A O-02: deterministic Firestore orderBy("date", "desc") BEFORE limit(500),
-    //    backed by Production-READY composite index CICAgJiUpoMK: business_id ASC, date DESC)
-    const qTx = buildAnalyticsLedgerQuery(businessId);
-    const unsubTx = FirestoreRealtimeManager.registerListener(
-      `transactions:${businessId}:date:desc:${ANALYTICS_LEDGER_LIMIT}`,
-      "transactions",
-      qTx,
-      (data) => {
-        const sorted = sortAnalyticsLedgerTransactions(data as LedgerTransaction[], ANALYTICS_LEDGER_LIMIT);
-        console.debug(`[useAnalyticsSubscriptions] Loaded ${sorted.length} transactions`);
-        setTransactions(sorted);
-        setLoadingStates((prev) => ({ ...prev, tx: false }));
-      }
-    );
+    // 2. Transactions query (Gate 15A O-02 + Gate TILL-02C: skip tenant-wide listener for roles without global ledger access)
+    const allowGlobalLedger = role === undefined || role === null ? true : canMountGlobalLedgerListener(role);
+    let unsubTx = () => {};
+    if (allowGlobalLedger) {
+      const qTx = buildAnalyticsLedgerQuery(businessId);
+      unsubTx = FirestoreRealtimeManager.registerListener(
+        `transactions:${businessId}:date:desc:${ANALYTICS_LEDGER_LIMIT}`,
+        "transactions",
+        qTx,
+        (data) => {
+          const sorted = sortAnalyticsLedgerTransactions(data as LedgerTransaction[], ANALYTICS_LEDGER_LIMIT);
+          console.debug(`[useAnalyticsSubscriptions] Loaded ${sorted.length} transactions`);
+          setTransactions(sorted);
+          setLoadingStates((prev) => ({ ...prev, tx: false }));
+        }
+      );
+    } else {
+      setTransactions([]);
+      setLoadingStates((prev) => ({ ...prev, tx: false }));
+    }
 
     // 3. Attendance queries (combining attendance_logs and attendance_records)
     let logsDataArr: AttendanceRecord[] = [];
@@ -327,7 +338,7 @@ export function useAnalyticsSubscriptions(businessId: string): AnalyticsSubscrip
       unsubCont();
       unsubInvoices();
     };
-  }, [businessId]);
+  }, [businessId, role]);
 
   const isLoading = useMemo(() => {
     return Object.values(loadingStates).some((loading) => loading);

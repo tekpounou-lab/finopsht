@@ -28,6 +28,50 @@ import {
   clearResilientCache
 } from "../utils/resilientFirestore";
 
+export interface CashReadScopeOptions {
+  forceRefresh?: boolean;
+  branchId?: string;
+  branchIds?: string[];
+  role?: string | null;
+}
+
+const TELLER_SAFE_DENY_ROLES = new Set([
+  "JUNIOR_TELLER",
+  "SENIOR_TELLER",
+  "TELLER",
+  "HEAD_TELLER",
+  "MASTER_HEAD_TELLER"
+]);
+
+function buildBranchScopeConstraints(options?: CashReadScopeOptions): {
+  constraints: any[];
+  scopeKey: string;
+} {
+  const singleBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+  const multiBranches = Array.isArray(options?.branchIds)
+    ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
+    : [];
+  if (singleBranch) {
+    return {
+      constraints: [where("branch_id", "==", singleBranch)],
+      scopeKey: `br:${singleBranch}`
+    };
+  }
+  if (multiBranches.length === 1) {
+    return {
+      constraints: [where("branch_id", "==", multiBranches[0])],
+      scopeKey: `br:${multiBranches[0]}`
+    };
+  }
+  if (multiBranches.length > 1) {
+    return {
+      constraints: [where("branch_id", "in", multiBranches)],
+      scopeKey: `brs:${multiBranches.join(",")}`
+    };
+  }
+  return { constraints: [], scopeKey: "tenant" };
+}
+
 export class CashManagementRepository {
   static invalidateCashCache(businessId?: string): void {
     if (businessId && businessId.trim()) {
@@ -47,16 +91,18 @@ export class CashManagementRepository {
   // --- CASH TILLS (NIVEAU 3) ---
   static async getTillsByBusiness(
     businessId: string,
-    options?: { forceRefresh?: boolean }
+    options?: CashReadScopeOptions
   ): Promise<CashTill[]> {
     if (!db || !businessId) return [];
     try {
+      const { constraints, scopeKey } = buildBranchScopeConstraints(options);
       const q = query(
         collection(db, "cash_tills"),
         where("business_id", "==", businessId),
+        ...constraints,
         limit(200)
       );
-      const snap = await resilientGetDocs(q, `cash_tills:${businessId}`, {
+      const snap = await resilientGetDocs(q, `cash_tills:${businessId}:${scopeKey}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 30_000,
         forceRefresh: Boolean(options?.forceRefresh),
@@ -127,16 +173,23 @@ export class CashManagementRepository {
   // --- BRANCH SAFES (NIVEAUX 1 & 2) ---
   static async getSafesByBusiness(
     businessId: string,
-    options?: { forceRefresh?: boolean }
+    options?: CashReadScopeOptions
   ): Promise<BranchSafe[]> {
     if (!db || !businessId) return [];
+    const roleUpper = String(options?.role || "").trim().toUpperCase();
+    // Gate TILL-02C: Tellers are denied direct Firestore reads on branch_safes.
+    if (roleUpper && TELLER_SAFE_DENY_ROLES.has(roleUpper)) {
+      return [];
+    }
     try {
+      const { constraints, scopeKey } = buildBranchScopeConstraints(options);
       const q = query(
         collection(db, "branch_safes"),
         where("business_id", "==", businessId),
+        ...constraints,
         limit(200)
       );
-      const snap = await resilientGetDocs(q, `branch_safes:${businessId}`, {
+      const snap = await resilientGetDocs(q, `branch_safes:${businessId}:${scopeKey}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 30_000,
         forceRefresh: Boolean(options?.forceRefresh),
@@ -207,16 +260,18 @@ export class CashManagementRepository {
   // --- TILL SESSIONS ---
   static async getSessionsByBusiness(
     businessId: string,
-    options?: { forceRefresh?: boolean }
+    options?: CashReadScopeOptions
   ): Promise<TillSession[]> {
     if (!db || !businessId) return [];
     try {
+      const { constraints, scopeKey } = buildBranchScopeConstraints(options);
       const q = query(
         collection(db, "till_sessions"),
         where("business_id", "==", businessId),
+        ...constraints,
         limit(300)
       );
-      const snap = await resilientGetDocs(q, `till_sessions:${businessId}`, {
+      const snap = await resilientGetDocs(q, `till_sessions:${businessId}:${scopeKey}`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 20_000,
         forceRefresh: Boolean(options?.forceRefresh),
@@ -245,16 +300,56 @@ export class CashManagementRepository {
   // --- INTERNAL TRANSFERS ---
   static async getTransfersByBusiness(
     businessId: string,
-    options?: { forceRefresh?: boolean }
+    options?: CashReadScopeOptions
   ): Promise<InternalTransfer[]> {
     if (!db || !businessId) return [];
     try {
+      const singleBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+      const multiBranches = Array.isArray(options?.branchIds)
+        ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
+        : [];
+      const activeBranches = singleBranch ? [singleBranch] : multiBranches;
+
+      if (activeBranches.length > 0) {
+        const op = activeBranches.length === 1 ? "==" : "in";
+        const val = activeBranches.length === 1 ? activeBranches[0] : activeBranches;
+        const scopeKey = activeBranches.join(",");
+        const [primarySnap, srcSnap, dstSnap] = await Promise.all([
+          resilientGetDocs(
+            query(collection(db, "internal_transfers"), where("business_id", "==", businessId), where("branch_id", op, val), limit(300)),
+            `internal_transfers:${businessId}:br:${scopeKey}`,
+            { cacheTier: "OPERATIONAL", ttlMs: 20_000, forceRefresh: Boolean(options?.forceRefresh), fallbackToCache: true, throwOnNetworkFailure: false }
+          ),
+          resilientGetDocs(
+            query(collection(db, "internal_transfers"), where("business_id", "==", businessId), where("source_branch_id", op, val), limit(300)),
+            `internal_transfers:${businessId}:src:${scopeKey}`,
+            { cacheTier: "OPERATIONAL", ttlMs: 20_000, forceRefresh: Boolean(options?.forceRefresh), fallbackToCache: true, throwOnNetworkFailure: false }
+          ),
+          resilientGetDocs(
+            query(collection(db, "internal_transfers"), where("business_id", "==", businessId), where("destination_branch_id", op, val), limit(300)),
+            `internal_transfers:${businessId}:dst:${scopeKey}`,
+            { cacheTier: "OPERATIONAL", ttlMs: 20_000, forceRefresh: Boolean(options?.forceRefresh), fallbackToCache: true, throwOnNetworkFailure: false }
+          )
+        ]);
+        const deduped = new Map<string, InternalTransfer>();
+        for (const snap of [primarySnap, srcSnap, dstSnap]) {
+          for (const d of snap.docs) {
+            if (!deduped.has(d.id)) {
+              deduped.set(d.id, { id: d.id, ...d.data() } as InternalTransfer);
+            }
+          }
+        }
+        return Array.from(deduped.values()).sort(
+          (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+        );
+      }
+
       const q = query(
         collection(db, "internal_transfers"),
         where("business_id", "==", businessId),
         limit(300)
       );
-      const snap = await resilientGetDocs(q, `internal_transfers:${businessId}`, {
+      const snap = await resilientGetDocs(q, `internal_transfers:${businessId}:tenant`, {
         cacheTier: "OPERATIONAL",
         ttlMs: 20_000,
         forceRefresh: Boolean(options?.forceRefresh),
@@ -293,7 +388,8 @@ export class CashManagementRepository {
    */
   static async getTillStatementSources(
     tillId: string,
-    businessId: string
+    businessId: string,
+    options?: CashReadScopeOptions
   ): Promise<{
     till: CashTill;
     ledgerTransactions: LedgerTransaction[];
@@ -316,18 +412,36 @@ export class CashManagementRepository {
       throw new Error("Accès inter-tenant refusé pour le relevé de cette caisse.");
     }
 
-    const [glSnap, ttxSnap, trfSnap, sessSnap] = await Promise.all([
-      getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", cleanBusinessId))),
-      getDocs(query(collection(db, "teller_transactions"), where("business_id", "==", cleanBusinessId))),
-      getDocs(query(collection(db, "internal_transfers"), where("business_id", "==", cleanBusinessId))),
-      getDocs(query(collection(db, "till_sessions"), where("business_id", "==", cleanBusinessId)))
+    const { constraints } = buildBranchScopeConstraints(options);
+    const scopedBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+
+    const [glSnap, ttxSnap, trfPrimarySnap, trfSrcSnap, trfDstSnap, sessSnap] = await Promise.all([
+      getDocs(query(collection(db, "ledger_transactions"), where("business_id", "==", cleanBusinessId), ...constraints)),
+      getDocs(query(collection(db, "teller_transactions"), where("business_id", "==", cleanBusinessId), ...constraints)),
+      getDocs(query(collection(db, "internal_transfers"), where("business_id", "==", cleanBusinessId), ...constraints)),
+      scopedBranch
+        ? getDocs(query(collection(db, "internal_transfers"), where("business_id", "==", cleanBusinessId), where("source_branch_id", "==", scopedBranch)))
+        : Promise.resolve({ docs: [] } as any),
+      scopedBranch
+        ? getDocs(query(collection(db, "internal_transfers"), where("business_id", "==", cleanBusinessId), where("destination_branch_id", "==", scopedBranch)))
+        : Promise.resolve({ docs: [] } as any),
+      getDocs(query(collection(db, "till_sessions"), where("business_id", "==", cleanBusinessId), ...constraints))
     ]);
+
+    const trfMap = new Map<string, InternalTransfer>();
+    for (const s of [trfPrimarySnap, trfSrcSnap, trfDstSnap]) {
+      for (const d of s.docs) {
+        if (!trfMap.has(d.id)) {
+          trfMap.set(d.id, { id: d.id, ...d.data() } as InternalTransfer);
+        }
+      }
+    }
 
     return {
       till,
       ledgerTransactions: glSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LedgerTransaction)),
       tellerTransactions: ttxSnap.docs.map((d) => ({ id: d.id, ...d.data() } as TellerTransaction)),
-      internalTransfers: trfSnap.docs.map((d) => ({ id: d.id, ...d.data() } as InternalTransfer)),
+      internalTransfers: Array.from(trfMap.values()),
       sessions: sessSnap.docs.map((d) => ({ id: d.id, ...d.data() } as TillSession))
     };
   }

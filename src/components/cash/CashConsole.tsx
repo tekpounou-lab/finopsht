@@ -1052,11 +1052,21 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
         CashManagementRepository.invalidateCashCache(businessId);
       }
 
+      const cashReadBranchScope =
+        isBranchTeller || normalizedUserRole === "MANAGER"
+          ? effectiveActorBranchId || undefined
+          : undefined;
+      const cashReadOpts = {
+        forceRefresh,
+        branchId: cashReadBranchScope,
+        role: normalizedUserRole
+      };
+
       let [tillsData, safesData, sessionsData, transfersData] = await Promise.all([
-        CashManagementRepository.getTillsByBusiness(businessId, { forceRefresh }),
-        CashManagementRepository.getSafesByBusiness(businessId, { forceRefresh }),
-        CashManagementRepository.getSessionsByBusiness(businessId, { forceRefresh }),
-        CashManagementRepository.getTransfersByBusiness(businessId, { forceRefresh })
+        CashManagementRepository.getTillsByBusiness(businessId, cashReadOpts),
+        CashManagementRepository.getSafesByBusiness(businessId, cashReadOpts),
+        CashManagementRepository.getSessionsByBusiness(businessId, cashReadOpts),
+        CashManagementRepository.getTransfersByBusiness(businessId, cashReadOpts)
       ]);
 
       // If no tills found in Firestore and caller is an authorized supervisor/admin,
@@ -1089,7 +1099,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [businessId, actorBranchId, employees, canManageTills, hasMissingTellerBranch]);
+  }, [businessId, actorBranchId, effectiveActorBranchId, employees, canManageTills, hasMissingTellerBranch, isBranchTeller, normalizedUserRole]);
 
   const refreshCashData = useCallback(() => {
     void loadData({ forceRefresh: true });

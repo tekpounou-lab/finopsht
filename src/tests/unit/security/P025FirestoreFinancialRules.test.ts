@@ -22,21 +22,23 @@ describe("FINOPS P0-2.5 — Firestore Financial Write Lockdown Rules", () => {
     expect(helperMatch, "Missing canReadLedgerTransaction helper").not.toBeNull();
     const helperBody = helperMatch![1];
     expect(helperBody).toContain("getBusinessId(d)");
-    expect(helperBody).toContain("hasTokenOrProfileTenant(b)");
     expect(helperBody).toContain("isDocBusinessOwner(b)");
-    expect(helperBody).toContain("getActorRoleLower()");
     expect(helperBody).toContain("'accountant'");
     expect(helperBody).toContain("'auditor'");
     expect(helperBody).toContain("'master_head_teller'");
+    expect(helperBody).toContain("brOk");
     expect(helperBody).toContain("isSelfEmployeeRecord(d)");
   });
 
   it("denies all client create, update, and delete on cash_tills, branch_safes, and till_sessions", () => {
-    for (const col of ["cash_tills", "branch_safes", "till_sessions"]) {
+    for (const col of ["cash_tills", "till_sessions"]) {
       const block = getMatchBlock(col);
-      expect(block).toContain("isTenantScoped(getBusinessId(resource.data))");
+      expect(block).toContain("canReadCashDoc(resource.data)");
       expect(block).toMatch(/allow create,\s*update,\s*delete:\s*if false;/);
     }
+    const safeBlock = getMatchBlock("branch_safes");
+    expect(safeBlock).toContain("canReadBranchSafeDoc(resource.data)");
+    expect(safeBlock).toMatch(/allow create,\s*update,\s*delete:\s*if false;/);
   });
 
   it("denies all client create, update, and delete on teller_transactions, internal_transfers, customer_transfers, and forensic_logs", () => {
