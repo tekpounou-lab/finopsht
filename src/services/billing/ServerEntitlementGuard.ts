@@ -381,11 +381,16 @@ export async function savePlanCommercialServer(
   const prevPlan = prevSnap.exists ? (prevSnap.data() as SubscriptionPlanDocument) : null;
   const nextVersion = prevPlan ? Number(prevPlan.version || 1) + 1 : 1;
 
+  const rawCode = String(planInput.code || prevPlan?.code || rawId)
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, "_");
+
   const nextPlan: SubscriptionPlanDocument = {
     ...(prevPlan || {}),
     ...planInput,
     id: rawId,
-    code: rawId,
+    code: rawCode || rawId,
     name,
     description: String(planInput.description || prevPlan?.description || ""),
     price: priceUsd,

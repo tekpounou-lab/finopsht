@@ -206,14 +206,8 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
   });
 
   const handleSavePlan = useCallback(async (plan: SubscriptionPlanDocument) => {
-    try {
-      await SubscriptionPlanRepository.savePlan(plan, getAuthenticatedSuperAdminActor());
-      await loadPlans();
-      toast.success(`Forfait ${plan.name} enregistré avec succès.`);
-    } catch (err) {
-      console.error("Failed to save plan:", err);
-      toast.error("Échec de l'enregistrement du forfait.");
-    }
+    await SubscriptionPlanRepository.savePlan(plan, getAuthenticatedSuperAdminActor());
+    await loadPlans();
   }, [loadPlans]);
 
   const handleDeletePlan = useCallback(async (planId: string) => {
@@ -224,28 +218,30 @@ export function SuperAdminPlatform({ initialTab = "tenants" }: SuperAdminPlatfor
     } catch (err) {
       console.error("Failed to delete plan:", err);
       toast.error("Échec de la suppression du forfait.");
+      throw err;
     }
   }, [loadPlans]);
 
   const handleArchivePlan = useCallback(async (planId: string) => {
-    try {
-      await SubscriptionPlanRepository.archivePlan(planId, getAuthenticatedSuperAdminActor());
-      await loadPlans();
-      toast.success("Forfait archivé (abonnés existants préservés).");
-    } catch (err) {
-      console.error("Failed to archive plan:", err);
-      toast.error("Échec de l'archivage du forfait.");
-    }
+    await SubscriptionPlanRepository.archivePlan(planId, getAuthenticatedSuperAdminActor());
+    await loadPlans();
   }, [loadPlans]);
 
   const handleSeedDefaults = useCallback(async () => {
     try {
-      await SubscriptionPlanRepository.seedDefaultPlans();
+      const persisted = await SubscriptionPlanRepository.seedDefaultPlans(
+        getAuthenticatedSuperAdminActor()
+      );
       await loadPlans();
-      toast.success("Catalogue de forfaits réinitialisé avec les normes standards.");
-    } catch (err) {
+      const { FeatureResolver } = await import("../services/FeatureResolver");
+      FeatureResolver.clearCache();
+      toast.success(
+        `${persisted.length} forfait(s) standards synchronisé(s) et confirmé(s) par le serveur.`
+      );
+    } catch (err: any) {
       console.error("Failed to seed default plans:", err);
-      toast.error("Échec de la réinitialisation des forfaits.");
+      toast.error(err?.message || "Échec de la réinitialisation des forfaits.");
+      throw err;
     }
   }, [loadPlans]);
 

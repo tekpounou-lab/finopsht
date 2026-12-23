@@ -1,7 +1,8 @@
-import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, deleteDoc } from "firebase/firestore";
 import { auth, db, handleFirestoreError, isDeterministicFirestoreError, OperationType } from "../lib/firebase";
 import { ForensicLogRepository } from "./ForensicLogRepository";
 import { normalizeSaasModuleList } from "../constants/saasModules";
+import { safeFetchJson } from "../utils/safeFetch";
 import {
   PaymentGatewayType,
   PlanCommercialAuditEntry,
@@ -72,30 +73,37 @@ export class SubscriptionPlanRepository {
   private static collectionName = "subscription_plans";
 
   /**
-   * Seeds default subscription plans into Firestore collection `subscription_plans` (Super Admin only).
+   * Synchronizes the 6 standard subscription plans exclusively via the authoritative
+   * Gate 26N server pipeline (`savePlan` -> `safeFetchJson` -> `PUT /api/superadmin/plans/:planId`).
+   *
+   * Strictly fail-closed: NO direct client-side Firestore `setDoc()` write or local fallback.
+   * Returns only the server-confirmed plan documents.
    */
-  static async seedDefaultPlans(): Promise<SubscriptionPlanDocument[]> {
-    if (!auth?.currentUser) {
-      handleFirestoreError(
-        new Error("Missing or insufficient permissions: Super Admin authentication is required to seed subscription_plans."),
-        OperationType.WRITE,
-        this.collectionName
-      );
+  static async seedDefaultPlans(
+    actor?: { uid: string; email: string; name: string }
+  ): Promise<SubscriptionPlanDocument[]> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification SUPER_ADMIN requise pour synchroniser les forfaits standards.");
     }
 
+    if (actor && actor.uid && auth.currentUser.uid && actor.uid !== auth.currentUser.uid) {
+      throw new Error("Incohérence d'identité : l'acteur transmis ne correspond pas à la session authentifiée.");
+    }
+
+    const persistedPlans: SubscriptionPlanDocument[] = [];
     for (const plan of DEFAULT_SUBSCRIPTION_PLANS) {
-      try {
-        const docRef = doc(db, this.collectionName, plan.id);
-        await setDoc(docRef, {
+      const saved = await this.savePlan(
+        {
           ...plan,
-          updatedAt: serverTimestamp()
-        }, { merge: true });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `${this.collectionName}/${plan.id}`);
-      }
+          id: plan.id,
+          code: plan.code || plan.id,
+        },
+        actor
+      );
+      persistedPlans.push(saved);
     }
 
-    return [...DEFAULT_SUBSCRIPTION_PLANS].sort((a, b) => a.priceUsd - b.priceUsd);
+    return persistedPlans.sort((a, b) => a.priceUsd - b.priceUsd);
   }
 
   /**
@@ -184,156 +192,94 @@ export class SubscriptionPlanRepository {
   }
 
   /**
-   * Creates or updates a subscription plan via authoritative SUPER_ADMIN server endpoint
-   * (with version increment, changePolicy, commercial audit log & cache invalidation),
-   * falling back to direct Firestore SUPER_ADMIN write if server API is unreachable.
+   * Creates or updates a subscription plan exclusively via the authoritative SUPER_ADMIN
+   * server endpoint (`PUT /api/superadmin/plans/:planId`), forwarding the Firebase ID token,
+   * HttpOnly unique-session cookie (`credentials: "include"`), and CSRF headers via `safeFetchJson`.
+   *
+   * Strictly fail-closed: NO client-side Firestore `setDoc()` fallback is permitted on
+   * HTTP 4xx/5xx or network errors.
    */
   static async savePlan(
     plan: SubscriptionPlanDocument,
-    actor?: { uid: string; email: string; name: string }
+    _actor?: { uid: string; email: string; name: string }
   ): Promise<SubscriptionPlanDocument> {
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification SUPER_ADMIN requise pour enregistrer un forfait.");
+    }
+
     const planId = (plan.id || plan.code || `PLAN_${Date.now()}`).trim().toUpperCase();
-    const sanitizedPlan = hydratePlanDefaults(planId, plan);
+    const preservedCode = (plan.code || planId).trim().toUpperCase();
+    const sanitizedPlan = hydratePlanDefaults(planId, {
+      ...plan,
+      id: planId,
+      code: preservedCode,
+    });
 
-    // 1. Prefer authoritative server endpoint so server cache & plan_audit_logs stay 100% synchronized
-    if (typeof fetch === "function" && auth?.currentUser && typeof auth.currentUser.getIdToken === "function") {
-      try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch(`/api/superadmin/plans/${encodeURIComponent(planId)}`, {
-          method: "PUT",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(sanitizedPlan),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.success && data?.plan) {
-            const { FeatureResolver } = await import("../services/FeatureResolver");
-            FeatureResolver.clearCache();
-            return hydratePlanDefaults(data.plan.id || planId, data.plan);
-          }
-        } else if (res.status === 400 || res.status === 401 || res.status === 403) {
-          const errBody = await res.json().catch(() => ({}));
-          throw new Error(errBody?.message || `Échec sauvegarde forfait (HTTP ${res.status})`);
-        }
-      } catch (apiErr: any) {
-        if (apiErr?.message && /Permission refusée|obligatoire|positifs/i.test(apiErr.message)) {
-          throw apiErr;
-        }
-        // Network/preview fallback to direct Firestore SUPER_ADMIN write
-      }
+    const data = await safeFetchJson<{
+      success?: boolean;
+      message?: string;
+      plan?: SubscriptionPlanDocument;
+    }>(`/api/superadmin/plans/${encodeURIComponent(planId)}`, {
+      method: "PUT",
+      body: JSON.stringify(sanitizedPlan),
+    });
+
+    if (!data?.success || !data?.plan) {
+      throw new Error(data?.message || "Réponse serveur invalide lors de la sauvegarde du forfait.");
     }
 
-    try {
-      const docRef = doc(db, this.collectionName, planId);
-      const existingSnap = await getDoc(docRef).catch(() => null);
-      const prevPlan = existingSnap && existingSnap.exists() ? (existingSnap.data() as SubscriptionPlanDocument) : null;
-      const nextVersion = prevPlan ? Number(prevPlan.version || 1) + 1 : 1;
-      const persistedPlan: SubscriptionPlanDocument = {
-        ...sanitizedPlan,
-        version: nextVersion,
-        lastModifiedBy: actor ? { uid: actor.uid, email: actor.email, name: actor.name } : undefined,
-      };
-
-      await setDoc(docRef, {
-        ...persistedPlan,
-        updatedAt: serverTimestamp()
-      }, { merge: true });
-
-      // Clear local feature/entitlement caches globally
-      const { FeatureResolver } = await import("../services/FeatureResolver");
-      FeatureResolver.clearCache();
-
-      // Forensic Audit Log with before & after state
-      if (actor) {
-        const forensic = await ForensicLogRepository.createAndSignLog({
-          business_id: "GLOBAL_SUPERADMIN",
-          action: prevPlan ? "PLAN_UPDATED" : "PLAN_CREATED",
-          userId: actor.uid,
-          actorId: actor.uid,
-          userName: actor.name || "Super Admin",
-          userRole: "SUPER_ADMIN",
-          userEmail: actor.email,
-          timestamp: new Date().toISOString(),
-          ipAddress: "127.0.0.1",
-          userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "Node/SuperAdmin",
-          details: `Plan ${persistedPlan.name} (${planId} v${nextVersion}, politique ${persistedPlan.changePolicy}) mis à jour : ${persistedPlan.featuresEnabled.length} modules, limite ${persistedPlan.userLimit} collaborateurs, $${persistedPlan.priceUsd}/mois (${persistedPlan.priceHtg} HTG).`,
-          beforeState: prevPlan ? JSON.stringify(prevPlan) : undefined,
-          afterState: JSON.stringify(persistedPlan)
-        });
-        await ForensicLogRepository.writeForensicLog(forensic);
-      }
-
-      return persistedPlan;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `${this.collectionName}/${plan.id}`);
-      throw error;
-    }
+    const { FeatureResolver } = await import("../services/FeatureResolver");
+    FeatureResolver.clearCache();
+    return hydratePlanDefaults(data.plan.id || planId, data.plan);
   }
 
   /**
-   * Safely archives a subscription plan (hides from new clients while preserving existing & historical subscriptions).
+   * Safely archives a subscription plan exclusively via the authoritative SUPER_ADMIN endpoint
+   * (`POST /api/superadmin/plans/:planId/archive`). No client-side Firestore fallback.
    */
   static async archivePlan(
     planId: string,
-    actor?: { uid: string; email: string; name: string }
+    _actor?: { uid: string; email: string; name: string }
   ): Promise<void> {
     if (typeof planId !== "string" || !planId.trim()) {
       throw new TypeError(`[SubscriptionPlanRepository.archivePlan] Invalid "planId".`);
     }
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      throw new Error("Authentification SUPER_ADMIN requise pour archiver un forfait.");
+    }
     const safePlanId = planId.trim().toUpperCase();
 
-    if (typeof fetch === "function" && auth?.currentUser && typeof auth.currentUser.getIdToken === "function") {
-      try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch(`/api/superadmin/plans/${encodeURIComponent(safePlanId)}/archive`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.ok) {
-          const { FeatureResolver } = await import("../services/FeatureResolver");
-          FeatureResolver.clearCache();
-          return;
-        }
-      } catch {
-        // Fall through to direct Firestore archive
+    const data = await safeFetchJson<{ success?: boolean; message?: string }>(
+      `/api/superadmin/plans/${encodeURIComponent(safePlanId)}/archive`,
+      {
+        method: "POST",
       }
+    );
+
+    if (!data?.success) {
+      throw new Error(data?.message || "Échec de l'archivage du forfait.");
     }
 
-    const existing = await this.getPlanById(safePlanId);
-    if (!existing) return;
-    await this.savePlan(
-      {
-        ...existing,
-        status: "ARCHIVED",
-        isPublished: false,
-        archivedAt: new Date().toISOString(),
-      },
-      actor
-    );
+    const { FeatureResolver } = await import("../services/FeatureResolver");
+    FeatureResolver.clearCache();
   }
 
   /**
    * Fetches commercial plan & override audit history (Super Admin).
    */
   static async getCommercialAuditLogs(limitCount: number = 50): Promise<PlanCommercialAuditEntry[]> {
-    if (typeof fetch === "function" && auth?.currentUser && typeof auth.currentUser.getIdToken === "function") {
-      try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch(`/api/superadmin/plans/audit-logs?limit=${limitCount}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.success && Array.isArray(data.logs)) {
-            return data.logs;
-          }
-        }
-      } catch {
-        // Fallback below
+    if (!auth?.currentUser || typeof auth.currentUser.getIdToken !== "function") {
+      return [];
+    }
+    try {
+      const data = await safeFetchJson<{ success?: boolean; logs?: PlanCommercialAuditEntry[] }>(
+        `/api/superadmin/plans/audit-logs?limit=${limitCount}`
+      );
+      if (data?.success && Array.isArray(data.logs)) {
+        return data.logs;
       }
+    } catch (err) {
+      console.warn("[SubscriptionPlanRepository] Audit logs fetch failed:", err);
     }
     return [];
   }

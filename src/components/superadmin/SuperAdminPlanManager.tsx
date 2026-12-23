@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { 
   Users, 
   DollarSign, 
@@ -67,6 +67,8 @@ export default function SuperAdminPlanManager({
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "INACTIVE" | "ARCHIVED">("ALL");
   const [auditReport, setAuditReport] = useState<SubscriptionAuditReport | null>(null);
   const [isAuditing, setIsAuditing] = useState(false);
+  const [isSyncingDefaults, setIsSyncingDefaults] = useState(false);
+  const isSyncingDefaultsRef = useRef(false);
   const [commercialLogs, setCommercialLogs] = useState<PlanCommercialAuditEntry[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
 
@@ -87,6 +89,20 @@ export default function SuperAdminPlanManager({
       loadCommercialLogs();
     }
   }, [subTab, loadCommercialLogs]);
+
+  const handleSyncDefaults = async () => {
+    if (isSyncingDefaultsRef.current) return;
+    isSyncingDefaultsRef.current = true;
+    setIsSyncingDefaults(true);
+    try {
+      await onSeedDefaults();
+    } catch {
+      // Precise error toast is surfaced by parent handler
+    } finally {
+      isSyncingDefaultsRef.current = false;
+      setIsSyncingDefaults(false);
+    }
+  };
 
   const handleRunAudit = async () => {
     try {
@@ -115,8 +131,12 @@ export default function SuperAdminPlanManager({
 
   const handleToggleStatus = async (plan: SubscriptionPlanDocument) => {
     const newStatus = plan.status === "ACTIVE" ? "INACTIVE" : "ACTIVE";
-    await onSavePlan({ ...plan, status: newStatus, isPublished: newStatus === "ACTIVE" });
-    toast.success(`Forfait ${plan.name} passé à ${newStatus}.`);
+    try {
+      await onSavePlan({ ...plan, status: newStatus, isPublished: newStatus === "ACTIVE" });
+      toast.success(`Forfait ${plan.name} passé à ${newStatus}.`);
+    } catch (err: any) {
+      toast.error(err?.message || `Échec du changement de statut du forfait ${plan.name}.`);
+    }
   };
 
   const handleArchive = async (plan: SubscriptionPlanDocument) => {
@@ -125,17 +145,21 @@ export default function SuperAdminPlanManager({
         `Archiver le forfait "${plan.name}" ? Il ne sera plus proposé aux nouveaux clients, mais les abonnés existants conserveront leur accès contractuel.`
       )
     ) {
-      if (onArchivePlan) {
-        await onArchivePlan(plan.id);
-      } else {
-        await onSavePlan({
-          ...plan,
-          status: "ARCHIVED",
-          isPublished: false,
-          archivedAt: new Date().toISOString(),
-        });
+      try {
+        if (onArchivePlan) {
+          await onArchivePlan(plan.id);
+        } else {
+          await onSavePlan({
+            ...plan,
+            status: "ARCHIVED",
+            isPublished: false,
+            archivedAt: new Date().toISOString(),
+          });
+        }
+        toast.success(`Forfait ${plan.name} archivé en toute sécurité.`);
+      } catch (err: any) {
+        toast.error(err?.message || `Échec de l'archivage du forfait ${plan.name}.`);
       }
-      toast.success(`Forfait ${plan.name} archivé en toute sécurité.`);
     }
   };
 
@@ -178,12 +202,13 @@ export default function SuperAdminPlanManager({
             {isAuditing ? "Audit en cours..." : "Lancer Audit Intégrité"}
           </button>
           <button
-            onClick={onSeedDefaults}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-mono font-bold rounded-xl border border-slate-700 transition flex items-center gap-1.5 cursor-pointer"
-            title="Réinitialiser le catalogue avec les forfaits certifiés"
+            onClick={handleSyncDefaults}
+            disabled={isSyncingDefaults}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-mono font-bold rounded-xl border border-slate-700 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Synchroniser le catalogue avec les forfaits standards via le serveur sécurisé"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Synchroniser Standards
+            <RotateCcw className={`w-3.5 h-3.5 ${isSyncingDefaults ? "animate-spin" : ""}`} />
+            {isSyncingDefaults ? "Synchronisation..." : "Synchroniser Standards"}
           </button>
           <button
             onClick={handleCreateNew}
