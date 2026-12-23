@@ -81,6 +81,8 @@ interface CashConsoleProps {
     email?: string;
     branch_id?: string;
     branchId?: string;
+    authorizedBranchIds?: string[];
+    authorizedBranches?: string[];
   };
   employees?: Employee[];
   branches?: Branch[];
@@ -2732,11 +2734,14 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
               }}
               till={selectedTillForPayout}
               businessId={businessId}
-              branchId={selectedTillForPayout.branch_id || actorBranchId}
+              branchId={selectedTillForPayout.branch_id || effectiveActorBranchId}
               operatorId={currentUser.id}
               operatorName={currentUser.name}
               operatorRole={currentUser.role}
-              operatorBranchId={actorBranchId}
+              operatorBranchId={effectiveActorBranchId}
+              operatorAuthorizedBranchIds={
+                currentUser.authorizedBranchIds || currentUser.authorizedBranches
+              }
               onSuccess={refreshCashData}
             />
           )}

@@ -134,7 +134,7 @@ export default function FinanceLedger({
 }: FinanceLedgerProps) {
   const { language } = useI18n();
   const tText = useTranslate();
-  const { user: authUser, dbEmployee, identity } = useAuth();
+  const { user: authUser, dbUser, dbEmployee, identity } = useAuth();
 
   const [entitlementTick, setEntitlementTick] = useState(0);
   useEffect(() => {
@@ -271,6 +271,29 @@ export default function FinanceLedger({
     currentBranchId ||
     String((currentEmployee as any)?.branch_id || (currentEmployee as any)?.branchId || '').trim() ||
     '';
+
+  const authorizedBranchIdsFromProfile = React.useMemo(() => {
+    const candidate = (dbUser || identity?.userProfile || null) as Record<string, unknown> | null;
+    if (!candidate) return [] as string[];
+    const profileBiz = String(
+      candidate.business_id || candidate.businessId || candidate.tenant_id || candidate.tenantId || ''
+    ).trim();
+    if (current_business_id && profileBiz && profileBiz !== current_business_id) {
+      return [] as string[];
+    }
+    const collect = (raw: unknown): string[] =>
+      Array.isArray(raw)
+        ? raw.map((v) => String(v || '').trim()).filter(Boolean)
+        : [];
+    return Array.from(
+      new Set([
+        ...collect(candidate.authorizedBranchIds),
+        ...collect(candidate.authorized_branch_ids),
+        ...collect(candidate.authorizedBranches),
+        ...collect(candidate.authorized_branches)
+      ])
+    );
+  }, [dbUser, identity?.userProfile, current_business_id]);
 
   const currentEmployeeProfileInfo = React.useMemo(
     () =>
@@ -974,7 +997,8 @@ export default function FinanceLedger({
             name: authUser?.displayName || currentEmployee?.name || currentBusiness?.name || "Responsable Caisse",
             role: currentRole,
             email: authUser?.email || auth.currentUser?.email || currentEmployee?.email || undefined,
-            branch_id: resolvedCashBranchId || undefined
+            branch_id: resolvedCashBranchId || undefined,
+            authorizedBranchIds: authorizedBranchIdsFromProfile.length > 0 ? authorizedBranchIdsFromProfile : undefined
           }}
           employees={cashConsoleEmployees}
           branches={branches.filter((b) => b.business_id === current_business_id)}
@@ -1223,7 +1247,8 @@ export default function FinanceLedger({
             name: authUser?.displayName || currentEmployee?.name || currentBusiness?.name || "Responsable Caisse",
             role: currentRole,
             email: authUser?.email || auth.currentUser?.email || currentEmployee?.email || undefined,
-            branch_id: resolvedCashBranchId || undefined
+            branch_id: resolvedCashBranchId || undefined,
+            authorizedBranchIds: authorizedBranchIdsFromProfile.length > 0 ? authorizedBranchIdsFromProfile : undefined
           }}
           employees={cashConsoleEmployees}
           branches={branches.filter((b) => b.business_id === current_business_id)}

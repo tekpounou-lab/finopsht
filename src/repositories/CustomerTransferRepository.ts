@@ -12,27 +12,70 @@ import {
 } from "firebase/firestore";
 import { CustomerTransfer } from "../types/cashManagement";
 
+export interface CustomerTransferReadScopeOptions {
+  role?: string | null;
+  branchId?: string;
+  branchIds?: string[];
+}
+
+const TENANT_WIDE_CUSTOMER_TRANSFER_ROLES = new Set([
+  "SUPER_ADMIN",
+  "OWNER",
+  "OWNER_ADMIN",
+  "ADMIN",
+  "ACCOUNTANT",
+  "AUDITOR"
+]);
+
+function normalizeBranchIds(options?: CustomerTransferReadScopeOptions): string[] {
+  const result = new Set<string>();
+  const single = typeof options?.branchId === "string" ? options.branchId.trim() : "";
+  if (single) result.add(single);
+  if (Array.isArray(options?.branchIds)) {
+    for (const raw of options.branchIds) {
+      const clean = String(raw || "").trim();
+      if (clean) result.add(clean);
+    }
+  }
+  return Array.from(result).slice(0, 30);
+}
+
+/**
+ * Resolves Firestore branch constraints for customer_transfers reads aligned with TILL-02C rules.
+ * Fails closed for branch-scoped or unknown roles when no branch scope is available (zero tenant-wide fallback).
+ */
+export function resolveCustomerTransferBranchConstraints(
+  options?: CustomerTransferReadScopeOptions
+): any[] {
+  const branches = normalizeBranchIds(options);
+  if (branches.length === 1) {
+    return [where("branch_id", "==", branches[0])];
+  }
+  if (branches.length > 1) {
+    return [where("branch_id", "in", branches)];
+  }
+
+  const roleUpper = String(options?.role || "").trim().toUpperCase();
+  if (TENANT_WIDE_CUSTOMER_TRANSFER_ROLES.has(roleUpper)) {
+    return [];
+  }
+
+  throw new Error(
+    `[CUSTOMER_TRANSFER_BRANCH_SCOPE_REQUIRED] Périmètre de succursale requis pour lire customer_transfers (rôle: ${roleUpper || "UNKNOWN"}).`
+  );
+}
+
 export class CustomerTransferRepository {
   private static COLLECTION = "customer_transfers";
 
   static async getByReference(
     business_id: string,
     reference: string,
-    options?: { branchId?: string; branchIds?: string[] }
+    options?: CustomerTransferReadScopeOptions
   ): Promise<CustomerTransfer | null> {
     if (!db || !business_id || !reference) return null;
+    const branchConstraints = resolveCustomerTransferBranchConstraints(options);
     try {
-      const cleanBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
-      const multi = Array.isArray(options?.branchIds)
-        ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
-        : [];
-      const branchConstraints = cleanBranch
-        ? [where("branch_id", "==", cleanBranch)]
-        : multi.length === 1
-        ? [where("branch_id", "==", multi[0])]
-        : multi.length > 1
-        ? [where("branch_id", "in", multi)]
-        : [];
       const q = query(
         collection(db, this.COLLECTION),
         where("business_id", "==", business_id),
@@ -77,21 +120,11 @@ export class CustomerTransferRepository {
   static async getRecent(
     business_id: string,
     count: number = 20,
-    options?: { branchId?: string; branchIds?: string[] }
+    options?: CustomerTransferReadScopeOptions
   ): Promise<CustomerTransfer[]> {
     if (!db || !business_id) return [];
+    const branchConstraints = resolveCustomerTransferBranchConstraints(options);
     try {
-      const cleanBranch = typeof options?.branchId === "string" ? options.branchId.trim() : "";
-      const multi = Array.isArray(options?.branchIds)
-        ? Array.from(new Set(options!.branchIds.map((b) => String(b || "").trim()).filter(Boolean))).slice(0, 30)
-        : [];
-      const branchConstraints = cleanBranch
-        ? [where("branch_id", "==", cleanBranch)]
-        : multi.length === 1
-        ? [where("branch_id", "==", multi[0])]
-        : multi.length > 1
-        ? [where("branch_id", "in", multi)]
-        : [];
       const q = query(
         collection(db, this.COLLECTION),
         where("business_id", "==", business_id),
