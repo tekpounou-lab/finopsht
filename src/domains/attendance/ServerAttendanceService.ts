@@ -2138,7 +2138,11 @@ export const ServerAttendanceService = {
       if (!sessionData && !legacyData) {
         throw new FinopsException("SESSION_NOT_FOUND", "Session de pointage introuvable.");
       }
-      if (sessionData?.status === "COMPLETED" || (legacyData?.checkOut && !sessionData)) {
+      if (
+        sessionData?.status === "COMPLETED" ||
+        sessionData?.status === "AUTO_CLOSED" ||
+        (legacyData?.checkOut && !sessionData)
+      ) {
         throw new FinopsException("SESSION_ALREADY_COMPLETED", "Cette session est déjà clôturée.");
       }
 

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Router, Response } from "express";
 import {
   authenticateToken,
@@ -7,6 +8,10 @@ import { FinopsException } from "../modules/runtime/FinopsException";
 import { getAdminFirestore } from "../lib/firebaseAdmin";
 import { classifyFirebaseBackendError } from "../lib/firebaseErrorClassifier";
 import { ServerAttendanceService } from "../domains/attendance/ServerAttendanceService";
+import {
+  AutoCheckoutService,
+  AutoCheckoutTriggerMode
+} from "../domains/attendance/AutoCheckoutService";
 import { requireActiveUniqueSession } from "../domains/security/uniqueSessionMiddleware";
 import {
   requireKioskOrTrustedDevice,
@@ -622,6 +627,125 @@ attendanceRouter.post(
         success: true,
         ...result
       });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+function isValidCronSecretBearer(authHeader: unknown): boolean {
+  const configured = (process.env.CRON_SECRET || "").trim();
+  if (!configured || typeof authHeader !== "string") return false;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) return false;
+  const presented = match[1].trim();
+  const a = Buffer.from(configured, "utf8");
+  const b = Buffer.from(presented, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Server-side auto-checkout reconciliation (scheduled / midnight sweep / authorized admin)
+// Never relies on the client reopening the app; strictly transactional & idempotent.
+attendanceRouter.post(
+  "/auto-checkout/reconcile",
+  async (req: AuthenticatedRequest, res: Response, next) => {
+    if (isValidCronSecretBearer(req.headers.authorization)) {
+      try {
+        const rawMode = String(req.body?.mode || req.query?.mode || "SCHEDULED")
+          .trim()
+          .toUpperCase();
+        const mode: AutoCheckoutTriggerMode =
+          rawMode === "MIDNIGHT_SWEEP" ? "MIDNIGHT_SWEEP" : "SCHEDULED";
+        const targetBusinessId =
+          typeof req.body?.businessId === "string" && req.body.businessId.trim()
+            ? req.body.businessId.trim()
+            : undefined;
+        const adminDb = getAdminFirestore();
+
+        if (targetBusinessId) {
+          const summary = await AutoCheckoutService.reconcileBusinessOpenSessions(adminDb, {
+            businessId: targetBusinessId,
+            mode,
+            triggeredBy: {
+              uid: "SYSTEM_CRON",
+              role: "SYSTEM",
+              name: mode === "MIDNIGHT_SWEEP" ? "Rattrapage Minuit" : "Scheduler Auto-Checkout"
+            }
+          });
+          return res.status(200).json({ success: true, summary });
+        }
+
+        const summary = await AutoCheckoutService.reconcileAllBusinessesOpenSessions(adminDb, {
+          mode
+        });
+        return res.status(200).json({ success: true, summary });
+      } catch (err) {
+        return handleAttendanceRouteError(res, err);
+      }
+    }
+    return next();
+  },
+  authenticateToken,
+  requireActiveUniqueSession,
+  requireTrustedOperationalDevice,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user?.uid) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+
+      const role = String(req.user.role || "").trim().toUpperCase();
+      const isSuperAdmin = req.user.isSuperAdmin === true || role === "SUPER_ADMIN";
+      const isAuthorized = isSuperAdmin || role === "OWNER" || role === "MANAGER";
+      if (!isAuthorized) {
+        return res.status(403).json({
+          success: false,
+          error: "FORBIDDEN_ATTENDANCE_ROLE",
+          message: "Seuls OWNER, MANAGER, SUPER_ADMIN ou le scheduler serveur peuvent exécuter la réconciliation auto-checkout."
+        });
+      }
+
+      const actorBiz = String(req.user.business_id || (req.user as any).businessId || "").trim();
+      const requestedBiz =
+        typeof req.body?.businessId === "string"
+          ? req.body.businessId.trim()
+          : typeof req.body?.business_id === "string"
+            ? req.body.business_id.trim()
+            : "";
+
+      if (!isSuperAdmin && requestedBiz && requestedBiz !== actorBiz) {
+        return res.status(403).json({
+          success: false,
+          error: "CROSS_TENANT_ATTENDANCE_DENIED",
+          message: "Impossible d'exécuter l'auto-checkout pour une autre entreprise."
+        });
+      }
+
+      const targetBiz = isSuperAdmin ? requestedBiz || actorBiz : actorBiz;
+      if (!targetBiz) {
+        return res.status(403).json({
+          success: false,
+          error: "MISSING_TENANT_CONTEXT",
+          message: "Contexte entreprise manquant."
+        });
+      }
+
+      const adminDb = getAdminFirestore();
+      const summary = await AutoCheckoutService.reconcileBusinessOpenSessions(adminDb, {
+        businessId: targetBiz,
+        mode: "MANUAL_ADMIN",
+        triggeredBy: {
+          uid: req.user.uid,
+          role,
+          name: (req.user as any).displayName || req.user.email || req.user.uid
+        }
+      });
+      return res.status(200).json({ success: true, summary });
     } catch (err) {
       handleAttendanceRouteError(res, err);
     }

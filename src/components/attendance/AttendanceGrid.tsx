@@ -91,9 +91,16 @@ export default function AttendanceGrid({
                   let statusClass = "bg-emerald-500/10 text-emerald-400 border-emerald-500/20";
                   let statusLabel = (item.status as string) || "NORMAL";
 
+                  const isAutoClosed =
+                    String(item.status || "").toUpperCase() === "AUTO_CLOSED" ||
+                    String((item as any).checkOutSource || "").toUpperCase() === "AUTOMATIC" ||
+                    (item as any).autoCheckout === true;
                   if (item.checkIn && !item.checkOut) {
                     statusClass = "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
                     statusLabel = "PRÉSENT";
+                  } else if (isAutoClosed) {
+                    statusClass = "bg-amber-500/15 text-amber-300 border-amber-500/35";
+                    statusLabel = "SORTIE AUTO";
                   } else if (item.status === "LATE") {
                     statusClass = "bg-amber-500/10 text-amber-400 border-amber-500/20";
                   } else if (item.status === "ABSENT") {
@@ -211,9 +218,16 @@ export default function AttendanceGrid({
               let statusClass = "bg-emerald-500/10 text-emerald-400 border-emerald-500/20";
               let statusLabel = (item.status as string) || "NORMAL";
 
+              const isAutoClosed =
+                String(item.status || "").toUpperCase() === "AUTO_CLOSED" ||
+                String((item as any).checkOutSource || "").toUpperCase() === "AUTOMATIC" ||
+                (item as any).autoCheckout === true;
               if (item.checkIn && !item.checkOut) {
                 statusClass = "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
                 statusLabel = "PRÉSENT";
+              } else if (isAutoClosed) {
+                statusClass = "bg-amber-500/15 text-amber-300 border-amber-500/35";
+                statusLabel = "SORTIE AUTO";
               } else if (item.status === "LATE") {
                 statusClass = "bg-amber-500/10 text-amber-400 border-amber-500/20";
               } else if (item.status === "ABSENT") {
