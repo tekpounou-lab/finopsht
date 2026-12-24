@@ -1,7 +1,7 @@
 import type { NextFunction, Response } from "express";
 import { getAdminFirestore } from "../../lib/firebaseAdmin";
 import type { AuthenticatedRequest } from "../../modules/workflow/approval/serverAuthMiddleware";
-import { UniqueSessionService, readUniqueSessionCookie } from "./UniqueSessionService";
+import { UniqueSessionService, readUniqueSessionCookies } from "./UniqueSessionService";
 import {
   DEFAULT_REAUTH_MAX_AGE_SECONDS,
   TrustedDeviceService,
@@ -231,13 +231,13 @@ export async function requireKioskOrTrustedDevice(
     }
   }
 
-  const sessionSecret = readUniqueSessionCookie(req);
+  const sessionCookies = readUniqueSessionCookies(req);
   const deviceSecret = readDeviceCookie(req);
 
-  // Gate 25E: If a session cookie IS presented, ALWAYS verify it immediately (even if device cookie is absent or in report mode).
-  if (sessionSecret) {
+  // Gate 25E: If any session cookie IS presented, ALWAYS verify candidates immediately (even if device cookie is absent or in report mode).
+  if (sessionCookies.length > 0) {
     try {
-      const sessRes = await UniqueSessionService.verifyActiveUniqueSession(req.user, sessionSecret);
+      const sessRes = await UniqueSessionService.verifyActiveUniqueSession(req.user, sessionCookies);
       if (!sessRes.ok) {
         const f = sessRes as Extract<typeof sessRes, { ok: false }>;
         return res.status(f.httpStatus).json({ error: f.code, code: f.code, message: f.message });
@@ -252,7 +252,7 @@ export async function requireKioskOrTrustedDevice(
     }
   }
 
-  if (!sessionSecret || !deviceSecret) {
+  if (sessionCookies.length === 0 || !deviceSecret) {
     if (mode === "report") {
       await logReportModeEvent(
         req,

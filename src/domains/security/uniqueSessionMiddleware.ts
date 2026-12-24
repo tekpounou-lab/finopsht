@@ -4,7 +4,7 @@ import {
   UniqueSessionService,
   UniqueSessionStoreError,
   UniqueSessionSummary,
-  readUniqueSessionCookie
+  readUniqueSessionCookies
 } from "./UniqueSessionService";
 
 export interface UniqueSessionRequest extends AuthenticatedRequest {
@@ -36,8 +36,8 @@ export async function requireActiveUniqueSession(
     });
   }
 
-  const cookieSecret = readUniqueSessionCookie(req);
-  if (!cookieSecret) {
+  const candidateCookies = readUniqueSessionCookies(req);
+  if (candidateCookies.length === 0) {
     return res.status(401).json({
       error: "SESSION_REQUIRED",
       code: "SESSION_REQUIRED",
@@ -46,7 +46,7 @@ export async function requireActiveUniqueSession(
   }
 
   try {
-    const result = await UniqueSessionService.verifyActiveUniqueSession(req.user, cookieSecret);
+    const result = await UniqueSessionService.verifyActiveUniqueSession(req.user, candidateCookies);
     if (!result.ok) {
       const failure = result as Extract<typeof result, { ok: false }>;
       return res.status(failure.httpStatus).json({

@@ -102,16 +102,18 @@ class UniqueSessionClientImpl {
     const promise = (async (): Promise<UniqueSessionClientResult> => {
       try {
         const idToken = await user.getIdToken();
+        const csrfToken = await CSRFService.ensureCsrfToken();
+        const headers: Record<string, string> = {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${idToken}`,
+          "X-Requested-With": "XMLHttpRequest"
+        };
+        if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
         const response = await fetch("/api/security/session/claim", {
           method: "POST",
           credentials: "include",
-          headers: {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${idToken}`,
-            "X-Requested-With": "XMLHttpRequest",
-            "X-CSRF-Token": CSRFService.getCsrfToken()
-          },
+          headers,
           body: JSON.stringify({
             deviceId: getProvisionalDeviceLabel()
           })
@@ -194,16 +196,18 @@ class UniqueSessionClientImpl {
     const timer = setTimeout(() => controller.abort(), RELEASE_TIMEOUT_MS);
     try {
       const idToken = await user.getIdToken();
+      const csrfToken = await CSRFService.ensureCsrfToken();
+      const headers: Record<string, string> = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${idToken}`,
+        "X-Requested-With": "XMLHttpRequest"
+      };
+      if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
       const response = await fetch("/api/security/session/release", {
         method: "POST",
         credentials: "include",
-        headers: {
-          "Accept": "application/json",
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${idToken}`,
-          "X-Requested-With": "XMLHttpRequest",
-          "X-CSRF-Token": CSRFService.getCsrfToken()
-        },
+        headers,
         body: "{}",
         signal: controller.signal
       });
@@ -285,18 +289,22 @@ class UniqueSessionClientImpl {
       }
       try {
         const idToken = await user.getIdToken();
+        const csrfToken = await CSRFService.ensureCsrfToken();
+        const headers: Record<string, string> = {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${idToken}`,
+          "X-Requested-With": "XMLHttpRequest"
+        };
+        if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
         const response = await fetch("/api/security/session/heartbeat", {
           method: "POST",
           credentials: "include",
-          headers: {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${idToken}`,
-            "X-Requested-With": "XMLHttpRequest",
-            "X-CSRF-Token": CSRFService.getCsrfToken()
-          },
+          headers,
           body: "{}"
         });
+        const serverCsrf = response.headers.get("x-csrf-token");
+        if (serverCsrf) CSRFService.setCsrfToken(serverCsrf);
         if (response.status === 401) {
           const payload: any = await response.json().catch(() => null);
           this.claimedUid = null;

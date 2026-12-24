@@ -58,6 +58,15 @@ export function isInvalidTenantId(rawBizId: unknown): boolean {
 }
 
 function mapTokenErrorToResponse(err: any, res: Response) {
+  if (err?.isRevocationCheckUnavailable || err?.code === "AUTH_REVOCATION_UNAVAILABLE") {
+    return res.status(503).json({
+      error: "AUTH_REVOCATION_UNAVAILABLE",
+      code: "AUTH_REVOCATION_UNAVAILABLE",
+      category: "NETWORK_ERROR",
+      message: "Vérification de révocation du jeton momentanément indisponible."
+    });
+  }
+
   const errMsg = typeof err?.message === "string" ? err.message : "";
   const classified = classifyFirebaseBackendError(err);
 
@@ -119,28 +128,111 @@ function respondAuthVerificationUnavailable(context: string, dbErr: unknown, res
   });
 }
 
+const REVOCATION_DEGRADED_LOG_INTERVAL_MS = 60 * 1000;
+let lastRevocationDegradedLogAtMs = 0;
+let revocationDegradedCount = 0;
+let revocationSuppressedCount = 0;
+
+export function getRevocationDegradedStats() {
+  return {
+    totalDegraded: revocationDegradedCount,
+    suppressedSinceLastLog: revocationSuppressedCount,
+    lastLoggedAtMs: lastRevocationDegradedLogAtMs
+  };
+}
+
+export function resetRevocationDegradedStatsForTests(): void {
+  lastRevocationDegradedLogAtMs = 0;
+  revocationDegradedCount = 0;
+  revocationSuppressedCount = 0;
+}
+
+export function shouldAllowRevocationFallback(env: NodeJS.ProcessEnv = process.env): boolean {
+  const isProd = env.NODE_ENV === "production" || env.VERCEL_ENV === "production";
+  if (isProd) {
+    return String(env.ALLOW_AUTH_REVOCATION_FALLBACK || "").trim().toLowerCase() === "true";
+  }
+  return true;
+}
+
+function logThrottledRevocationDegraded(err: any, fallbackAllowed: boolean): void {
+  revocationDegradedCount += 1;
+  const nowMs = Date.now();
+  if (nowMs - lastRevocationDegradedLogAtMs >= REVOCATION_DEGRADED_LOG_INTERVAL_MS) {
+    const suppressed = revocationSuppressedCount;
+    revocationSuppressedCount = 0;
+    lastRevocationDegradedLogAtMs = nowMs;
+    console.error(
+      JSON.stringify({
+        alert: "AUTH_REVOCATION_CHECK_DEGRADED",
+        severity: fallbackAllowed ? "WARNING" : "CRITICAL",
+        fallbackAllowed,
+        errorCode: String(err?.code || "UNKNOWN"),
+        totalDegraded: revocationDegradedCount,
+        suppressedSinceLastLog: suppressed,
+        env: process.env.VERCEL_ENV || process.env.NODE_ENV || "unknown",
+        timestamp: new Date(nowMs).toISOString()
+      })
+    );
+  } else {
+    revocationSuppressedCount += 1;
+  }
+}
+
 /**
  * Verifies the caller's Firebase ID token with revocation check (checkRevoked = true).
- * If the runtime ADC credentials / project cannot contact Identity Toolkit API
- * (e.g. Identity Toolkit API is not enabled or accessible in the host container project),
- * securely falls back to cryptographic RSA signature verification (checkRevoked = false).
- * Genuine revocation and user-disabled errors are preserved and rethrown.
+ * Genuine revocation and user-disabled errors are ALWAYS rethrown and rejected.
+ * When Identity Toolkit API is unavailable:
+ * - Emits a throttled structured `AUTH_REVOCATION_CHECK_DEGRADED` alert (never silent).
+ * - In Production (`NODE_ENV=production` or `VERCEL_ENV=production`), fails closed (503)
+ *   unless explicitly opted in via `ALLOW_AUTH_REVOCATION_FALLBACK=true`.
+ * - Outside Production, allows cryptographic RSA verification fallback while alerting.
  */
 async function verifyIdTokenWithRevocationFallback(adminAuth: any, token: string) {
   try {
     return await adminAuth.verifyIdToken(token, true);
   } catch (err: any) {
+    const errCode = typeof err?.code === "string" ? err.code : "";
+    const errMsg = typeof err?.message === "string" ? err.message : "";
+
+    // Never treat genuine token revocation or disabled user errors as unavailability.
+    if (
+      errCode === "auth/id-token-revoked" ||
+      errCode === "auth/user-disabled" ||
+      errMsg.toLowerCase().includes("revoked")
+    ) {
+      throw err;
+    }
+
+    // F4 (SECURITY-02B): Narrow detection to explicit Identity Toolkit / transport unavailability.
+    // Bare `auth/internal-error` is NOT sufficient on its own.
+    const hasExplicitToolkitOutageMessage =
+      errMsg.includes("Identity Toolkit API") ||
+      errMsg.includes("accessNotConfigured") ||
+      errMsg.includes("SERVICE_DISABLED") ||
+      errMsg.includes("has not been used in project") ||
+      errMsg.includes("ENOTFOUND") ||
+      errMsg.includes("ECONNREFUSED") ||
+      errMsg.includes("ECONNRESET") ||
+      errMsg.includes("ETIMEDOUT") ||
+      errMsg.includes("Error while making request") ||
+      errMsg.includes("Failed to fetch");
+
     const isIdentityToolkitUnavailable =
-      err?.code === "auth/internal-error" ||
-      (typeof err?.message === "string" &&
-        (err.message.includes("Identity Toolkit API") ||
-         err.message.includes("accessNotConfigured") ||
-         err.message.includes("SERVICE_DISABLED") ||
-         err.message.includes("has not been used in project")));
+      errCode === "auth/network-request-failed" || hasExplicitToolkitOutageMessage;
 
     if (isIdentityToolkitUnavailable) {
-      // Quiet fallback without logging verbose raw responses on every request
-      return await adminAuth.verifyIdToken(token, false);
+      const allowFallback = shouldAllowRevocationFallback();
+      logThrottledRevocationDegraded(err, allowFallback);
+      if (allowFallback) {
+        return await adminAuth.verifyIdToken(token, false);
+      }
+      const unavailableErr: any = new Error(
+        "Token revocation check unavailable in production (fail-closed)."
+      );
+      unavailableErr.code = "AUTH_REVOCATION_UNAVAILABLE";
+      unavailableErr.isRevocationCheckUnavailable = true;
+      throw unavailableErr;
     }
     throw err;
   }
