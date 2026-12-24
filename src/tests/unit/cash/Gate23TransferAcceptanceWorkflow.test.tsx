@@ -932,7 +932,7 @@ describe("GATE 23 — Transfer Acceptance & Destination Balance Control", () => 
     });
     expect(closedTill.status).toBe(422);
 
-    // Unassigned till: HEAD_TELLER denied
+    // Unassigned till: GATE TILL-04C blocks creation with 422 DESTINATION_TILL_UNASSIGNED
     const unassReq = await invokeTransferRoute({
       method: "POST",
       routePath: "/internal/request",
@@ -950,18 +950,46 @@ describe("GATE 23 — Transfer Acceptance & Destination Balance Control", () => 
         requireDestinationAcceptance: true
       }
     });
-    expect(unassReq.status).toBe(201);
+    expect(unassReq.status).toBe(422);
+    expect(unassReq.body.error).toBe("DESTINATION_TILL_UNASSIGNED");
+
+    // Seed a legacy PENDING_RECEIPT transfer on unassigned till to verify HEAD_TELLER/OWNER still denied on accept
+    const seededUnassId = "trf_seeded_unassigned_gate23";
+    mockAdminStore.set(`internal_transfers/${seededUnassId}`, {
+      id: seededUnassId,
+      reference: "TRF-SEEDED-UNASS",
+      business_id: BIZ_ID,
+      branch_id: BRANCH_1,
+      source_branch_id: BRANCH_1,
+      destination_branch_id: BRANCH_1,
+      source_type: "SAFE",
+      source_id: "safe_main",
+      source_name: "Coffre Principal",
+      destination_type: "TILL",
+      destination_id: "till_unassigned",
+      destination_name: "Caisse Non Assignée",
+      amount_cents: 100_000,
+      currency: "HTG",
+      status: "PENDING_RECEIPT",
+      workflow_mode: "DESTINATION_ACCEPTANCE",
+      source_reserved_cents: 100_000,
+      reservation_status: "RESERVED",
+      initiator_id: USERS.ownerA.uid,
+      initiator_name: "Owner A",
+      description: "Legacy unassigned",
+      created_at: new Date().toISOString()
+    });
     const headUnassTry = await invokeTransferRoute({
       method: "POST",
       routePath: "/internal/:transferId/accept",
-      params: { transferId: unassReq.body.transferId },
+      params: { transferId: seededUnassId },
       user: USERS.headTeller,
       body: { businessId: BIZ_ID }
     });
     expect(headUnassTry.status).toBe(403);
 
     // Expired transfer refused on accept
-    const expId = unassReq.body.transferId;
+    const expId = seededUnassId;
     const existing = mockAdminStore.get(`internal_transfers/${expId}`);
     mockAdminStore.set(`internal_transfers/${expId}`, {
       ...existing,

@@ -292,7 +292,14 @@ export const InternalTransferDialog: React.FC<InternalTransferDialogProps> = ({
           err?.message || "Accès refusé : vous n'avez pas l'autorisation d'initier ce transfert."
         );
       } else if (status === 422) {
-        setErrorMessage(err?.message || "Conditions de transfert non satisfaites.");
+        if (err?.code === "DESTINATION_TILL_UNASSIGNED" || String(err?.message || "").includes("DESTINATION_TILL_UNASSIGNED")) {
+          setErrorMessage(
+            err?.message ||
+              "La caisse destinataire n'a aucun caissier actif affecté. Affectez un caissier avant d'initier le transfert."
+          );
+        } else {
+          setErrorMessage(err?.message || "Conditions de transfert non satisfaites.");
+        }
       } else {
         setErrorMessage(err?.message || "Erreur lors de l'initiation du transfert.");
       }

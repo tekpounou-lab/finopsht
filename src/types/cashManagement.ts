@@ -269,6 +269,7 @@ export type InternalTransferStatus =
   | "EXECUTED"
   | "ACCEPTED"
   | "REJECTED"
+  | "CANCELLED"
   | "FAILED"
   | "EXPIRED";
 
@@ -280,6 +281,7 @@ export interface InternalTransferLifecycleEvent {
     | "TRANSFER_SUBMITTED"
     | "TRANSFER_ACCEPTED"
     | "TRANSFER_REJECTED"
+    | "TRANSFER_CANCELLED"
     | "TRANSFER_APPROVED"
     | "TRANSFER_EXECUTED"
     | "TRANSFER_FAILED"
@@ -339,6 +341,11 @@ export interface InternalTransfer {
   rejected_by_role?: string;
   rejected_at?: string;
   rejection_reason?: string;
+  cancelled_by_id?: string;
+  cancelled_by_name?: string;
+  cancelled_by_role?: string;
+  cancelled_at?: string;
+  cancellation_reason?: string;
   description: string;
   created_at: string;
   approved_at?: string;

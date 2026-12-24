@@ -52,7 +52,8 @@ function mapFinopsExceptionStatus(code: string): number {
     code === "BRANCH_ISOLATION_VIOLATION" ||
     code === "MISSING_BRANCH_SCOPE" ||
     code === "NOT_DESTINATION_TELLER" ||
-    code === "NOT_DESTINATION_RECEIVER"
+    code === "NOT_DESTINATION_RECEIVER" ||
+    code === "NOT_AUTHORIZED_TO_CANCEL"
   ) {
     return 403;
   }
@@ -84,9 +85,14 @@ function mapFinopsExceptionStatus(code: string): number {
     code === "SAFE_NOT_ACTIVE" ||
     code === "BRANCH_MISMATCH" ||
     code === "CURRENCY_MISMATCH" ||
-    code === "RECEIPT_NOT_APPLICABLE"
+    code === "RECEIPT_NOT_APPLICABLE" ||
+    code === "DESTINATION_TILL_UNASSIGNED" ||
+    code === "CLOSURE_REMITTANCE_NON_CANCELLABLE"
   ) {
     return 422;
+  }
+  if (code === "CANCELLATION_REASON_REQUIRED" || code === "REJECTION_REASON_REQUIRED") {
+    return 400;
   }
   return 400;
 }
@@ -1181,7 +1187,7 @@ transferRouter.post(
         email: req.user.email,
         businessId,
         actorBranchId: req.user.branch_id,
-        requireBranchScope: isBranchScopedTellerRole(normalizedRole),
+        requireBranchScope: isBranchScopedTellerRole(normalizedRole) && normalizedRole !== "MASTER_HEAD_TELLER",
         actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
         isSuperAdmin: req.user.isSuperAdmin,
         claimedRole: req.body?.receiverRole ?? req.body?.approverRole,
@@ -1278,7 +1284,7 @@ transferRouter.post(
         email: req.user.email,
         businessId,
         actorBranchId: req.user.branch_id,
-        requireBranchScope: isBranchScopedTellerRole(normalizedRole),
+        requireBranchScope: isBranchScopedTellerRole(normalizedRole) && normalizedRole !== "MASTER_HEAD_TELLER",
         actorRole: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
         isSuperAdmin: req.user.isSuperAdmin,
         claimedRole: req.body?.receiverRole ?? req.body?.approverRole,
@@ -1333,6 +1339,169 @@ transferRouter.post(
       return res.status(500).json({
         error: "INTERNAL_SERVER_ERROR",
         message: "Erreur interne lors du rejet du transfert entrant."
+      });
+    }
+  }
+);
+
+// Endpoint 13: GATE TILL-04C — Server-filtered visible internal transfers (zero inter-teller leakage)
+transferRouter.get(
+  "/internal/visible",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: req.user.branch_id
+      };
+
+      const rawStatus = typeof req.query?.status === "string" ? req.query.status : undefined;
+      const rawLimit = typeof req.query?.limit === "string" ? Number(req.query.limit) : undefined;
+      const transfers = await ServerInternalTransferEngine.listVisibleTransfers(
+        {
+          businessId,
+          status: rawStatus,
+          limit: Number.isFinite(rawLimit) ? rawLimit : undefined
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        transfers,
+        count: transfers.length
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] List Visible Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors de la lecture des transferts visibles."
+      });
+    }
+  }
+);
+
+// Endpoint 14: GATE TILL-04C — Cancel pending internal transfer (initiator or scoped supervisor; TTS closure blocked)
+transferRouter.post(
+  "/internal/:transferId/cancel",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ error: "UNAUTHORIZED", message: "Authentication required." });
+      }
+
+      const businessId = resolveAuthorizedTenantForRoute(req, res);
+      if (!businessId) return;
+
+      const transferId = req.params.transferId;
+      if (!transferId || !transferId.trim()) {
+        return res.status(400).json({
+          error: "INVALID_TRANSFER_ID",
+          message: "L'identifiant du transfert est obligatoire."
+        });
+      }
+
+      const cancellationReason = req.body?.cancellationReason ?? req.body?.reason ?? "";
+      if (typeof cancellationReason !== "string" || cancellationReason.trim().length < 5) {
+        return res.status(400).json({
+          error: "CANCELLATION_REASON_REQUIRED",
+          message: "Un motif d'annulation d'au moins 5 caractères est obligatoire."
+        });
+      }
+
+      const normalizedRole = (req.user.role || "").trim().toUpperCase();
+      let resolvedBranchId = req.user.branch_id;
+      let resolvedRole = req.user.isSuperAdmin ? "SUPER_ADMIN" : normalizedRole;
+
+      // Verify operational profile for non-executive roles; allow MASTER_HEAD_TELLER allowlist resolution
+      if (!req.user.isSuperAdmin && !["OWNER", "ADMIN", "SUPER_ADMIN"].includes(normalizedRole)) {
+        const verifiedActor = await verifyServerEmployeeOperationalProfile({
+          adminDb: getAdminFirestore(),
+          uid: req.user.uid,
+          email: req.user.email,
+          businessId,
+          actorBranchId: req.user.branch_id,
+          requireBranchScope: isBranchScopedTellerRole(normalizedRole) && normalizedRole !== "MASTER_HEAD_TELLER",
+          actorRole: normalizedRole,
+          isSuperAdmin: false,
+          claimedRole: req.body?.actorRole ?? req.body?.approverRole,
+          claimedProfile: req.body?.operational_profile ?? req.body?.operationalProfile,
+          capability: "cash"
+        });
+        resolvedRole = verifiedActor.role;
+        resolvedBranchId = verifiedActor.branchId || req.user.branch_id;
+      }
+
+      const actor: ServerActorContext = {
+        uid: req.user.uid,
+        business_id: businessId,
+        role: resolvedRole,
+        name: req.user.email || req.user.uid,
+        email: req.user.email,
+        emailVerified: req.user.emailVerified,
+        branch_id: resolvedBranchId
+      };
+
+      const idempotencyKey =
+        (req.headers["idempotency-key"] as string) ||
+        (req.headers["x-idempotency-key"] as string) ||
+        req.body?.idempotencyKey ||
+        undefined;
+
+      const result = await ServerInternalTransferEngine.cancelTransfer(
+        transferId.trim(),
+        {
+          businessId,
+          cancellationReason: cancellationReason.trim(),
+          idempotencyKey
+        },
+        actor
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Transfert annulé. La réservation source a été libérée sans écriture comptable.",
+        transfer: result,
+        transferId: result.id,
+        status: result.status
+      });
+    } catch (error: any) {
+      console.error("[Server Internal Transfer API] Cancel Transfer Error:", error);
+      if (error instanceof ServerProfileVerificationError) {
+        return res.status(error.statusCode).json({ error: error.code, message: error.message });
+      }
+      if (error instanceof FinopsException) {
+        return res.status(mapFinopsExceptionStatus(error.code)).json({
+          error: error.code,
+          message: error.message
+        });
+      }
+      return res.status(500).json({
+        error: "INTERNAL_SERVER_ERROR",
+        message: "Erreur interne lors de l'annulation du transfert."
       });
     }
   }
