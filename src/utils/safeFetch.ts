@@ -102,7 +102,10 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
   };
 
   if (isStateChanging) {
-    headers["X-CSRF-Token"] = CSRFService.getCsrfToken();
+    const csrfToken = await CSRFService.ensureCsrfToken();
+    if (csrfToken) {
+      headers["X-CSRF-Token"] = csrfToken;
+    }
     if (!headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
@@ -199,10 +202,28 @@ export async function safeFetchJson<T = any>(url: string, options?: RequestInit)
     }
   }
 
-  // Read rotated CSRF token from response headers if server issued a new one
+  // Read server-provided CSRF token from response headers if present
   const newCsrfHeader = response.headers.get("x-csrf-token");
   if (newCsrfHeader) {
     CSRFService.setCsrfToken(newCsrfHeader);
+  }
+
+  // Single safe retry if and only if server explicitly rejected an expired CSRF token before handler execution.
+  if (isStateChanging && response.status === 403 && !(options as any)?.__csrfRetried) {
+    const clonedText = await response.clone().text().catch(() => "");
+    if (clonedText.includes("CSRF_TOKEN_EXPIRED")) {
+      const refreshed = await CSRFService.ensureCsrfToken({ forceRefresh: true });
+      if (refreshed) {
+        return safeFetchJson<T>(url, {
+          ...options,
+          headers: {
+            ...(options?.headers as Record<string, string> || {}),
+            "X-CSRF-Token": refreshed
+          },
+          __csrfRetried: true
+        } as RequestInit);
+      }
+    }
   }
 
   const text = await response.text();

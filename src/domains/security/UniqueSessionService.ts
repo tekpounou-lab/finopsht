@@ -397,7 +397,7 @@ export class UniqueSessionService {
    */
   static async claimSession(
     actor: UniqueSessionActor,
-    presentedCookieSecret: string | null,
+    presentedCookieSecret: string | string[] | null,
     options?: {
       deviceId?: unknown;
       db?: FirebaseFirestore.Firestore;
@@ -468,7 +468,7 @@ export class UniqueSessionService {
 
         if (existing.status === "ACTIVE" && !expired) {
           // Idempotent reuse strictly requires matching the server-issued HttpOnly cookie secret
-          if (tokensMatchTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
+          if (anyTokenMatchesTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
             const createdAtMs = resolveDocCreatedAtMs(existing, nowMs);
             const nextExpiresAtMs = computeNextExpiresAtMs(createdAtMs, nowMs, idleTtlMs);
             const nextBusinessId = activeBusinessId ?? existing.activeBusinessId ?? null;
@@ -664,7 +664,7 @@ export class UniqueSessionService {
    */
   static async heartbeatSession(
     actor: UniqueSessionActor,
-    presentedCookieSecret: string | null,
+    presentedCookieSecret: string | string[] | null,
     options?: {
       db?: FirebaseFirestore.Firestore;
       nowMs?: number;
@@ -676,7 +676,10 @@ export class UniqueSessionService {
       throw new Error("MISSING_UID");
     }
 
-    if (!presentedCookieSecret) {
+    const hasCandidate = Array.isArray(presentedCookieSecret)
+      ? presentedCookieSecret.length > 0
+      : Boolean(presentedCookieSecret);
+    if (!hasCandidate) {
       return {
         ok: false,
         httpStatus: 401,
@@ -754,7 +757,7 @@ export class UniqueSessionService {
           };
         }
 
-        if (!tokensMatchTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
+        if (!anyTokenMatchesTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
           return {
             ok: false,
             httpStatus: 401,
@@ -809,7 +812,7 @@ export class UniqueSessionService {
    */
   static async getSessionStatus(
     actor: UniqueSessionActor,
-    presentedCookieSecret: string | null,
+    presentedCookieSecret: string | string[] | null,
     options?: {
       db?: FirebaseFirestore.Firestore;
       nowMs?: number;
@@ -854,7 +857,7 @@ export class UniqueSessionService {
           return { active: false, status: existing.status, ownsSession: false };
         }
 
-        const ownsSession = tokensMatchTimingSafe(existing.sessionTokenHash, presentedCookieSecret);
+        const ownsSession = anyTokenMatchesTimingSafe(existing.sessionTokenHash, presentedCookieSecret);
         if (!ownsSession) {
           return { active: true, status: "ACTIVE", ownsSession: false };
         }
@@ -878,7 +881,7 @@ export class UniqueSessionService {
    */
   static async verifyActiveUniqueSession(
     actor: UniqueSessionActor,
-    presentedCookieSecret: string | null,
+    presentedCookieSecret: string | string[] | null,
     options?: {
       db?: FirebaseFirestore.Firestore;
       nowMs?: number;
@@ -893,7 +896,10 @@ export class UniqueSessionService {
       };
     }
 
-    if (!presentedCookieSecret) {
+    const hasCandidate = Array.isArray(presentedCookieSecret)
+      ? presentedCookieSecret.length > 0
+      : Boolean(presentedCookieSecret);
+    if (!hasCandidate) {
       return {
         ok: false,
         httpStatus: 401,
@@ -978,7 +984,7 @@ export class UniqueSessionService {
           };
         }
 
-        if (!tokensMatchTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
+        if (!anyTokenMatchesTimingSafe(existing.sessionTokenHash, presentedCookieSecret)) {
           return {
             ok: false,
             httpStatus: 401,

@@ -135,9 +135,11 @@ class SessionHealthServiceClass {
       const user = auth.currentUser;
       if (!user) return false;
 
-      // Force refresh the Firebase ID Token
+      // Force refresh the Firebase ID Token and renew server-signed CSRF token if near expiry
+      // (never generates an unsigned local CSRF token and never invalidates other active tabs).
       const newToken = await user.getIdToken(true);
-      const { csrfToken } = CSRFService.rotateTokens();
+      const { sessionId: _rotatedSessionId } = CSRFService.rotateTokens();
+      const csrfToken = await CSRFService.ensureCsrfToken();
 
       logger.info(`[SessionHealthService] Successfully rotated Firebase ID Token & Anti-CSRF Token for user ${LogSanitizer.maskUid(user.uid)}.`);
 

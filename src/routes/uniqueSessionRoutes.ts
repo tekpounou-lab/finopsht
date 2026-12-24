@@ -8,7 +8,6 @@ import {
   UniqueSessionStoreError,
   buildAllClearSessionCookieHeaders,
   buildSessionCookieHeader,
-  readUniqueSessionCookie,
   readUniqueSessionCookies,
   shouldUseSecureCookie
 } from "../domains/security/UniqueSessionService";
@@ -48,10 +47,14 @@ uniqueSessionRouter.post("/claim", authenticateIdentityOnly, async (req: Authent
   }
 
   try {
-    const cookieSecret = readUniqueSessionCookie(req);
-    const result = await UniqueSessionService.claimSession(req.user, cookieSecret, {
-      deviceId: req.body?.deviceId
-    });
+    const candidateCookies = readUniqueSessionCookies(req);
+    const result = await UniqueSessionService.claimSession(
+      req.user,
+      candidateCookies.length > 0 ? candidateCookies : null,
+      {
+        deviceId: req.body?.deviceId
+      }
+    );
 
     if (!result.ok) {
       const failure = result as Extract<typeof result, { ok: false }>;
@@ -130,8 +133,11 @@ uniqueSessionRouter.post("/heartbeat", authenticateIdentityOnly, async (req: Aut
   }
 
   try {
-    const cookieSecret = readUniqueSessionCookie(req);
-    const result = await UniqueSessionService.heartbeatSession(req.user, cookieSecret);
+    const candidateCookies = readUniqueSessionCookies(req);
+    const result = await UniqueSessionService.heartbeatSession(
+      req.user,
+      candidateCookies.length > 0 ? candidateCookies : null
+    );
 
     if (!result.ok) {
       const failure = result as Extract<typeof result, { ok: false }>;
@@ -160,8 +166,11 @@ uniqueSessionRouter.get("/status", authenticateIdentityOnly, async (req: Authent
   }
 
   try {
-    const cookieSecret = readUniqueSessionCookie(req);
-    const result = await UniqueSessionService.getSessionStatus(req.user, cookieSecret);
+    const candidateCookies = readUniqueSessionCookies(req);
+    const result = await UniqueSessionService.getSessionStatus(
+      req.user,
+      candidateCookies.length > 0 ? candidateCookies : null
+    );
     return res.status(200).json({
       success: true,
       ...result

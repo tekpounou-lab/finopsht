@@ -1581,27 +1581,103 @@ export class TrustedDeviceService {
       return { ok: false, httpStatus: 403, code: "DEVICE_PERSONAL_ONLY", message: "Appareil limité à la consultation personnelle." };
     }
 
-    // Branch-scope enforcement for non-executive roles when a branch perimeter applies
+    // Branch-scope enforcement for non-executive roles when a branch perimeter applies.
+    // Gate SECURITY-02 / F7 (aligned with TILL-03G): MASTER_HEAD_TELLER is NEVER granted implicit
+    // multi-branch authority from role alone; it requires a server-verified allowlist on users/{uid}.
     const role = String(actor.role || "").trim().toUpperCase();
-    const isMultiBranchRole = actor.isSuperAdmin || role === "OWNER" || role === "ADMIN" || role === "MASTER_HEAD_TELLER";
+    const isExecutiveMultiBranchRole = actor.isSuperAdmin || role === "OWNER" || role === "ADMIN";
     const expectedBranch = String(options?.expectedBranchId || "").trim();
     const actorBranch = String(actor.branch_id || actor.branchId || "").trim();
-    if (!isMultiBranchRole) {
-      if (binding.branchId && actorBranch && binding.branchId !== actorBranch) {
-        return {
-          ok: false,
-          httpStatus: 403,
-          code: "DEVICE_BRANCH_MISMATCH",
-          message: "Cet appareil est rattaché à une autre succursale que votre périmètre actuel."
+    if (!isExecutiveMultiBranchRole) {
+      if (role === "MASTER_HEAD_TELLER") {
+        // F7 (SECURITY-02B): Strictly require a tenant-matched users/{uid} profile with explicit allowlist.
+        const userSnap = await db.collection("users").doc(actor.uid).get();
+        if (!userSnap.exists) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_SCOPE_REQUIRED",
+            message: "Profil utilisateur vérifié requis pour cet appareil MASTER_HEAD_TELLER."
+          };
+        }
+        const userData = (userSnap.data() || {}) as Record<string, unknown>;
+        const profileBiz = String(
+          userData.business_id || userData.businessId || userData.tenant_id || userData.tenantId || ""
+        ).trim();
+        if (!profileBiz || profileBiz !== actor.business_id) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: profileBiz ? "DEVICE_TENANT_MISMATCH" : "DEVICE_BRANCH_SCOPE_REQUIRED",
+            message: "Le profil MASTER_HEAD_TELLER doit être explicitement rattaché à l'entreprise courante."
+          };
+        }
+
+        const allowedBranches = new Set<string>();
+        const collect = (raw: unknown) => {
+          if (Array.isArray(raw)) {
+            for (const item of raw) {
+              const clean = String(item || "").trim();
+              if (clean) allowedBranches.add(clean);
+            }
+          }
         };
-      }
-      if (binding.branchId && expectedBranch && binding.branchId !== expectedBranch) {
-        return {
-          ok: false,
-          httpStatus: 403,
-          code: "DEVICE_BRANCH_MISMATCH",
-          message: "Cet appareil n'est pas autorisé pour la succursale ciblée."
-        };
+        collect(userData.authorizedBranchIds);
+        collect(userData.authorized_branch_ids);
+        collect(userData.authorizedBranches);
+        collect(userData.authorized_branches);
+        const profBr = String(userData.branch_id || userData.branchId || "").trim();
+        if (profBr) allowedBranches.add(profBr);
+
+        if (allowedBranches.size === 0) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_SCOPE_REQUIRED",
+            message: "Périmètre de succursale vérifié requis pour cet appareil MASTER_HEAD_TELLER."
+          };
+        }
+        if (expectedBranch && !binding.branchId) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_SCOPE_REQUIRED",
+            message: "Cet appareil doit être rattaché à une succursale explicite pour cette opération."
+          };
+        }
+        if (binding.branchId && !allowedBranches.has(binding.branchId)) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_MISMATCH",
+            message: "Cet appareil n'appartient pas aux succursales autorisées de ce MASTER_HEAD_TELLER."
+          };
+        }
+        if (expectedBranch && !allowedBranches.has(expectedBranch)) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_MISMATCH",
+            message: "La succursale ciblée n'est pas autorisée pour ce MASTER_HEAD_TELLER."
+          };
+        }
+      } else {
+        if (binding.branchId && actorBranch && binding.branchId !== actorBranch) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_MISMATCH",
+            message: "Cet appareil est rattaché à une autre succursale que votre périmètre actuel."
+          };
+        }
+        if (binding.branchId && expectedBranch && binding.branchId !== expectedBranch) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: "DEVICE_BRANCH_MISMATCH",
+            message: "Cet appareil n'est pas autorisé pour la succursale ciblée."
+          };
+        }
       }
     }
 

@@ -20,6 +20,17 @@ import {
   getAdminStorageBucket,
   invalidateStorageAvailabilityCache,
 } from "./src/lib/firebaseAdmin";
+import {
+  CSRF_COOKIE_NAME,
+  CsrfConfigurationError,
+  buildCsrfCookieHeader,
+  evaluateCsrfRequest,
+  generateSignedCsrfToken,
+  isAllowedCorsOrigin,
+  sanitizeClientSessionCookieValue,
+  shouldReuseExistingCsrfCookie
+} from "./src/domains/security/httpSecurityPolicy";
+import { parseCookieHeader, shouldUseSecureCookie } from "./src/domains/security/UniqueSessionService";
 import { runWithVercelOidcToken } from "./src/lib/vercelOidcContext";
 export { runWithVercelOidcToken };
 import { classifyFirebaseBackendError } from "./src/lib/firebaseErrorClassifier";
@@ -422,45 +433,32 @@ export async function createApp() {
     return next();
   });
 
-  // CORS configuration to allow requests from localhost, cloud run, and production domains
-  app.use(cors({
+  // F1: Strict anchored CORS configuration (rejects unauthorized origins and substring spoofs)
+  const corsOptions: cors.CorsOptions = {
     origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. server-to-server, mobile, curl)
-      if (!origin) return callback(null, true);
-      
-      const isAllowed = 
-        origin.includes("localhost") || 
-        origin.includes("127.0.0.1") || 
-        origin.includes(".run.app") || 
-        origin.includes(".web.app") || 
-        origin.includes(".firebaseapp.com") ||
-        origin.includes(".vercel.app") ||
-        origin.includes("ai.studio");
-
-      if (isAllowed) {
-        callback(null, true);
-      } else {
-        // Fallback for custom tenant domains
-        callback(null, true);
+      if (isAllowedCorsOrigin(origin)) {
+        return callback(null, true);
       }
+      return callback(null, false);
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: [
-      "Content-Type", 
-      "Authorization", 
+      "Content-Type",
+      "Authorization",
       "Idempotency-Key",
-      "X-Requested-With", 
+      "X-Requested-With",
       "X-CSRF-Token",
       "X-Client-Session-Id",
-      "x-business-id", 
+      "x-business-id",
       "x-correlation-id",
       "x-client-version"
     ]
-  }));
+  };
+  app.use(cors(corsOptions));
 
-  // Handle explicit preflight requests
-  app.options("*", cors());
+  // Handle explicit preflight requests with the exact same strict policy
+  app.options("*", cors(corsOptions));
 
   // Security HTTP Headers Middleware (Enterprise Grade)
   app.use((req, res, next) => {
@@ -495,7 +493,8 @@ export async function createApp() {
     }
 
     if (!isPublicPwaAsset) {
-      const sessionId = req.headers["x-client-session-id"] || crypto.randomBytes(16).toString("hex");
+      // F6: Strictly sanitize x-client-session-id to block cookie-parameter or CRLF injection
+      const sessionId = sanitizeClientSessionCookieValue(req.headers["x-client-session-id"]);
       res.setHeader("Set-Cookie", `finops_sess=${sessionId}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned`);
     }
 
@@ -531,32 +530,77 @@ export async function createApp() {
     return next();
   });
 
-  // Anti-CSRF Token Generation & Handshake Endpoint
+  // F3: Anti-CSRF Signed Double-Submit Token Handshake Endpoint (stable reuse, no multi-tab thrashing)
   app.get("/api/auth/csrf-token", (req, res) => {
-    const csrfToken = crypto.randomBytes(32).toString("hex");
-    res.setHeader("X-CSRF-Token", csrfToken);
-    res.json({ csrfToken, timestamp: new Date().toISOString() });
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const existingToken = cookies[CSRF_COOKIE_NAME];
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const nowMs = Date.now();
+      const reuseCheck = !force ? shouldReuseExistingCsrfCookie(existingToken, process.env, nowMs) : { reuse: false };
+
+      let csrfToken: string;
+      let expiresAtSec: number;
+      let reused = false;
+
+      if (reuseCheck.reuse && existingToken && reuseCheck.expiresAtSec) {
+        csrfToken = existingToken;
+        expiresAtSec = reuseCheck.expiresAtSec;
+        reused = true;
+      } else {
+        csrfToken = generateSignedCsrfToken(process.env, { nowMs });
+        const parts = csrfToken.split(".");
+        expiresAtSec = Number(parts[2]);
+        res.append(
+          "Set-Cookie",
+          buildCsrfCookieHeader(csrfToken, { secure: shouldUseSecureCookie(req) })
+        );
+      }
+
+      res.setHeader("X-CSRF-Token", csrfToken);
+      return res.json({
+        csrfToken,
+        expiresAt: new Date(expiresAtSec * 1000).toISOString(),
+        reused,
+        timestamp: new Date(nowMs).toISOString()
+      });
+    } catch (err: any) {
+      if (err instanceof CsrfConfigurationError) {
+        serverWarn("[CSRF Security] Handshake rejected: CSRF_HMAC_SECRET is missing in this environment.");
+        return res.status(503).json({
+          error: "CSRF_CONFIG_ERROR",
+          code: "CSRF_CONFIG_ERROR",
+          message: "Configuration de sécurité CSRF indisponible sur cet environnement."
+        });
+      }
+      serverWarn("[CSRF Security] Handshake failed unexpectedly:", err?.message || "unknown");
+      return res.status(500).json({
+        error: "CSRF_HANDSHAKE_ERROR",
+        code: "CSRF_HANDSHAKE_ERROR",
+        message: "Impossible d'émettre un jeton anti-CSRF."
+      });
+    }
   });
 
-  // Anti-CSRF Protection Middleware for State-Changing Requests
+  // F3: Anti-CSRF Protection Middleware (Origin + Sec-Fetch-Site + HMAC v2 double-submit, no per-mutation rotation)
   app.use("/api", (req, res, next) => {
     const method = req.method.toUpperCase();
     const isStateChanging = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
 
     if (isStateChanging) {
-      const clientCsrfToken = req.headers["x-csrf-token"];
-      const requestedWith = req.headers["x-requested-with"];
-      const hasCookieSession = Boolean(req.headers.cookie);
-
-      // Verify presence of anti-CSRF or AJAX token when a cookie session is present
-      if (hasCookieSession && !clientCsrfToken && !requestedWith && !req.headers["authorization"]) {
-        serverWarn(`[CSRF Protection] State-changing ${method} request to ${req.originalUrl} rejected: missing CSRF token`);
-        return res.status(403).json({ error: "Invalid or missing anti-CSRF security token." });
+      const verdict = evaluateCsrfRequest(req.headers as Record<string, any>);
+      if (!verdict.allowed) {
+        const status = verdict.httpStatus || 403;
+        serverWarn(
+          `[CSRF Protection] State-changing ${method} request to ${req.originalUrl} rejected (${status}): ${verdict.code}`
+        );
+        return res.status(status).json({
+          error: verdict.code || "CSRF_TOKEN_INVALID",
+          code: verdict.code || "CSRF_TOKEN_INVALID",
+          message: verdict.message || "Invalid or missing anti-CSRF security token."
+        });
       }
-
-      // Rotate token on successful validation
-      const rotatedCsrfToken = crypto.randomBytes(32).toString("hex");
-      res.setHeader("X-CSRF-Token", rotatedCsrfToken);
     }
 
     next();

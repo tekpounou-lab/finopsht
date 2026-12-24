@@ -185,9 +185,14 @@ class TrustedDeviceClientImpl {
       const headers: Record<string, string> = {
         Accept: "application/json",
         Authorization: `Bearer ${idToken}`,
-        "X-Requested-With": "XMLHttpRequest",
-        "X-CSRF-Token": CSRFService.getCsrfToken()
+        "X-Requested-With": "XMLHttpRequest"
       };
+      if (method !== "GET") {
+        const csrfToken = await CSRFService.ensureCsrfToken();
+        if (csrfToken) {
+          headers["X-CSRF-Token"] = csrfToken;
+        }
+      }
       if (method !== "GET" && method !== "DELETE") {
         headers["Content-Type"] = "application/json";
       }
