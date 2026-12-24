@@ -172,6 +172,7 @@ export function isSafeFundingOrVaultTransfer(transfer: InternalTransfer): boolea
 
 export function filterVisibleTransfersForCashActor(params: {
   transfers: InternalTransfer[];
+  actorId?: string;
   actorRole: string;
   actorBranchId?: string;
   hasMissingTellerBranch?: boolean;
@@ -181,6 +182,7 @@ export function filterVisibleTransfersForCashActor(params: {
 }): InternalTransfer[] {
   if (params.hasMissingTellerBranch) return [];
 
+  const cleanActorId = String(params.actorId || "").trim();
   const normalizedRole = normalizeRole(params.actorRole) || "UNASSIGNED";
   const isIndividualTeller = ["JUNIOR_TELLER", "SENIOR_TELLER", "TELLER"].includes(normalizedRole);
   const assignedSet =
@@ -189,8 +191,11 @@ export function filterVisibleTransfersForCashActor(params: {
       : new Set<string>(params.assignedTillIds);
 
   if (isIndividualTeller) {
-    if (assignedSet.size === 0) return [];
     return params.transfers.filter((tr) => {
+      if (cleanActorId && tr.initiator_id === cleanActorId) {
+        return true;
+      }
+      if (assignedSet.size === 0) return false;
       const sourceType = String(tr.source_type || "").trim().toUpperCase();
       const destType = String(tr.destination_type || "").trim().toUpperCase();
       // Never mix BANK -> SAFE, OWNER_INJECTION / EQUITY_INJECTION -> SAFE, or SAFE -> SAFE into an individual till view
@@ -208,9 +213,18 @@ export function filterVisibleTransfersForCashActor(params: {
   if (isBranchTeller && actorBranch) {
     const branchEntityIds = new Set<string>([...params.scopedTillIds, ...params.scopedSafeIds]);
     return params.transfers.filter((tr) => {
-      const transferBranch = ((tr as any).branch_id || (tr as any).branchId || "").trim();
-      if (transferBranch) {
-        return transferBranch === actorBranch;
+      if (cleanActorId && tr.initiator_id === cleanActorId) {
+        return true;
+      }
+      const branches = [
+        (tr as any).branch_id || (tr as any).branchId || "",
+        (tr as any).source_branch_id || (tr as any).sourceBranchId || "",
+        (tr as any).destination_branch_id || (tr as any).destinationBranchId || ""
+      ]
+        .map((b) => String(b).trim())
+        .filter(Boolean);
+      if (branches.length > 0) {
+        return branches.includes(actorBranch);
       }
       return branchEntityIds.has(tr.source_id) || branchEntityIds.has(tr.destination_id);
     });
@@ -438,6 +452,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
   const scopedTransfers = useMemo(() => {
     return filterVisibleTransfersForCashActor({
       transfers,
+      actorId: currentUser?.id,
       actorRole: normalizedUserRole,
       actorBranchId: effectiveActorBranchId,
       hasMissingTellerBranch,
@@ -447,6 +462,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
     });
   }, [
     transfers,
+    currentUser?.id,
     normalizedUserRole,
     effectiveActorBranchId,
     hasMissingTellerBranch,
@@ -1068,7 +1084,7 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
         CashManagementRepository.getTillsByBusiness(businessId, cashReadOpts),
         CashManagementRepository.getSafesByBusiness(businessId, cashReadOpts),
         CashManagementRepository.getSessionsByBusiness(businessId, cashReadOpts),
-        CashManagementRepository.getTransfersByBusiness(businessId, cashReadOpts)
+        CashManagementRepository.getVisibleTransfers(businessId)
       ]);
 
       // If no tills found in Firestore and caller is an authorized supervisor/admin,
@@ -2502,7 +2518,9 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                 transfers={scopedTransfers}
                 currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
                 assignedTillIds={actorAssignedTillIds}
+                linkedEmployeeIds={actorLinkedEmployeeIds.ids}
                 managedSafeIds={actorManagedSafeIds}
+                authorizedBranchIds={currentUser.authorizedBranchIds}
                 onTransferUpdated={refreshCashData}
               />
 
@@ -2587,6 +2605,8 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                                   ? "bg-emerald-500/10 text-emerald-400"
                                   : t.status === "REJECTED" || t.status === "FAILED"
                                   ? "bg-red-500/10 text-red-400"
+                                  : t.status === "CANCELLED"
+                                  ? "bg-slate-700/60 text-slate-300"
                                   : t.status === "EXPIRED"
                                   ? "bg-slate-700/60 text-slate-300"
                                   : "bg-amber-500/10 text-amber-400"
@@ -2598,6 +2618,8 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                                 ? "Accepté"
                                 : t.status === "REJECTED"
                                 ? "Rejeté"
+                                : t.status === "CANCELLED"
+                                ? "Annulé"
                                 : t.status === "EXPIRED"
                                 ? "Expiré"
                                 : t.status === "FAILED"
@@ -2651,6 +2673,12 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                             </div>
                           )}
 
+                          {t.status === "CANCELLED" && t.cancellation_reason && (
+                            <div className="text-[10px] text-slate-300/90 truncate" title={t.cancellation_reason}>
+                              Motif annulation : {t.cancellation_reason}
+                            </div>
+                          )}
+
                           {t.receipt_status === "REFUSED" && t.receipt_refusal_reason && (
                             <div className="text-[10px] text-rose-300/90 truncate" title={t.receipt_refusal_reason}>
                               Motif refus : {t.receipt_refusal_reason}
@@ -2661,7 +2689,9 @@ export const CashConsole: React.FC<CashConsoleProps> = ({
                             transfer={t}
                             currentUser={{ ...currentUser, branch_id: effectiveActorBranchId || currentUser.branch_id }}
                             assignedTillIds={actorAssignedTillIds}
+                            linkedEmployeeIds={actorLinkedEmployeeIds.ids}
                             managedSafeIds={actorManagedSafeIds}
+                            authorizedBranchIds={currentUser.authorizedBranchIds}
                             onTransferUpdated={refreshCashData}
                           />
                         </div>

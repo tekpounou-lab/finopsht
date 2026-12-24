@@ -375,6 +375,32 @@ export class CashManagementRepository {
     }
   }
 
+  /**
+   * GATE TILL-04C: Reads internal transfers strictly through the server-authoritative
+   * visibility endpoint (`/api/cash/transfers/internal/visible`), preventing any inter-teller
+   * leakage inside the same branch.
+   */
+  static async getVisibleTransfers(
+    businessId: string,
+    options?: { status?: string; limit?: number }
+  ): Promise<InternalTransfer[]> {
+    if (!businessId) return [];
+    const params = new URLSearchParams();
+    if (options?.status) params.set("status", options.status);
+    if (options?.limit) params.set("limit", String(options.limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const payload = await safeFetchJson<{
+      success: boolean;
+      transfers: InternalTransfer[];
+    }>(`/api/cash/transfers/internal/visible${qs}`, {
+      method: "GET",
+      headers: {
+        "x-business-id": businessId
+      }
+    });
+    return Array.isArray(payload?.transfers) ? payload.transfers : [];
+  }
+
   static async saveTransfer(_transfer: InternalTransfer): Promise<void> {
     throw new Error(
       "[INTERNAL_TRANSFER_CLIENT_WRITE_DISABLED] La modification directe d'un transfert interne depuis le Client SDK est interdite. Utilisez /api/transfers/internal/*."

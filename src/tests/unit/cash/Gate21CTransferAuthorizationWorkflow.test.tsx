@@ -369,6 +369,14 @@ function seedBaselineFixtures() {
     status: "ACTIVE",
     email: "teller1@finops.test"
   });
+  mockAdminStore.set("users/uid_teller_2", {
+    business_id: BIZ_A,
+    role: "SENIOR_TELLER",
+    branch_id: BRANCH_2,
+    operational_profile: "teller",
+    status: "ACTIVE",
+    email: "teller2@finops.test"
+  });
   mockAdminStore.set("users/uid_other_tenant_owner", {
     business_id: BIZ_B,
     role: "OWNER",

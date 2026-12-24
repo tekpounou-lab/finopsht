@@ -543,3 +543,60 @@ export async function verifyServerEmployeeOperationalProfile(args: {
     status: "ACTIVE"
   };
 }
+
+/**
+ * FINOPS ERP — GATE TILL-04C / TILL-03G / SECURITY-02B
+ * Shared fail-closed server-side resolver for `authorizedBranchIds` (e.g. MASTER_HEAD_TELLER).
+ * - Strictly requires a persisted `users/{uid}` profile matching `businessId` (`profileBiz === businessId`).
+ * - Normalizes, trims, and deduplicates `authorizedBranchIds`, `authorized_branch_ids`,
+ *   `authorizedBranches`, `authorized_branches`, and `branch_id` / `branchId`.
+ * - Never trusts client-supplied allowlists or boolean bypass flags.
+ * - Returns `[]` (fail-closed) when profile is missing, mismatched, or has no valid branch scope.
+ */
+export async function resolveVerifiedAuthorizedBranchIds(args: {
+  adminDb: any;
+  uid: string;
+  businessId: string;
+}): Promise<string[]> {
+  const uid = String(args.uid || "").trim();
+  const businessId = String(args.businessId || "").trim();
+  if (!uid || !businessId || !args.adminDb || typeof args.adminDb.collection !== "function") {
+    return [];
+  }
+
+  const usersCol = args.adminDb.collection("users");
+  if (!usersCol || typeof usersCol.doc !== "function") {
+    return [];
+  }
+
+  const userSnap = await usersCol.doc(uid).get();
+  if (!userSnap?.exists) {
+    return [];
+  }
+
+  const userData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
+  const profileBiz = String(
+    userData.business_id || userData.businessId || userData.tenant_id || userData.tenantId || ""
+  ).trim();
+  if (!profileBiz || profileBiz !== businessId) {
+    return [];
+  }
+
+  const allowed = new Set<string>();
+  const collect = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      const clean = String(item || "").trim();
+      if (clean) allowed.add(clean);
+    }
+  };
+  collect(userData.authorizedBranchIds);
+  collect(userData.authorized_branch_ids);
+  collect(userData.authorizedBranches);
+  collect(userData.authorized_branches);
+
+  const primaryBranch = String(userData.branch_id || userData.branchId || "").trim();
+  if (primaryBranch) allowed.add(primaryBranch);
+
+  return Array.from(allowed);
+}

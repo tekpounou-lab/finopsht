@@ -22,7 +22,9 @@ interface ApprovalQueueWidgetProps {
   transfers: InternalTransfer[];
   currentUser: TransferUserContext;
   assignedTillIds?: string[] | Set<string>;
+  linkedEmployeeIds?: string[] | Set<string>;
   managedSafeIds?: string[] | Set<string>;
+  authorizedBranchIds?: string[] | Set<string>;
   onTransferUpdated: () => void;
 }
 
@@ -132,10 +134,12 @@ const TELLER_ROLES_UI = new Set<string>([
 ]);
 
 /**
- * Pure per-transfer Gate 23 authorization check mirroring
+ * Pure per-transfer Gate 23 / TILL-04C authorization check mirroring
  * ServerInternalTransferEngine.verifyDestinationReceiverAuthorization.
  * - Anti-self-acceptance / anti-self-rejection strictly enforced (even for OWNER).
- * - TILL destination: assigned teller (or supervisor fallback only when till is unassigned, never HEAD_TELLER/MASTER_HEAD_TELLER).
+ * - TILL destination: ONLY genuinely assigned actor (UID or linked employee.id / firebase_uid).
+ *   HEAD_TELLER and MASTER_HEAD_TELLER allowed ONLY when personally assigned (in branch / allowlist).
+ *   NO supervisor fallback on unassigned TILL (OWNER / MANAGER / ADMIN / SUPER_ADMIN denied).
  * - SAFE destination: assigned manager_id or OWNER/ADMIN/SUPER_ADMIN (ALL teller roles forbidden).
  */
 export function canActorDecideIncomingTransferInScope(params: {
@@ -144,7 +148,9 @@ export function canActorDecideIncomingTransferInScope(params: {
   actorRole: unknown;
   actorBranchId?: string | null;
   assignedTillIds?: string[] | Set<string>;
+  linkedEmployeeIds?: string[] | Set<string>;
   managedSafeIds?: string[] | Set<string>;
+  authorizedBranchIds?: string[] | Set<string>;
 }): {
   allowed: boolean;
   reason?: IncomingTransferDecisionBlockReason;
@@ -157,10 +163,19 @@ export function canActorDecideIncomingTransferInScope(params: {
     params.assignedTillIds instanceof Set
       ? params.assignedTillIds
       : new Set<string>(params.assignedTillIds || []);
+  const linkedSet =
+    params.linkedEmployeeIds instanceof Set
+      ? params.linkedEmployeeIds
+      : new Set<string>(params.linkedEmployeeIds || []);
+  if (cleanActorId) linkedSet.add(cleanActorId);
   const managedSet =
     params.managedSafeIds instanceof Set
       ? params.managedSafeIds
       : new Set<string>(params.managedSafeIds || []);
+  const allowSet =
+    params.authorizedBranchIds instanceof Set
+      ? params.authorizedBranchIds
+      : new Set<string>(params.authorizedBranchIds || []);
 
   if (cleanActorId && params.transfer.initiator_id === cleanActorId) {
     return { allowed: false, reason: "SELF_INITIATOR", normalizedActorRole };
@@ -175,31 +190,25 @@ export function canActorDecideIncomingTransferInScope(params: {
   }
 
   if (destType === "TILL") {
-    if (assignedSet.has(params.transfer.destination_id)) {
-      return { allowed: true, normalizedActorRole };
-    }
-    if (
-      cleanActorId &&
-      params.transfer.destination_owner_id &&
-      params.transfer.destination_owner_id === cleanActorId
-    ) {
-      return { allowed: true, normalizedActorRole };
-    }
-    const hasAssignedOwner = Boolean(String(params.transfer.destination_owner_id || "").trim());
-    if (
-      !hasAssignedOwner &&
-      !TELLER_ROLES_UI.has(normalizedActorRole) &&
-      ["OWNER", "ADMIN", "MANAGER", "SUPER_ADMIN"].includes(normalizedActorRole)
-    ) {
-      if (normalizedActorRole === "MANAGER") {
-        const actorBranch = String(params.actorBranchId || "").trim();
-        const trfBranch = String(
-          params.transfer.branch_id || (params.transfer as any).branchId || ""
-        ).trim();
-        if (!actorBranch || (trfBranch && actorBranch !== trfBranch)) {
-          return { allowed: false, reason: "BRANCH_SCOPE", normalizedActorRole };
-        }
+    if (normalizedActorRole === "MASTER_HEAD_TELLER") {
+      const trfBranch = String(
+        params.transfer.destination_branch_id || params.transfer.branch_id || ""
+      ).trim();
+      if (allowSet.size === 0 || (trfBranch && !allowSet.has(trfBranch))) {
+        return { allowed: false, reason: "BRANCH_SCOPE", normalizedActorRole };
       }
+    } else if (normalizedActorRole === "HEAD_TELLER") {
+      const actorBranch = String(params.actorBranchId || "").trim();
+      const trfBranch = String(
+        params.transfer.destination_branch_id || params.transfer.branch_id || ""
+      ).trim();
+      if (!actorBranch || (trfBranch && actorBranch !== trfBranch)) {
+        return { allowed: false, reason: "BRANCH_SCOPE", normalizedActorRole };
+      }
+    }
+
+    const ownerId = String(params.transfer.destination_owner_id || "").trim();
+    if (assignedSet.has(params.transfer.destination_id) || (ownerId && linkedSet.has(ownerId))) {
       return { allowed: true, normalizedActorRole };
     }
     return { allowed: false, reason: "NOT_DESTINATION_RECEIVER", normalizedActorRole };
@@ -233,6 +242,54 @@ export function canActorDecideIncomingTransferInScope(params: {
   }
 
   return { allowed: false, reason: "NOT_DESTINATION_RECEIVER", normalizedActorRole };
+}
+
+/**
+ * Pure per-transfer GATE TILL-04C cancellation authorization check mirroring
+ * ServerInternalTransferEngine.cancelTransfer (UI guard only; backend is authoritative).
+ */
+export function canActorCancelTransferInScope(params: {
+  transfer: InternalTransfer;
+  actorId: string;
+  actorRole: unknown;
+  actorBranchId?: string | null;
+  authorizedBranchIds?: string[] | Set<string>;
+}): boolean {
+  const tr = params.transfer;
+  if (tr.status !== "PENDING_RECEIPT" && tr.status !== "PENDING_APPROVAL") {
+    return false;
+  }
+  if (tr.closure_session_id && String(tr.closure_session_id).trim()) {
+    return false;
+  }
+  const cleanActorId = String(params.actorId || "").trim();
+  if (cleanActorId && tr.initiator_id === cleanActorId) {
+    return true;
+  }
+  const role = normalizePermissionAlias(params.actorRole);
+  if (["OWNER", "ADMIN", "SUPER_ADMIN"].includes(role)) {
+    return true;
+  }
+  const trBranches = [
+    tr.branch_id || (tr as any).branchId || "",
+    tr.source_branch_id || (tr as any).sourceBranchId || "",
+    tr.destination_branch_id || (tr as any).destinationBranchId || ""
+  ]
+    .map((b) => String(b).trim())
+    .filter(Boolean);
+
+  if (role === "MANAGER" || role === "HEAD_TELLER") {
+    const actorBranch = String(params.actorBranchId || "").trim();
+    return Boolean(actorBranch && trBranches.includes(actorBranch));
+  }
+  if (role === "MASTER_HEAD_TELLER") {
+    const allowSet =
+      params.authorizedBranchIds instanceof Set
+        ? params.authorizedBranchIds
+        : new Set<string>(params.authorizedBranchIds || []);
+    return allowSet.size > 0 && trBranches.some((b) => allowSet.has(b));
+  }
+  return false;
 }
 
 function formatTransferRouteBadge(transfer: InternalTransfer): string {
@@ -289,7 +346,9 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
   transfers,
   currentUser,
   assignedTillIds,
+  linkedEmployeeIds,
   managedSafeIds,
+  authorizedBranchIds,
   onTransferUpdated
 }) => {
   // Subscribe to PermissionService hydration so buttons appear immediately when role hydrates
@@ -343,6 +402,19 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
     if (!managedSafeIds) return new Set<string>();
     return managedSafeIds instanceof Set ? managedSafeIds : new Set<string>(managedSafeIds);
   }, [managedSafeIds]);
+
+  const linkedEmployeeSet = useMemo(() => {
+    if (!linkedEmployeeIds) return new Set<string>();
+    return linkedEmployeeIds instanceof Set ? linkedEmployeeIds : new Set<string>(linkedEmployeeIds);
+  }, [linkedEmployeeIds]);
+
+  const authorizedBranchSet = useMemo(() => {
+    if (!authorizedBranchIds) return new Set<string>();
+    return authorizedBranchIds instanceof Set ? authorizedBranchIds : new Set<string>(authorizedBranchIds);
+  }, [authorizedBranchIds]);
+
+  const [cancellingTransferId, setCancellingTransferId] = useState<string | null>(null);
+  const [cancellationReason, setCancellationReason] = useState<string>("");
 
   const [rejectingIncomingId, setRejectingIncomingId] = useState<string | null>(null);
   const [incomingRejectionReason, setIncomingRejectionReason] = useState<string>("");
@@ -413,7 +485,9 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
       actorRole: currentUser?.role,
       actorBranchId,
       assignedTillIds: assignedTillSet,
-      managedSafeIds: managedSafeSet
+      linkedEmployeeIds: linkedEmployeeSet,
+      managedSafeIds: managedSafeSet,
+      authorizedBranchIds: authorizedBranchSet
     });
     if (!scopeCheck.allowed) {
       setErrorMessage(
@@ -472,7 +546,9 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
       actorRole: currentUser?.role,
       actorBranchId,
       assignedTillIds: assignedTillSet,
-      managedSafeIds: managedSafeSet
+      linkedEmployeeIds: linkedEmployeeSet,
+      managedSafeIds: managedSafeSet,
+      authorizedBranchIds: authorizedBranchSet
     });
     if (!scopeCheck.allowed) {
       setErrorMessage(
@@ -524,6 +600,67 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
         shouldClearKey = true;
       }
       setErrorMessage(formatApiErrorMessage(err, "Erreur lors du rejet du transfert entrant."));
+    } finally {
+      releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
+      setProcessingId(null);
+    }
+  };
+
+  const handleConfirmCancelTransfer = async (transfer: InternalTransfer) => {
+    if (
+      !canActorCancelTransferInScope({
+        transfer,
+        actorId: currentUser.id,
+        actorRole: currentUser?.role,
+        actorBranchId,
+        authorizedBranchIds: authorizedBranchSet
+      })
+    ) {
+      setErrorMessage("Accès refusé : vous n'êtes pas autorisé à annuler ce transfert.");
+      return;
+    }
+    if (!cancellationReason || cancellationReason.trim().length < 5) {
+      setErrorMessage("Le motif d'annulation doit comporter au moins 5 caractères.");
+      return;
+    }
+
+    const attempt = acquireInFlightAttempt("cancel_trf", transfer.id);
+    if (!attempt) return;
+
+    let shouldClearKey = false;
+    setProcessingId(transfer.id);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      await safeFetchJson(
+        `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/cancel`,
+        {
+          method: "POST",
+          headers: {
+            "x-business-id": transfer.business_id,
+            "Idempotency-Key": attempt.idempotencyKey
+          },
+          body: JSON.stringify({
+            businessId: transfer.business_id,
+            cancellationReason: cancellationReason.trim(),
+            idempotencyKey: attempt.idempotencyKey
+          })
+        }
+      );
+
+      shouldClearKey = true;
+      setCancellingTransferId(null);
+      setCancellationReason("");
+      setSuccessMessage(
+        `Transfert ${transfer.reference || transfer.id} annulé : la réservation source a été libérée sans écriture comptable.`
+      );
+      onTransferUpdated();
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 0;
+      if (status >= 400 && status < 500) {
+        shouldClearKey = true;
+      }
+      setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'annulation du transfert."));
     } finally {
       releaseInFlightAttempt(transfer.id, attempt.attemptMapKey, shouldClearKey);
       setProcessingId(null);
@@ -878,7 +1015,16 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                 actorRole: currentUser?.role,
                 actorBranchId,
                 assignedTillIds: assignedTillSet,
-                managedSafeIds: managedSafeSet
+                linkedEmployeeIds: linkedEmployeeSet,
+                managedSafeIds: managedSafeSet,
+                authorizedBranchIds: authorizedBranchSet
+              });
+              const canCancel = canActorCancelTransferInScope({
+                transfer,
+                actorId: currentUser.id,
+                actorRole: currentUser?.role,
+                actorBranchId,
+                authorizedBranchIds: authorizedBranchSet
               });
 
               return (
@@ -994,17 +1140,64 @@ export const ApprovalQueueWidget: React.FC<ApprovalQueueWidgetProps> = ({
                       )}
                     </div>
                   ) : (
-                    <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-amber-300 flex items-center justify-between gap-2">
-                      <span>
-                        {scopeCheck.reason === "SELF_INITIATOR"
-                          ? "🔒 Vous êtes l'expéditeur : en attente de décision du responsable de destination"
-                          : scopeCheck.reason === "FORBIDDEN_ROLE"
-                          ? "👁️ Consultation uniquement — seul le responsable autorisé de la destination peut décider"
-                          : `🔒 Réservé au responsable de ${transfer.destination_name}`}
-                      </span>
-                      <span className="text-[10px] text-slate-400 font-mono shrink-0">
-                        PENDING_RECEIPT
-                      </span>
+                    <div className="p-2 bg-slate-900 border border-slate-800 rounded-md text-[11px] text-amber-300 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>
+                          {scopeCheck.reason === "SELF_INITIATOR"
+                            ? "🔒 Vous êtes l'expéditeur : en attente de décision du responsable de destination"
+                            : scopeCheck.reason === "FORBIDDEN_ROLE"
+                            ? "👁️ Consultation uniquement — seul le responsable autorisé de la destination peut décider"
+                            : `🔒 Réservé au responsable de ${transfer.destination_name}`}
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                          PENDING_RECEIPT
+                        </span>
+                      </div>
+                      {canCancel && (
+                        cancellingTransferId === transfer.id ? (
+                          <div className="flex items-center gap-2 pt-1 border-t border-slate-800">
+                            <input
+                              type="text"
+                              value={cancellationReason}
+                              onChange={(e) => setCancellationReason(e.target.value)}
+                              placeholder="Motif d'annulation obligatoire (min. 5 car.)..."
+                              className="flex-1 bg-slate-950 border border-amber-500/30 rounded-md px-2 py-1 text-xs text-white focus:outline-hidden"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmCancelTransfer(transfer)}
+                              disabled={processingId === transfer.id}
+                              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-medium text-xs transition disabled:opacity-50 cursor-pointer"
+                            >
+                              Confirmer
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCancellingTransferId(null);
+                                setCancellationReason("");
+                              }}
+                              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-md text-xs transition cursor-pointer"
+                            >
+                              Fermer
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex justify-end pt-1 border-t border-slate-800">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setErrorMessage(null);
+                                setCancellingTransferId(transfer.id);
+                              }}
+                              disabled={processingId === transfer.id}
+                              className="px-2.5 py-1 bg-slate-800 hover:bg-amber-500/20 text-slate-200 hover:text-amber-300 rounded-md font-medium text-[11px] transition cursor-pointer disabled:opacity-50"
+                            >
+                              Annuler le transfert
+                            </button>
+                          </div>
+                        )
+                      )}
                     </div>
                   )}
                 </div>
@@ -1458,7 +1651,9 @@ export interface TransferCardActionControlsProps {
   transfer: InternalTransfer;
   currentUser: TransferUserContext;
   assignedTillIds?: string[] | Set<string>;
+  linkedEmployeeIds?: string[] | Set<string>;
   managedSafeIds?: string[] | Set<string>;
+  authorizedBranchIds?: string[] | Set<string>;
   onTransferUpdated: () => void;
 }
 
@@ -1474,7 +1669,9 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
   transfer,
   currentUser,
   assignedTillIds,
+  linkedEmployeeIds,
   managedSafeIds,
+  authorizedBranchIds,
   onTransferUpdated
 }) => {
   const [, setPermissionVersion] = useState(0);
@@ -1484,7 +1681,7 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     });
   }, []);
 
-  const [mode, setMode] = useState<"IDLE" | "REJECT" | "REJECT_INCOMING" | "REFUSE_RECEIPT">("IDLE");
+  const [mode, setMode] = useState<"IDLE" | "REJECT" | "REJECT_INCOMING" | "CANCEL" | "REFUSE_RECEIPT">("IDLE");
   const [reason, setReason] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -1501,6 +1698,16 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     if (!managedSafeIds) return new Set<string>();
     return managedSafeIds instanceof Set ? managedSafeIds : new Set<string>(managedSafeIds);
   }, [managedSafeIds]);
+
+  const linkedEmployeeSet = useMemo(() => {
+    if (!linkedEmployeeIds) return new Set<string>();
+    return linkedEmployeeIds instanceof Set ? linkedEmployeeIds : new Set<string>(linkedEmployeeIds);
+  }, [linkedEmployeeIds]);
+
+  const authorizedBranchSet = useMemo(() => {
+    if (!authorizedBranchIds) return new Set<string>();
+    return authorizedBranchIds instanceof Set ? authorizedBranchIds : new Set<string>(authorizedBranchIds);
+  }, [authorizedBranchIds]);
 
   const actorBranchId = String(
     currentUser?.branch_id || (currentUser as any)?.branchId || ""
@@ -1548,9 +1755,21 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
         actorRole: currentUser?.role,
         actorBranchId,
         assignedTillIds: assignedTillSet,
-        managedSafeIds: managedSafeSet
+        linkedEmployeeIds: linkedEmployeeSet,
+        managedSafeIds: managedSafeSet,
+        authorizedBranchIds: authorizedBranchSet
       })
     : null;
+
+  const canCancelCard =
+    isPendingIncomingAcceptance &&
+    canActorCancelTransferInScope({
+      transfer,
+      actorId: currentUser.id,
+      actorRole: currentUser?.role,
+      actorBranchId,
+      authorizedBranchIds: authorizedBranchSet
+    });
 
   const scopeCheck = isPendingApproval
     ? canActorApproveTransferInScope({
@@ -1876,10 +2095,102 @@ export const TransferCardActionControls: React.FC<TransferCardActionControlsProp
     }
 
     return (
-      <div className="pt-1.5 mt-1 border-t border-slate-900 text-[10px] text-amber-300/90">
-        {incomingScopeCheck.reason === "SELF_INITIATOR"
-          ? "🔒 Envoyé par vous — en attente d'acceptation du destinataire"
-          : `⏳ En attente de décision du responsable de ${transfer.destination_name}`}
+      <div className="pt-1.5 mt-1 border-t border-slate-900 space-y-1.5 text-[10px] text-amber-300/90">
+        {errorMessage && (
+          <div className="p-2 bg-red-500/10 border border-red-500/20 rounded text-[11px] text-red-400">
+            {errorMessage}
+          </div>
+        )}
+        <div className="flex items-center justify-between gap-2">
+          <span>
+            {incomingScopeCheck.reason === "SELF_INITIATOR"
+              ? "🔒 Envoyé par vous — en attente d'acceptation du destinataire"
+              : `⏳ En attente de décision du responsable de ${transfer.destination_name}`}
+          </span>
+          {canCancelCard && mode !== "CANCEL" && (
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMessage(null);
+                setMode("CANCEL");
+              }}
+              disabled={isProcessing}
+              className="px-2 py-0.5 bg-slate-800 hover:bg-amber-500/20 text-slate-200 hover:text-amber-300 rounded font-medium text-[10px] transition cursor-pointer shrink-0"
+            >
+              Annuler
+            </button>
+          )}
+        </div>
+        {canCancelCard && mode === "CANCEL" && (
+          <div className="space-y-1.5">
+            <input
+              type="text"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Motif d'annulation obligatoire (min. 5 car.)..."
+              className="w-full bg-slate-900 border border-amber-500/30 rounded-md px-2 py-1 text-[11px] text-white focus:outline-hidden"
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("IDLE");
+                  setReason("");
+                  setErrorMessage(null);
+                }}
+                className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] transition cursor-pointer"
+              >
+                Fermer
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!reason || reason.trim().length < 5) {
+                    setErrorMessage("Le motif d'annulation doit comporter au moins 5 caractères.");
+                    return;
+                  }
+                  const attempt = acquireAttempt("hist_cancel");
+                  if (!attempt) return;
+                  let clearKey = false;
+                  setIsProcessing(true);
+                  setErrorMessage(null);
+                  try {
+                    await safeFetchJson(
+                      `/api/cash/transfers/internal/${encodeURIComponent(transfer.id)}/cancel`,
+                      {
+                        method: "POST",
+                        headers: {
+                          "x-business-id": transfer.business_id,
+                          "Idempotency-Key": attempt.idempotencyKey
+                        },
+                        body: JSON.stringify({
+                          businessId: transfer.business_id,
+                          cancellationReason: reason.trim(),
+                          idempotencyKey: attempt.idempotencyKey
+                        })
+                      }
+                    );
+                    clearKey = true;
+                    setMode("IDLE");
+                    setReason("");
+                    onTransferUpdated();
+                  } catch (err: any) {
+                    const status = typeof err?.status === "number" ? err.status : 0;
+                    if (status >= 400 && status < 500) clearKey = true;
+                    setErrorMessage(formatApiErrorMessage(err, "Erreur lors de l'annulation du transfert."));
+                  } finally {
+                    releaseAttempt(attempt.mapKey, clearKey);
+                    setIsProcessing(false);
+                  }
+                }}
+                disabled={isProcessing}
+                className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded font-medium text-[11px] transition disabled:opacity-50 cursor-pointer"
+              >
+                Confirmer l'annulation
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

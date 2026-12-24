@@ -2654,6 +2654,74 @@ export class CashContainerAdminService {
   }
 
   /**
+   * GATE TILL-04C: Verifies that a till's `assigned_teller_id` resolves to an active,
+   * same-tenant employee or user record (never trusts empty/stale/cross-tenant assignments).
+   */
+  public static async verifyActiveAssignedTellerRecord(params: {
+    adminDb: any;
+    businessId: string;
+    assignedTellerId: unknown;
+  }): Promise<boolean> {
+    const assignedId = String(params.assignedTellerId || "").trim();
+    const businessId = String(params.businessId || "").trim();
+    if (!assignedId || !businessId || !params.adminDb || typeof params.adminDb.collection !== "function") {
+      return false;
+    }
+
+    const inactiveStatuses = new Set([
+      "INACTIVE",
+      "SUSPENDED",
+      "TERMINATED",
+      "DISABLED",
+      "REVOKED",
+      "ARCHIVED"
+    ]);
+
+    const readDocSafe = async (collPath: string, docId: string): Promise<Record<string, any> | null> => {
+      const col = params.adminDb.collection(collPath);
+      if (!col || typeof col.doc !== "function") return null;
+      const snap = await col.doc(docId).get();
+      if (!snap?.exists) return null;
+      return typeof snap.data === "function" ? snap.data() || {} : snap.data || {};
+    };
+
+    const isActiveSameTenant = (rec: Record<string, any>): boolean => {
+      const recBiz = String(rec.business_id || rec.businessId || rec.tenant_id || rec.tenantId || "").trim();
+      if (recBiz && recBiz !== businessId) return false;
+      const status = String(rec.status || rec.employmentStatus || "ACTIVE").trim().toUpperCase();
+      if (
+        inactiveStatuses.has(status) ||
+        rec.isActive === false ||
+        rec.is_active === false ||
+        rec.disabled === true ||
+        rec.suspendedAt != null
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    // Check employees/{assignedId} then businesses/{businessId}/employees/{assignedId}
+    let emp = await readDocSafe("employees", assignedId);
+    if (!emp) {
+      emp = await readDocSafe(`businesses/${businessId}/employees`, assignedId);
+    }
+    if (emp) {
+      return isActiveSameTenant(emp);
+    }
+
+    // Direct UID assignment fallback: require persisted users/{assignedId} doc matching tenant
+    const userDoc = await readDocSafe("users", assignedId);
+    if (userDoc) {
+      const userBiz = String(userDoc.business_id || userDoc.businessId || userDoc.tenant_id || userDoc.tenantId || "").trim();
+      if (!userBiz || userBiz !== businessId) return false;
+      return isActiveSameTenant(userDoc);
+    }
+
+    return false;
+  }
+
+  /**
    * Resolves the authoritative branch_id for an actor from server-side Firestore records
    * when not already attached to the verified auth token/user context.
    * Never trusts client-provided branch headers/body and fails closed on conflicting branches.

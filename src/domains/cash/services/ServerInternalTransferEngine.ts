@@ -18,6 +18,7 @@ import { computeServerHMACSignature } from "./ServerTransferIntakeEngine";
 import { CashContainerAdminService } from "./CashContainerAdminService";
 import {
   isBranchScopedTellerRole,
+  resolveVerifiedAuthorizedBranchIds,
   ServerProfileVerificationError,
   verifyServerEmployeeOperationalProfile
 } from "../../rbac/serverEmployeeProfileVerifier";
@@ -66,6 +67,18 @@ export interface RejectIncomingTransferParams {
   businessId: string;
   rejectionReason: string;
   idempotencyKey?: string;
+}
+
+export interface CancelInternalTransferParams {
+  businessId: string;
+  cancellationReason: string;
+  idempotencyKey?: string;
+}
+
+export interface ListVisibleTransfersParams {
+  businessId: string;
+  status?: string;
+  limit?: number;
 }
 
 export interface ApproveInternalTransferParams {
@@ -151,6 +164,40 @@ export const AUTHORIZED_TRANSFER_INITIATOR_ROLES = new Set([
 export function isPendingTransferReservationStatus(status: unknown): boolean {
   const st = String(status || "").trim().toUpperCase();
   return st === "PENDING_APPROVAL" || st === "PENDING" || st === "PENDING_RECEIPT";
+}
+
+export function isTerminalTransferStatus(status: unknown): boolean {
+  const st = String(status || "").trim().toUpperCase();
+  return (
+    st === "ACCEPTED" ||
+    st === "REJECTED" ||
+    st === "CANCELLED" ||
+    st === "EXPIRED" ||
+    st === "FAILED" ||
+    st === "EXECUTED"
+  );
+}
+
+function getTransferBranchSet(transfer: Partial<InternalTransfer>): Set<string> {
+  const branches = new Set<string>();
+  const add = (raw: unknown) => {
+    const clean = String(raw || "").trim();
+    if (clean) branches.add(clean);
+  };
+  add(transfer.branch_id);
+  add((transfer as any).branchId);
+  add(transfer.source_branch_id);
+  add((transfer as any).sourceBranchId);
+  add(transfer.destination_branch_id);
+  add((transfer as any).destinationBranchId);
+  return branches;
+}
+
+function normalizeCanonicalActorRole(rawRole: unknown): string {
+  const r = normalizeRole(rawRole) || String(rawRole || "").trim().toUpperCase();
+  if (r === "OWNER_ADMIN" || r === "BUSINESS_OWNER") return "OWNER";
+  if (r === "ADMINISTRATOR") return "ADMIN";
+  return r;
 }
 
 function generateTransferReference(nowIso: string): string {
@@ -468,20 +515,26 @@ export class ServerInternalTransferEngine {
         }
         destName = destData.name;
         destBranchId = destData.branch_id || effectiveBranchId;
-        destinationOwnerId = String(destData.assigned_teller_id || "").trim() || null;
-        destinationOwnerName = String(destData.assigned_teller_name || "").trim() || null;
-        if (!destinationOwnerId && destData.active_session_id) {
-          const destSessSnap = await transaction.get(
-            firestore.collection("till_sessions").doc(destData.active_session_id)
+        const assignedTellerId = String(destData.assigned_teller_id || "").trim();
+        if (!assignedTellerId) {
+          throw new FinopsException(
+            "DESTINATION_TILL_UNASSIGNED",
+            `Création refusée : la caisse destinataire "${destData.name}" n'a aucun caissier affecté (assigned_teller_id requis).`
           );
-          if (destSessSnap.exists) {
-            const destSess = destSessSnap.data() as TillSession;
-            if (destSess.status === "ACTIVE") {
-              destinationOwnerId = String(destSess.teller_id || destSess.operator_id || "").trim() || null;
-              destinationOwnerName = String(destSess.teller_name || destSess.operator_name || "").trim() || null;
-            }
-          }
         }
+        const hasValidActiveAssignment = await CashContainerAdminService.verifyActiveAssignedTellerRecord({
+          adminDb: firestore,
+          businessId,
+          assignedTellerId
+        });
+        if (!hasValidActiveAssignment) {
+          throw new FinopsException(
+            "DESTINATION_TILL_UNASSIGNED",
+            `Création refusée : l'affectation caissier (${assignedTellerId}) de la caisse "${destData.name}" est inactive ou introuvable dans cette entreprise.`
+          );
+        }
+        destinationOwnerId = assignedTellerId;
+        destinationOwnerName = String(destData.assigned_teller_name || "").trim() || null;
       } else if (destinationType === "SAFE") {
         const destRef = firestore.collection("branch_safes").doc(destinationId);
         const destSnap = await transaction.get(destRef);
@@ -2182,6 +2235,33 @@ export class ServerInternalTransferEngine {
       if (!destTillData) {
         throw new FinopsException("ENTITY_NOT_FOUND", `La caisse destination [${transfer.destination_id}] est introuvable.`);
       }
+      // GATE TILL-04C: Strict destination assignment requirement (NO supervisor fallback on TILL).
+      // HEAD_TELLER and MASTER_HEAD_TELLER may accept/reject ONLY when personally and actively assigned
+      // to the destination TILL (and inside authorizedBranchIds for MASTER_HEAD_TELLER).
+      if (normalizedRole === "MASTER_HEAD_TELLER") {
+        const allowlist = await resolveVerifiedAuthorizedBranchIds({
+          adminDb: firestore,
+          uid: actorUid,
+          businessId
+        });
+        const tillBranch = String(destTillData.branch_id || transfer.destination_branch_id || transfer.branch_id || "").trim();
+        if (allowlist.length === 0 || (tillBranch && !allowlist.includes(tillBranch))) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            "Accès refusé : succursale hors du périmètre autorisé (authorizedBranchIds) de ce MASTER_HEAD_TELLER."
+          );
+        }
+      } else if (normalizedRole === "HEAD_TELLER") {
+        const actorBranch = String(actor.branch_id || "").trim();
+        const tillBranch = String(destTillData.branch_id || transfer.destination_branch_id || transfer.branch_id || "").trim();
+        if (!actorBranch || (tillBranch && actorBranch !== tillBranch)) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            "Accès refusé : un HEAD_TELLER ne peut décider que sur une caisse assignée de sa succursale."
+          );
+        }
+      }
+
       const isAssignedTeller = await CashContainerAdminService.verifyActorAssignedToTill({
         adminDb: firestore,
         actor: {
@@ -2192,35 +2272,11 @@ export class ServerInternalTransferEngine {
         },
         till: destTillData
       });
-      if (isAssignedTeller) {
-        return;
-      }
-
-      // Check if till actually has a designated teller or active session owner
-      const hasDesignatedOwner = Boolean(String(destTillData.assigned_teller_id || "").trim());
-      if (hasDesignatedOwner) {
+      if (!isAssignedTeller) {
         throw new FinopsException(
           "NOT_DESTINATION_TELLER",
-          `Accès refusé : seul le caissier affecté à la caisse destinataire "${destTillData.name}" peut accepter ou rejeter ce transfert.`
+          `Accès refusé : seul le caissier activement affecté à la caisse destinataire "${destTillData.name}" peut accepter ou rejeter ce transfert.`
         );
-      }
-
-      // Unassigned till fallback: strictly supervisor role in same branch (never HEAD_TELLER/MASTER_HEAD_TELLER/TELLER)
-      if (!SUPERVISOR_TRANSFER_ROLES.has(normalizedRole) || TELLER_ROLES.has(normalizedRole)) {
-        throw new FinopsException(
-          "NOT_DESTINATION_TELLER",
-          `Accès refusé : cette caisse destinataire "${destTillData.name}" n'est pas affectée à votre compte.`
-        );
-      }
-      if (normalizedRole === "MANAGER") {
-        const actorBranch = String(actor.branch_id || "").trim();
-        const tillBranch = String(destTillData.branch_id || transfer.branch_id || "").trim();
-        if (!actorBranch || (tillBranch && actorBranch !== tillBranch)) {
-          throw new FinopsException(
-            "BRANCH_ISOLATION_VIOLATION",
-            "Un Manager ne peut décider que sur les caisses de sa succursale."
-          );
-        }
       }
       return;
     }
@@ -2351,7 +2407,7 @@ export class ServerInternalTransferEngine {
         throw new FinopsException("TENANT_ISOLATION_VIOLATION", `Le transfert [${transferId}] n'appartient pas au tenant [${businessId}].`);
       }
 
-      if (transfer.status === "ACCEPTED" || transfer.status === "EXECUTED" || transfer.status === "REJECTED") {
+      if (isTerminalTransferStatus(transfer.status)) {
         throw new FinopsException(
           "TRANSFER_ALREADY_FINALIZED",
           `Le transfert [${transfer.reference || transferId}] est déjà finalisé (statut : ${transfer.status}).`
@@ -2843,7 +2899,7 @@ export class ServerInternalTransferEngine {
         throw new FinopsException("TENANT_ISOLATION_VIOLATION", "Violation d'isolation multi-tenant.");
       }
 
-      if (transfer.status === "ACCEPTED" || transfer.status === "EXECUTED" || transfer.status === "REJECTED") {
+      if (isTerminalTransferStatus(transfer.status)) {
         throw new FinopsException(
           "TRANSFER_ALREADY_FINALIZED",
           `Le transfert [${transfer.reference || transferId}] est déjà finalisé (statut : ${transfer.status}).`
@@ -2990,6 +3046,375 @@ export class ServerInternalTransferEngine {
 
       return updatedTransfer;
     });
+  }
+
+  /**
+   * GATE TILL-04C: Atomic, idempotent cancellation of pending internal transfers.
+   * - Requires cancellationReason (>= 5 chars).
+   * - Blocks TTS closure remittances (`closure_session_id` present) with CLOSURE_REMITTANCE_NON_CANCELLABLE.
+   * - Releases source reservation atomically with ZERO balance or GL mutation.
+   */
+  public static async cancelTransfer(
+    transferId: string,
+    params: CancelInternalTransferParams,
+    actor: ServerActorContext
+  ): Promise<InternalTransfer> {
+    const firestore = getAdminFirestore();
+    this.validateActorContext(actor, params.businessId);
+
+    if (!transferId || typeof transferId !== "string" || !transferId.trim()) {
+      throw new FinopsException("INVALID_TRANSFER_ID", "L'identifiant du transfert est obligatoire.");
+    }
+
+    const cleanReason =
+      typeof params.cancellationReason === "string" ? params.cancellationReason.trim() : "";
+    if (cleanReason.length < 5) {
+      throw new FinopsException(
+        "CANCELLATION_REASON_REQUIRED",
+        "Un motif d'annulation d'au moins 5 caractères est obligatoire."
+      );
+    }
+
+    const { businessId, idempotencyKey } = params;
+    const normalizedRole = normalizeCanonicalActorRole(actor.role);
+    const effectiveActorId = actor.uid.trim();
+    const effectiveActorName = (actor.name || actor.email || actor.uid).trim();
+
+    const masterAllowlist =
+      normalizedRole === "MASTER_HEAD_TELLER"
+        ? await resolveVerifiedAuthorizedBranchIds({
+            adminDb: firestore,
+            uid: effectiveActorId,
+            businessId
+          })
+        : [];
+
+    return await firestore.runTransaction(async (transaction) => {
+      const now = new Date().toISOString();
+      const transferRef = firestore.collection("internal_transfers").doc(transferId.trim());
+
+      let idempRef: FirebaseFirestore.DocumentReference | null = null;
+      if (idempotencyKey && idempotencyKey.trim()) {
+        idempRef = firestore
+          .collection("idempotency_keys")
+          .doc(`ik_${businessId}_cancel_internal_${idempotencyKey.trim()}`);
+        const idempSnap = await transaction.get(idempRef);
+        if (idempSnap.exists) {
+          const idempData = idempSnap.data() || {};
+          if (idempData.business_id && idempData.business_id !== businessId) {
+            throw new FinopsException(
+              "TENANT_ISOLATION_VIOLATION",
+              "Violation d'isolation multi-tenant sur la clé d'idempotence."
+            );
+          }
+          if (idempData.status === "COMPLETED" && idempData.result) {
+            return idempData.result as InternalTransfer;
+          }
+          if (idempData.status === "IN_FLIGHT") {
+            throw new FinopsException(
+              "DUPLICATE_OPERATION_IN_PROGRESS",
+              "L'annulation de ce transfert est déjà en cours."
+            );
+          }
+        }
+      }
+
+      const transferSnap = await transaction.get(transferRef);
+      if (!transferSnap.exists) {
+        throw new FinopsException("TRANSFER_NOT_FOUND", `Le transfert [${transferId}] est introuvable.`);
+      }
+
+      const transfer = {
+        id: transferSnap.id || transferId.trim(),
+        ...(transferSnap.data() as InternalTransfer)
+      };
+      if (transfer.business_id !== businessId) {
+        throw new FinopsException("TENANT_ISOLATION_VIOLATION", "Violation d'isolation multi-tenant.");
+      }
+
+      if (isTerminalTransferStatus(transfer.status)) {
+        throw new FinopsException(
+          "TRANSFER_ALREADY_FINALIZED",
+          `Le transfert [${transfer.reference || transferId}] est déjà finalisé (statut : ${transfer.status}).`
+        );
+      }
+
+      if (transfer.status !== "PENDING_RECEIPT" && transfer.status !== "PENDING_APPROVAL") {
+        throw new FinopsException(
+          "INVALID_TRANSFER_STATUS",
+          `Le transfert [${transfer.reference || transferId}] ne peut pas être annulé car son statut est '${transfer.status}'.`
+        );
+      }
+
+      if (transfer.closure_session_id && String(transfer.closure_session_id).trim()) {
+        throw new FinopsException(
+          "CLOSURE_REMITTANCE_NON_CANCELLABLE",
+          "Un transfert de clôture de caisse (TTS) ne peut pas être annulé directement. Le responsable du coffre doit l'accepter ou le rejeter."
+        );
+      }
+
+      const isInitiator = transfer.initiator_id === effectiveActorId;
+      let authorized = false;
+
+      if (isInitiator) {
+        authorized = true;
+      } else if (["OWNER", "ADMIN", "SUPER_ADMIN"].includes(normalizedRole)) {
+        authorized = true;
+      } else if (normalizedRole === "MANAGER" || normalizedRole === "HEAD_TELLER") {
+        const actorBranch = String(actor.branch_id || "").trim();
+        const transferBranches = getTransferBranchSet(transfer);
+        if (!actorBranch || (transferBranches.size > 0 && !transferBranches.has(actorBranch))) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            `Un ${normalizedRole} ne peut annuler que les transferts de sa succursale autorisée.`
+          );
+        }
+        authorized = Boolean(actorBranch && transferBranches.has(actorBranch));
+      } else if (normalizedRole === "MASTER_HEAD_TELLER") {
+        const transferBranches = getTransferBranchSet(transfer);
+        const matchesAllowlist =
+          masterAllowlist.length > 0 &&
+          Array.from(transferBranches).some((br) => masterAllowlist.includes(br));
+        if (!matchesAllowlist) {
+          throw new FinopsException(
+            "BRANCH_ISOLATION_VIOLATION",
+            "Annulation refusée : succursale hors du périmètre autorisé (authorizedBranchIds) de ce MASTER_HEAD_TELLER."
+          );
+        }
+        authorized = true;
+      }
+
+      if (!authorized) {
+        throw new FinopsException(
+          "NOT_AUTHORIZED_TO_CANCEL",
+          `Le rôle [${normalizedRole || "UNKNOWN"}] n'est pas autorisé à annuler ce transfert.`
+        );
+      }
+
+      const lifecycleHistory: InternalTransferLifecycleEvent[] = [
+        ...(Array.isArray(transfer.lifecycle_history) ? transfer.lifecycle_history : []),
+        {
+          from_status: transfer.status,
+          to_status: "CANCELLED",
+          event_type: "TRANSFER_CANCELLED",
+          actor_id: effectiveActorId,
+          actor_name: effectiveActorName,
+          actor_role: normalizedRole,
+          timestamp: now,
+          reason: cleanReason.slice(0, 500),
+          reference: transfer.reference || transfer.id
+        }
+      ];
+
+      const updatedTransfer: InternalTransfer = {
+        ...transfer,
+        status: "CANCELLED",
+        reservation_status: "RELEASED",
+        source_reserved_cents: 0,
+        cancelled_by_id: effectiveActorId,
+        cancelled_by_name: effectiveActorName,
+        cancelled_by_role: normalizedRole,
+        cancelled_at: now,
+        cancellation_reason: cleanReason.slice(0, 500),
+        lifecycle_history: lifecycleHistory
+      };
+
+      const logId = `flog_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const logPayload = {
+        id: logId,
+        business_id: businessId,
+        action: "INTERNAL_TRANSFER_CANCELLED",
+        actorId: effectiveActorId,
+        timestamp: now,
+        details: `Annulation par ${effectiveActorName} (${normalizedRole}) du transfert [${transfer.reference || transfer.id}]. Motif : ${cleanReason.slice(0, 500)}`,
+        beforeState: {
+          status: transfer.status,
+          reservation_status: transfer.reservation_status || "RESERVED"
+        },
+        afterState: {
+          status: "CANCELLED",
+          reservation_status: "RELEASED",
+          cancellation_reason: cleanReason.slice(0, 500),
+          cancelled_by_id: effectiveActorId
+        },
+        keyVersion: "v2_server"
+      };
+      const signature = computeServerHMACSignature(logPayload);
+
+      transaction.set(transferRef, updatedTransfer, { merge: true });
+      transaction.set(firestore.collection("forensic_logs").doc(logId), {
+        ...logPayload,
+        userName: effectiveActorName,
+        userRole: normalizedRole,
+        signature
+      });
+      transaction.set(firestore.collection("event_outbox").doc(`evt_xfer_can_${transfer.id}`), {
+        eventId: `evt_xfer_can_${transfer.id}`,
+        businessId,
+        module: "TREASURY_CASH",
+        aggregate: "InternalTransfer",
+        type: "CASH_INTERNAL_TRANSFER_CANCELLED",
+        eventType: "CASH_INTERNAL_TRANSFER_CANCELLED",
+        source: "ServerInternalTransferEngine",
+        payload: {
+          transferId: transfer.id,
+          reference: transfer.reference || transfer.id,
+          sourceId: transfer.source_id,
+          destinationId: transfer.destination_id,
+          amountCents: transfer.amount_cents,
+          currency: transfer.currency,
+          cancelledById: effectiveActorId,
+          cancelledByRole: normalizedRole,
+          reason: cleanReason.slice(0, 500),
+          businessId
+        },
+        version: "1.0.0",
+        status: "PENDING",
+        timestamp: now
+      });
+
+      if (idempRef) {
+        transaction.set(idempRef, {
+          id: `ik_${businessId}_cancel_internal_${idempotencyKey?.trim()}`,
+          business_id: businessId,
+          status: "COMPLETED",
+          result: updatedTransfer,
+          created_at: now
+        });
+      }
+
+      return updatedTransfer;
+    });
+  }
+
+  /**
+   * GATE TILL-04C: Server-authoritative visibility query for internal transfers.
+   * Never leaks transfers between unrelated tellers in the same branch.
+   * Checks `branch_id`, `source_branch_id`, and `destination_branch_id`.
+   */
+  public static async listVisibleTransfers(
+    params: ListVisibleTransfersParams,
+    actor: ServerActorContext
+  ): Promise<InternalTransfer[]> {
+    const firestore = getAdminFirestore();
+    this.validateActorContext(actor, params.businessId);
+
+    const { businessId } = params;
+    const normalizedRole = normalizeCanonicalActorRole(actor.role);
+    const actorUid = actor.uid.trim();
+    const maxLimit = Math.min(300, Math.max(1, Math.floor(params.limit ?? 200)));
+    const statusFilter =
+      typeof params.status === "string" && params.status.trim()
+        ? params.status.trim().toUpperCase()
+        : "";
+
+    let q: FirebaseFirestore.Query = firestore
+      .collection("internal_transfers")
+      .where("business_id", "==", businessId);
+    if (statusFilter) {
+      q = q.where("status", "==", statusFilter);
+    }
+    const snap = await q.limit(maxLimit).get();
+    if (!snap || snap.empty) {
+      return [];
+    }
+
+    const allTransfers: InternalTransfer[] = snap.docs
+      .map((d: any) => ({ id: d.id, ...(typeof d.data === "function" ? d.data() : d.data) } as InternalTransfer))
+      .filter((tr) => tr.business_id === businessId);
+
+    const sortNewest = (list: InternalTransfer[]) =>
+      list.sort(
+        (a, b) =>
+          (Date.parse(b.created_at || "") || 0) - (Date.parse(a.created_at || "") || 0)
+      );
+
+    if (["OWNER", "ADMIN", "SUPER_ADMIN", "ACCOUNTANT", "AUDITOR"].includes(normalizedRole)) {
+      return sortNewest(allTransfers);
+    }
+
+    if (normalizedRole === "MASTER_HEAD_TELLER") {
+      const allowlist = await resolveVerifiedAuthorizedBranchIds({
+        adminDb: firestore,
+        uid: actorUid,
+        businessId
+      });
+      if (allowlist.length === 0) {
+        return sortNewest(allTransfers.filter((tr) => tr.initiator_id === actorUid));
+      }
+      const allowSet = new Set(allowlist);
+      return sortNewest(
+        allTransfers.filter((tr) => {
+          if (tr.initiator_id === actorUid) return true;
+          for (const br of getTransferBranchSet(tr)) {
+            if (allowSet.has(br)) return true;
+          }
+          return false;
+        })
+      );
+    }
+
+    if (normalizedRole === "MANAGER" || normalizedRole === "HEAD_TELLER") {
+      const actorBranch = String(actor.branch_id || "").trim();
+      if (!actorBranch) {
+        return sortNewest(allTransfers.filter((tr) => tr.initiator_id === actorUid));
+      }
+      return sortNewest(
+        allTransfers.filter((tr) => {
+          if (tr.initiator_id === actorUid) return true;
+          return getTransferBranchSet(tr).has(actorBranch);
+        })
+      );
+    }
+
+    const tillAssignmentCache = new Map<string, boolean>();
+    const isAssignedToTillId = async (tillId: string): Promise<boolean> => {
+      const cleanId = String(tillId || "").trim();
+      if (!cleanId) return false;
+      if (tillAssignmentCache.has(cleanId)) {
+        return tillAssignmentCache.get(cleanId)!;
+      }
+      const tillSnap = await firestore.collection("cash_tills").doc(cleanId).get();
+      if (!tillSnap.exists) {
+        tillAssignmentCache.set(cleanId, false);
+        return false;
+      }
+      const tillData = { id: tillSnap.id || cleanId, ...(tillSnap.data() as CashTill) };
+      if (tillData.business_id !== businessId) {
+        tillAssignmentCache.set(cleanId, false);
+        return false;
+      }
+      const assigned = await CashContainerAdminService.verifyActorAssignedToTill({
+        adminDb: firestore,
+        actor: {
+          uid: actorUid,
+          email: actor.email,
+          emailVerified: actor.emailVerified,
+          business_id: businessId
+        },
+        till: tillData
+      });
+      tillAssignmentCache.set(cleanId, assigned);
+      return assigned;
+    };
+
+    const visible: InternalTransfer[] = [];
+    for (const tr of allTransfers) {
+      if (tr.initiator_id === actorUid) {
+        visible.push(tr);
+        continue;
+      }
+      const srcType = String(tr.source_type || "").trim().toUpperCase();
+      const dstType = String(tr.destination_type || "").trim().toUpperCase();
+      if (srcType === "TILL" && (await isAssignedToTillId(tr.source_id))) {
+        visible.push(tr);
+        continue;
+      }
+      if (dstType === "TILL" && (await isAssignedToTillId(tr.destination_id))) {
+        visible.push(tr);
+      }
+    }
+    return sortNewest(visible);
   }
 
   /**
