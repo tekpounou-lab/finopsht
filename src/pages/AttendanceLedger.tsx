@@ -23,6 +23,7 @@ import { auth } from "../lib/firebase";
 import { toast } from 'sonner';
 import { calculateAttendanceVariance, getDeviceLocalDate, getDeviceLocalTime, getDeviceMetadata, normalizeDateStr, findEmployeeByQrPayload, findAttendanceRecordForEmployee } from '../lib/attendanceSSOT';
 import { authorizeAttendanceAction } from '../domains/attendance/AttendanceAuthorizationService';
+import type { AttendanceReadError } from '../domains/attendance/scopedAttendancePolicy';
 import {
   resolveClientAuthenticatedActor,
   toTrustedAttendanceTarget,
@@ -32,6 +33,9 @@ import {
 interface AttendanceLedgerProps {
   employees: Employee[];
   attendanceRecords: AttendanceRecord[];
+  attendanceLoading?: boolean;
+  attendanceError?: AttendanceReadError | null;
+  onRetryAttendance?: () => void;
   branches: Branch[];
   departments: Department[];
   currentRole: Role;
@@ -50,6 +54,9 @@ interface AttendanceLedgerProps {
 export default function AttendanceLedger({
   employees,
   attendanceRecords,
+  attendanceLoading = false,
+  attendanceError = null,
+  onRetryAttendance,
   branches,
   departments,
   currentRole,
@@ -73,6 +80,10 @@ export default function AttendanceLedger({
   const [localAttendanceRecords, setLocalAttendanceRecords] = useState<AttendanceRecord[]>(attendanceRecords || []);
 
   useEffect(() => {
+    if (attendanceError?.isPermissionError) {
+      setLocalAttendanceRecords([]);
+      return;
+    }
     if (!attendanceRecords) return;
     setLocalAttendanceRecords(prev => {
       const map = new Map<string, AttendanceRecord>();
@@ -969,6 +980,36 @@ export default function AttendanceLedger({
         filters={filters}
         onFilterChange={setFilters}
       />
+
+      {attendanceError && (
+        <div
+          id="attendance-read-error-banner"
+          role="alert"
+          className="p-4 bg-rose-500/10 border border-rose-500/40 rounded-xl flex items-center justify-between gap-4 text-rose-200 text-xs"
+        >
+          <div className="flex items-start gap-2.5">
+            <ShieldX className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-rose-300">
+                {attendanceError.isPermissionError
+                  ? "Accès refusé aux présences"
+                  : "Erreur de chargement des présences"}{" "}
+                <span className="font-mono text-[10px] opacity-80">[{attendanceError.code}]</span>
+              </p>
+              <p className="text-rose-200/90 mt-0.5">{attendanceError.message}</p>
+            </div>
+          </div>
+          {onRetryAttendance && (
+            <button
+              onClick={onRetryAttendance}
+              disabled={attendanceLoading}
+              className="px-3 py-1.5 bg-rose-500/20 border border-rose-500/40 hover:bg-rose-500/30 text-rose-100 font-bold rounded text-[11px] whitespace-nowrap transition cursor-pointer disabled:opacity-50"
+            >
+              Réessayer
+            </button>
+          )}
+        </div>
+      )}
 
       {hasActiveFilters && localAttendanceRecords.length > 0 && filteredRecords.length === 0 && (
         <div id="attendance-filter-alert" className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center justify-between text-amber-300 text-xs my-2">

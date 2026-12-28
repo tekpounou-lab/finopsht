@@ -70,6 +70,7 @@ import { MyDocumentsSection } from "./components/MyDocumentsSection";
 import { MyNotificationsSection } from "./components/MyNotificationsSection";
 import { MyActivitySection } from "./components/MyActivitySection";
 import { SupervisorWorkspaceSection } from "./components/SupervisorWorkspaceSection";
+import type { AttendanceReadError } from "../../domains/attendance/scopedAttendancePolicy";
 
 export interface MyWorkspaceProps {
   employee?: Employee;
@@ -82,6 +83,12 @@ export interface MyWorkspaceProps {
   employeeContracts?: EmployeeContract[];
   employeeBadges?: EmployeeBadge[];
   attendanceRecords?: AttendanceRecord[];
+  attendanceLoading?: boolean;
+  attendanceError?: AttendanceReadError | null;
+  onRetryAttendance?: () => void;
+  scopedTeamLeaves?: LeaveRecord[] | null;
+  allowedTeamEmployeeIds?: string[] | null;
+  attendanceTimezone?: string | null;
   payrollRecords?: PayrollRecord[];
   leaves?: LeaveRecord[];
   shifts?: any[];
@@ -239,6 +246,12 @@ export function MyWorkspace({
   employeeContracts = [],
   employeeBadges = [],
   attendanceRecords = [],
+  attendanceLoading = false,
+  attendanceError = null,
+  onRetryAttendance,
+  scopedTeamLeaves = null,
+  allowedTeamEmployeeIds = null,
+  attendanceTimezone = null,
   payrollRecords = [],
   leaves = [],
   shifts = [],
@@ -1593,7 +1606,18 @@ export function MyWorkspace({
                   currentSupervisor={resolvedEmployee}
                   employees={employees}
                   leaves={leaves}
-                  attendanceRecords={attendanceRecords}
+                  scopedTeamLeaves={scopedTeamLeaves}
+                  allowedTeamEmployeeIds={allowedTeamEmployeeIds}
+                  attendanceRecords={combinedAttendance}
+                  attendanceLoading={attendanceLoading}
+                  attendanceError={attendanceError}
+                  onRetryAttendance={onRetryAttendance}
+                  businessTimezone={
+                    attendanceTimezone ||
+                    businessSettings?.timezone ||
+                    attendanceRules?.timezone ||
+                    null
+                  }
                   shifts={shifts}
                   departments={departments}
                   branches={branches}

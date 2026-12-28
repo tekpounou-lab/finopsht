@@ -1,4 +1,12 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
+import { safeFetchJson } from "../utils/safeFetch";
+import { CacheInvalidationService } from "../services/performance/CacheInvalidationService";
+import {
+  AttendanceReadError,
+  classifyAttendanceReadError,
+  isScopedSupervisionAttendanceRole,
+  isTenantWideAttendanceReaderRole,
+} from "../domains/attendance/scopedAttendancePolicy";
 import { collection, limit, orderBy, doc, DocumentReference, onSnapshot, where, query } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { useIdentity } from "../modules/identity/IdentityContext";
@@ -129,72 +137,184 @@ export function useEmployees(business_id: string | undefined) {
 
 export { useLedgerTransactions } from "./useLedgerTransactions";
 
-const TENANT_ATTENDANCE_READER_ROLES = new Set([
-  "SUPER_ADMIN",
-  "OWNER",
-  "OWNER_ADMIN",
-  "ADMIN",
-  "CFO",
-  "DIRECTOR",
-  "MANAGER",
-  "SUPERVISOR",
-  "TEAM_LEADER",
-  "HR_MANAGER",
-  "PAYROLL_MANAGER",
-  "HR_PAYROLL",
-  "ACCOUNTANT",
-  "AUDITOR",
-  "KIOSK",
-  "KIOSK_OPERATOR"
-]);
-
-function canReadAllAttendanceInTenant(role?: string): boolean {
-  return TENANT_ATTENDANCE_READER_ROLES.has(String(role || "").toUpperCase());
+export interface AttendanceRecordsState {
+  data: AttendanceRecord[];
+  loading: boolean;
+  error: AttendanceReadError | null;
+  retry: () => void;
+  scopedLeaves: LeaveRecord[] | null;
+  allowedTeamEmployeeIds: string[] | null;
+  timezone: string | null;
 }
 
-export function useAttendanceRecords(business_id: string | undefined) {
+/**
+ * GATE ATTENDANCE-PLANNING-02A — Rules-compatible, fail-closed attendance hook.
+ *
+ * - Group A (TENANT_WIDE_ATTENDANCE_READER_ROLES — exact mirror of firestore.rules:370):
+ *   Firestore realtime subscription using existing `(business_id ASC, date DESC)` index.
+ * - Group B (MANAGER, SUPERVISOR, TEAM_LEADER):
+ *   NEVER emits a tenant-wide Firestore `list` query (rejected by Rules -> silent []).
+ *   Uses server-authoritative `GET /api/attendance/scoped` instead, also returning
+ *   server-scoped team leaves and business timezone.
+ * - Group C (self-only roles: HEAD_TELLER, MASTER_HEAD_TELLER, SENIOR_TELLER,
+ *   JUNIOR_TELLER, EMPLOYEE, unknown):
+ *   Self-scoped Firestore query using existing `(business_id ASC, employeeId ASC, date DESC)`
+ *   composite index; fails closed if no reliable self employeeId exists.
+ *
+ * Authorization/network errors are ALWAYS surfaced via `error` — never disguised as `[]`.
+ */
+export function useAttendanceRecordsState(business_id: string | undefined): AttendanceRecordsState {
   const { identity } = useIdentity();
-  const canReadAll = canReadAllAttendanceInTenant(identity?.role);
-  const selfEmpId = identity?.employee?.id || identity?.user_uid;
+  const role = String(identity?.role || "").trim().toUpperCase();
+  const isTenantWide = isTenantWideAttendanceReaderRole(role);
+  const isScopedSupervision = isScopedSupervisionAttendanceRole(role);
+  const isSelfOnly = Boolean(role) && !isTenantWide && !isScopedSupervision;
+
+  const rawEmpId = String(
+    identity?.employee?.id ||
+      (identity as any)?.employee_id ||
+      (identity as any)?.employeeId ||
+      ""
+  ).trim();
+  const hasReliableEmpId =
+    rawEmpId.length > 0 &&
+    rawEmpId !== "emp_default" &&
+    rawEmpId !== "emp_owner_self" &&
+    rawEmpId !== "undefined" &&
+    rawEmpId !== "null";
+  const selfEmpId = hasReliableEmpId ? rawEmpId : String(identity?.user_uid || "").trim();
 
   const filters = useMemo<QueryFilter[]>(() => {
     if (!business_id) return [];
     const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
-    if (!canReadAll && selfEmpId) {
+    if (isSelfOnly && selfEmpId) {
       arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
     }
     return arr;
-  }, [business_id, canReadAll, selfEmpId]);
+  }, [business_id, isSelfOnly, selfEmpId]);
 
-  const queryEnabled = Boolean(business_id && (canReadAll || selfEmpId));
+  const firestoreEnabled = Boolean(
+    business_id && !isScopedSupervision && (isTenantWide || (isSelfOnly && selfEmpId))
+  );
 
-  const { data: logsData } = useRealtimeSubscription<AttendanceRecord>(
+  const {
+    data: logsData,
+    loading: logsLoading,
+    error: logsError,
+    refresh: refreshLogs,
+  } = useRealtimeSubscription<AttendanceRecord>(
     "attendance_logs",
     filters,
     {
-      enabled: queryEnabled,
+      enabled: firestoreEnabled,
       businessId: business_id,
       orderByField: "date",
       orderDirection: "desc",
-      limitCount: canReadAll ? 500 : 250,
-      deps: [identity?.role, selfEmpId]
+      limitCount: isTenantWide ? 500 : 250,
+      deps: [role, selfEmpId, isScopedSupervision],
     }
   );
 
-  const { data: recordsData } = useRealtimeSubscription<AttendanceRecord>(
+  const {
+    data: recordsData,
+    loading: recordsLoading,
+    error: recordsError,
+    refresh: refreshRecords,
+  } = useRealtimeSubscription<AttendanceRecord>(
     "attendance_records",
     filters,
     {
-      enabled: queryEnabled,
+      enabled: firestoreEnabled,
       businessId: business_id,
       orderByField: "date",
       orderDirection: "desc",
-      limitCount: canReadAll ? 500 : 250,
-      deps: [identity?.role, selfEmpId]
+      limitCount: isTenantWide ? 500 : 250,
+      deps: [role, selfEmpId, isScopedSupervision],
     }
   );
 
-  return useMemo(() => {
+  // Server-authoritative scoped fetch for MANAGER / SUPERVISOR / TEAM_LEADER
+  const [scopedData, setScopedData] = useState<AttendanceRecord[]>([]);
+  const [scopedLeaves, setScopedLeaves] = useState<LeaveRecord[] | null>(null);
+  const [allowedTeamEmployeeIds, setAllowedTeamEmployeeIds] = useState<string[] | null>(null);
+  const [scopedTimezone, setScopedTimezone] = useState<string | null>(null);
+  const [scopedLoading, setScopedLoading] = useState<boolean>(false);
+  const [scopedError, setScopedError] = useState<AttendanceReadError | null>(null);
+  const [scopedRefreshIdx, setScopedRefreshIdx] = useState<number>(0);
+
+  useEffect(() => {
+    if (!business_id || !isScopedSupervision) {
+      setScopedData([]);
+      setScopedLeaves(null);
+      setAllowedTeamEmployeeIds(null);
+      setScopedTimezone(null);
+      setScopedLoading(false);
+      setScopedError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setScopedLoading(true);
+    setScopedError(null);
+
+    safeFetchJson<{
+      success: boolean;
+      records?: AttendanceRecord[];
+      leaves?: LeaveRecord[];
+      allowedTeamEmployeeIds?: string[];
+      timezone?: string;
+    }>(`/api/attendance/scoped?limit=500`)
+      .then((resp) => {
+        if (cancelled) return;
+        setScopedData(Array.isArray(resp?.records) ? resp.records : []);
+        setScopedLeaves(Array.isArray(resp?.leaves) ? resp.leaves : []);
+        setAllowedTeamEmployeeIds(
+          Array.isArray(resp?.allowedTeamEmployeeIds) ? resp.allowedTeamEmployeeIds : []
+        );
+        setScopedTimezone(typeof resp?.timezone === "string" ? resp.timezone : null);
+        setScopedError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const classified = classifyAttendanceReadError(err);
+        logger.warn("[useAttendanceRecordsState] Scoped attendance fetch failed:", classified.code);
+        setScopedData([]);
+        setScopedLeaves([]);
+        setAllowedTeamEmployeeIds([]);
+        setScopedError(classified);
+      })
+      .finally(() => {
+        if (!cancelled) setScopedLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [business_id, isScopedSupervision, role, identity?.user_uid, scopedRefreshIdx]);
+
+  // Refresh scoped supervision data on global CacheInvalidationService signals
+  useEffect(() => {
+    if (!isScopedSupervision || !business_id) return;
+    const unsub = CacheInvalidationService.subscribeToRefresh((payload) => {
+      if (!payload.businessId || payload.businessId === business_id) {
+        setScopedRefreshIdx((v) => v + 1);
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [isScopedSupervision, business_id]);
+
+  const retry = useCallback(() => {
+    if (isScopedSupervision) {
+      setScopedRefreshIdx((v) => v + 1);
+    } else {
+      refreshLogs();
+      refreshRecords();
+    }
+  }, [isScopedSupervision, refreshLogs, refreshRecords]);
+
+  const firestoreMerged = useMemo(() => {
     const map = new Map<string, AttendanceRecord>();
 
     if (recordsData && recordsData.length > 0) {
@@ -241,6 +361,45 @@ export function useAttendanceRecords(business_id: string | undefined) {
 
     return Array.from(map.values()).sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
   }, [logsData, recordsData]);
+
+  const firestoreError = useMemo<AttendanceReadError | null>(() => {
+    if (isScopedSupervision) return null;
+    if (isSelfOnly && business_id && !selfEmpId) {
+      return {
+        code: "MISSING_EMPLOYEE_LINK",
+        message: "Votre compte n'est rattaché à aucune fiche employé. Impossible de charger vos présences.",
+        isPermissionError: true,
+      };
+    }
+    const rawErr = logsError || recordsError;
+    return rawErr ? classifyAttendanceReadError(rawErr) : null;
+  }, [isScopedSupervision, isSelfOnly, business_id, selfEmpId, logsError, recordsError]);
+
+  if (isScopedSupervision) {
+    return {
+      data: scopedData,
+      loading: scopedLoading,
+      error: scopedError,
+      retry,
+      scopedLeaves,
+      allowedTeamEmployeeIds,
+      timezone: scopedTimezone,
+    };
+  }
+
+  return {
+    data: firestoreMerged,
+    loading: firestoreEnabled ? (logsLoading || recordsLoading) : false,
+    error: firestoreError,
+    retry,
+    scopedLeaves: null,
+    allowedTeamEmployeeIds: null,
+    timezone: null,
+  };
+}
+
+export function useAttendanceRecords(business_id: string | undefined): AttendanceRecord[] {
+  return useAttendanceRecordsState(business_id).data;
 }
 
 export function usePayrollRecords(business_id: string | undefined) {
@@ -422,31 +581,197 @@ export function useEmployeeContracts(business_id: string | undefined) {
   return data;
 }
 
-export function useLeaves(business_id: string | undefined) {
+/**
+ * GATE ATTENDANCE-PLANNING-03B — Exact 1:1 mirror of `canReadLeaveDoc` in firestore.rules.
+ * Non-tenant-wide roles NEVER emit a tenant-wide Firestore `list` query on `leaves`.
+ */
+export const TENANT_WIDE_LEAVE_READER_ROLES = new Set<string>([
+  "SUPER_ADMIN",
+  "OWNER",
+  "OWNER_ADMIN",
+  "ADMIN",
+  "DIRECTOR",
+  "HR_MANAGER",
+  "PAYROLL_MANAGER",
+  "HR_PAYROLL",
+  "ACCOUNTANT",
+  "AUDITOR",
+]);
+
+/**
+ * GATE ATTENDANCE-PLANNING-03D — Roles whose direct Firestore leave reads are
+ * restricted by branch/org scope and therefore consume `GET /api/leaves/scoped`.
+ */
+export const SCOPED_LEAVE_API_ROLES = new Set<string>([
+  "MANAGER",
+  "SUPERVISOR",
+  "TEAM_LEADER",
+  "HEAD_TELLER",
+  "MASTER_HEAD_TELLER",
+]);
+
+export interface LeavesState {
+  data: LeaveRecord[];
+  loading: boolean;
+  error: Error | null;
+  retry: () => void;
+  isSelfScopedOnly: boolean;
+  hasMore?: boolean;
+  truncated?: boolean;
+}
+
+export function useLeavesState(business_id: string | undefined): LeavesState {
   const { identity } = useIdentity();
-  const filters = useMemo(() => {
+  const role = String(identity?.role || "").trim().toUpperCase();
+  const isTenantWide = TENANT_WIDE_LEAVE_READER_ROLES.has(role);
+  const isScopedApi = SCOPED_LEAVE_API_ROLES.has(role);
+  const isSelfOnly = !isTenantWide && !isScopedApi;
+
+  const rawEmpId = String(
+    identity?.employee?.id ||
+      (identity as any)?.employee_id ||
+      (identity as any)?.employeeId ||
+      ""
+  ).trim();
+  const hasReliableEmpId =
+    rawEmpId.length > 0 &&
+    rawEmpId !== "emp_default" &&
+    rawEmpId !== "emp_owner_self" &&
+    rawEmpId !== "undefined" &&
+    rawEmpId !== "null";
+  const selfEmpId = hasReliableEmpId ? rawEmpId : String(identity?.user_uid || "").trim();
+
+  const filters = useMemo<QueryFilter[]>(() => {
     if (!business_id) return [];
     const arr: QueryFilter[] = [{ field: "business_id", operator: "==", value: business_id }];
-    if (identity?.role === "EMPLOYEE") {
-      const empId = identity.employee?.id || identity.user_uid;
-      if (empId) {
-        arr.push({ field: "employeeId", operator: "==", value: empId });
-      }
+    if (isSelfOnly && selfEmpId) {
+      arr.push({ field: "employeeId", operator: "==", value: selfEmpId });
     }
     return arr;
-  }, [business_id, identity?.role, identity?.employee?.id, identity?.user_uid]);
+  }, [business_id, isSelfOnly, selfEmpId]);
 
-  const { data } = useRealtimeSubscription<LeaveRecord>(
+  const queryEnabled = Boolean(business_id && !isScopedApi && (isTenantWide || selfEmpId));
+
+  const { data, loading, error, refresh } = useRealtimeSubscription<LeaveRecord>(
     "leaves",
     filters,
-    { 
-      enabled: Boolean(business_id), 
+    {
+      enabled: queryEnabled,
       businessId: business_id,
-      limitCount: 300,
-      deps: [identity?.user_uid]
+      limitCount: isTenantWide ? 300 : 100,
+      deps: [identity?.user_uid, role, selfEmpId, isTenantWide, isScopedApi],
     }
   );
-  return data;
+
+  // Server-authoritative scoped leaves fetch for MANAGER / SUPERVISOR / TEAM_LEADER / HEAD_TELLER / MASTER_HEAD_TELLER
+  const [scopedData, setScopedData] = useState<LeaveRecord[]>([]);
+  const [scopedLoading, setScopedLoading] = useState<boolean>(false);
+  const [scopedError, setScopedError] = useState<Error | null>(null);
+  const [scopedHasMore, setScopedHasMore] = useState<boolean>(false);
+  const [scopedTruncated, setScopedTruncated] = useState<boolean>(false);
+  const [scopedRefreshIdx, setScopedRefreshIdx] = useState<number>(0);
+
+  useEffect(() => {
+    if (!business_id || !isScopedApi) {
+      setScopedData([]);
+      setScopedLoading(false);
+      setScopedError(null);
+      setScopedHasMore(false);
+      setScopedTruncated(false);
+      return;
+    }
+
+    let cancelled = false;
+    setScopedLoading(true);
+    setScopedError(null);
+
+    safeFetchJson<{
+      success: boolean;
+      leaves?: LeaveRecord[];
+      hasMore?: boolean;
+      truncated?: boolean;
+    }>(`/api/leaves/scoped?limit=100`)
+      .then((resp) => {
+        if (cancelled) return;
+        setScopedData(Array.isArray(resp?.leaves) ? resp.leaves : []);
+        setScopedHasMore(Boolean(resp?.hasMore));
+        setScopedTruncated(Boolean(resp?.truncated));
+        setScopedError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg =
+          (err as any)?.message ||
+          "Impossible de charger les demandes de congé pour votre périmètre autorisé.";
+        logger.warn("[useLeavesState] Scoped leaves fetch failed:", (err as any)?.code || msg);
+        setScopedData([]);
+        setScopedHasMore(false);
+        setScopedTruncated(false);
+        setScopedError(err instanceof Error ? err : new Error(msg));
+      })
+      .finally(() => {
+        if (!cancelled) setScopedLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [business_id, isScopedApi, role, identity?.user_uid, scopedRefreshIdx]);
+
+  useEffect(() => {
+    if (!isScopedApi || !business_id) return;
+    const unsub = CacheInvalidationService.subscribeToRefresh((payload) => {
+      if (!payload.businessId || payload.businessId === business_id) {
+        setScopedRefreshIdx((v) => v + 1);
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [isScopedApi, business_id]);
+
+  const retry = useCallback(() => {
+    if (isScopedApi) {
+      setScopedRefreshIdx((v) => v + 1);
+    } else {
+      refresh();
+    }
+  }, [isScopedApi, refresh]);
+
+  const effectiveError = useMemo<Error | null>(() => {
+    if (isScopedApi) return scopedError;
+    if (error) return error;
+    if (business_id && isSelfOnly && !selfEmpId) {
+      return new Error("MISSING_EMPLOYEE_LINK: Impossible de déterminer votre fiche employé pour charger vos congés.");
+    }
+    return null;
+  }, [isScopedApi, scopedError, error, business_id, isSelfOnly, selfEmpId]);
+
+  if (isScopedApi) {
+    return {
+      data: scopedData,
+      loading: scopedLoading,
+      error: effectiveError,
+      retry,
+      isSelfScopedOnly: false,
+      hasMore: scopedHasMore,
+      truncated: scopedTruncated,
+    };
+  }
+
+  return {
+    data,
+    loading: queryEnabled ? loading : false,
+    error: effectiveError,
+    retry,
+    isSelfScopedOnly: isSelfOnly,
+    hasMore: false,
+    truncated: false,
+  };
+}
+
+export function useLeaves(business_id: string | undefined): LeaveRecord[] {
+  return useLeavesState(business_id).data;
 }
 
 export function useShifts(business_id: string | undefined) {
@@ -588,7 +913,7 @@ export function usePayslips(business_id: string | undefined) {
 
 export function useEmployeeBadges(business_id: string | undefined) {
   const { identity } = useIdentity();
-  const canReadAll = canReadAllAttendanceInTenant(identity?.role);
+  const canReadAll = isTenantWideAttendanceReaderRole(identity?.role);
   const selfEmpId = identity?.employee?.id || identity?.user_uid;
 
   const filters = useMemo<QueryFilter[]>(() => {

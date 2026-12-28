@@ -55,6 +55,7 @@ function mapAttendanceErrorStatus(code: string): number {
     code === "FORBIDDEN_TENANT_CLAIM" ||
     code === "MISSING_TENANT_CONTEXT" ||
     code === "IDENTITY_SPOOFING_DETECTED" ||
+    code === "INVALID_EMPLOYEE_LINK" ||
     code === "ROLE_SPOOFING_DETECTED" ||
     code === "INACTIVE_ACTOR" ||
     code === "INVALID_OR_MISSING_ROLE" ||
@@ -746,6 +747,39 @@ attendanceRouter.post(
         }
       });
       return res.status(200).json({ success: true, summary });
+    } catch (err) {
+      handleAttendanceRouteError(res, err);
+    }
+  }
+);
+
+attendanceRouter.get(
+  "/scoped",
+  authenticateToken,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "UNAUTHORIZED",
+          message: "Authentication required."
+        });
+      }
+      const adminDb = getAdminFirestore();
+      const result = await ServerAttendanceService.getScopedAttendanceWithAdmin(
+        adminDb,
+        req.user,
+        {
+          startDate: typeof req.query.startDate === "string" ? req.query.startDate : undefined,
+          endDate: typeof req.query.endDate === "string" ? req.query.endDate : undefined,
+          limit: typeof req.query.limit === "string" ? Number(req.query.limit) : undefined,
+          cursor: typeof req.query.cursor === "string" ? req.query.cursor : undefined
+        }
+      );
+      return res.status(200).json({
+        success: true,
+        ...result
+      });
     } catch (err) {
       handleAttendanceRouteError(res, err);
     }

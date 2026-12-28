@@ -20,9 +20,9 @@ import {
   useLedgerTransactions,
   useEvents,
   usePayrollRecords,
-  useAttendanceRecords,
+  useAttendanceRecordsState,
   useForensicLogs,
-  useLeaves,
+  useLeavesState,
   useEmployeeContracts,
   useShifts,
   useOvertimeRequests,
@@ -87,6 +87,7 @@ export function resolveBusinessContextScopes(
   };
 }
 import type { LedgerReadError } from "../repositories/LedgerRepository";
+import type { AttendanceReadError } from "../domains/attendance/scopedAttendancePolicy";
 
 // --- Enterprise Business Context State Machine ---
 export type BusinessRuntimeState = 'INITIALIZING' | 'LOADING' | 'READY' | 'REFRESHING' | 'ERROR';
@@ -112,8 +113,19 @@ export interface BusinessContextState {
   payrollCycles: any[];
   payrollRecords: any[];
   attendanceRecords: any[];
+  attendanceLoading: boolean;
+  attendanceError: AttendanceReadError | null;
+  retryAttendance: () => void;
+  scopedLeaves: any[] | null;
+  allowedTeamEmployeeIds: string[] | null;
+  attendanceTimezone: string | null;
   forensicLogs: any[];
   leaves: any[];
+  leavesLoading: boolean;
+  leavesError: Error | null;
+  leavesHasMore: boolean;
+  leavesTruncated: boolean;
+  retryLeaves: () => void;
   employeeContracts: any[];
   shifts: any[];
   overtimeRequests: any[];
@@ -311,9 +323,24 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
   const events = useEvents(analyticsReaderBusinessId);
   const { payrollCycles = [] } = usePayrollCycle(hrPayrollBusinessId);
   const payrollRecords = usePayrollRecords(activeBusinessId);
-  const attendanceRecords = useAttendanceRecords(activeBusinessId);
+  const {
+    data: attendanceRecords,
+    loading: attendanceLoading,
+    error: attendanceError,
+    retry: retryAttendance,
+    scopedLeaves,
+    allowedTeamEmployeeIds,
+    timezone: attendanceTimezone,
+  } = useAttendanceRecordsState(activeBusinessId);
   const forensicLogs = useForensicLogs(analyticsReaderBusinessId);
-  const leaves = useLeaves(activeBusinessId);
+  const {
+    data: leaves,
+    loading: leavesLoading,
+    error: leavesError,
+    hasMore: leavesHasMore = false,
+    truncated: leavesTruncated = false,
+    retry: retryLeaves,
+  } = useLeavesState(activeBusinessId);
   const employeeContracts = useEmployeeContracts(activeBusinessId);
   const shifts = useShifts(activeBusinessId);
   const overtimeRequests = useOvertimeRequests(hrPayrollBusinessId);
@@ -739,8 +766,19 @@ export const BusinessProvider = ({ children }: { children: React.ReactNode }) =>
       payrollCycles,
       payrollRecords,
       attendanceRecords,
+      attendanceLoading,
+      attendanceError,
+      retryAttendance,
+      scopedLeaves,
+      allowedTeamEmployeeIds,
+      attendanceTimezone,
       forensicLogs,
       leaves,
+      leavesLoading,
+      leavesError,
+      leavesHasMore,
+      leavesTruncated,
+      retryLeaves,
       employeeContracts,
       shifts,
       overtimeRequests,

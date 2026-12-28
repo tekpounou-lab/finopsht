@@ -32,6 +32,10 @@ interface LeaveManagementProps {
   current_business_id: string;
   employees: Employee[];
   leaves: LeaveRecord[];
+  leavesError?: Error | null;
+  leavesHasMore?: boolean;
+  leavesTruncated?: boolean;
+  onRetryLeaves?: () => void;
   onAddEvent: (ev: ERPEvent) => void;
   onAddForensicLog: (log: ForensicLog) => void;
 }
@@ -176,6 +180,10 @@ export default function LeaveManagement({
   current_business_id,
   employees,
   leaves,
+  leavesError = null,
+  leavesHasMore = false,
+  leavesTruncated = false,
+  onRetryLeaves,
   onAddEvent,
   onAddForensicLog,
 }: LeaveManagementProps) {
@@ -644,6 +652,59 @@ export default function LeaveManagement({
         <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 rounded-lg text-xs font-semibold animate-fadeIn flex items-center gap-2" id="leave-success-alert">
           <Check className="w-4 h-4 shrink-0" />
           {successToast}
+        </div>
+      )}
+
+      {leavesError && (
+        <div
+          id="leaves-read-error-banner"
+          role="alert"
+          className="p-3 bg-rose-500/10 border border-rose-500/40 text-rose-200 rounded-lg text-xs flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+            <span>
+              <strong>Erreur de lecture des congés :</strong>{" "}
+              {leavesError.message || "Accès refusé à cette ressource."}
+            </span>
+          </div>
+          {onRetryLeaves && (
+            <button
+              type="button"
+              onClick={onRetryLeaves}
+              className="px-2.5 py-1 bg-rose-500/20 border border-rose-500/40 rounded text-[11px] font-bold hover:bg-rose-500/30 cursor-pointer whitespace-nowrap"
+            >
+              Réessayer
+            </button>
+          )}
+        </div>
+      )}
+
+      {(leavesTruncated || leavesHasMore) && (
+        <div
+          id="leaves-truncated-banner"
+          role="status"
+          className="p-3 bg-sky-500/10 border border-sky-500/30 text-sky-200 rounded-lg text-xs flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-sky-400" />
+          <span>
+            <strong>Affichage partiel :</strong> toutes les demandes de congé ne sont pas affichées dans cette page
+            ({leavesTruncated ? "plafond de lecture serveur atteint" : "pages supplémentaires disponibles"}).
+            Utilisez les filtres pour affiner votre recherche.
+          </span>
+        </div>
+      )}
+
+      {["MANAGER", "SUPERVISOR", "TEAM_LEADER", "HEAD_TELLER", "MASTER_HEAD_TELLER"].includes(String(currentRole || "").toUpperCase()) && (
+        <div
+          id="leaves-scope-notice"
+          className="p-3 bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-lg text-xs flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+          <span>
+            Périmètre sécurisé actif : les demandes affichées proviennent de la source serveur autorisée{" "}
+            <code>/api/leaves/scoped</code> selon votre périmètre organisationnel (branche / département / équipe).
+          </span>
         </div>
       )}
 
