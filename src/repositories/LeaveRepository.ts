@@ -35,9 +35,6 @@ export const LeaveRepository = {
    * Fetches leaves for a specific employee
    */
   async getLeavesByEmployee(businessId: string, employeeId: string): Promise<LeaveRecord[]> {
-    const matchesEmployee = (d: any) =>
-      d?.employeeId === employeeId || d?.employee_id === employeeId;
-
     try {
       const q = query(
         collection(db, "leave_requests"),
@@ -49,20 +46,7 @@ export const LeaveRepository = {
         return snap.docs.map(d => ({ id: d.id, ...d.data() } as LeaveRecord));
       }
     } catch (err) {
-      console.warn("[LeaveRepository] leave_requests employee query fallback:", err);
-      try {
-        const qFallback = query(
-          collection(db, "leave_requests"),
-          where("business_id", "==", businessId)
-        );
-        const snapFallback = await getDocs(qFallback);
-        const filtered = snapFallback.docs
-          .map(d => ({ id: d.id, ...d.data() } as LeaveRecord))
-          .filter(matchesEmployee);
-        if (filtered.length > 0) return filtered;
-      } catch (innerErr) {
-        console.warn("[LeaveRepository] leave_requests tenant fallback failed:", innerErr);
-      }
+      console.warn("[LeaveRepository] leave_requests employee query failed (no tenant-wide fallback):", (err as any)?.code || err);
     }
 
     try {
@@ -74,20 +58,8 @@ export const LeaveRepository = {
       const snap2 = await getDocs(q2);
       return snap2.docs.map(d => ({ id: d.id, ...d.data() } as LeaveRecord));
     } catch (err) {
-      console.warn("[LeaveRepository] leaves employee query fallback:", err);
-      try {
-        const q2Fallback = query(
-          collection(db, "leaves"),
-          where("business_id", "==", businessId)
-        );
-        const snap2Fallback = await getDocs(q2Fallback);
-        return snap2Fallback.docs
-          .map(d => ({ id: d.id, ...d.data() } as LeaveRecord))
-          .filter(matchesEmployee);
-      } catch (innerErr) {
-        console.warn("[LeaveRepository] leaves tenant fallback failed:", innerErr);
-        return [];
-      }
+      console.warn("[LeaveRepository] leaves employee query failed (no tenant-wide fallback):", (err as any)?.code || err);
+      return [];
     }
   },
 
@@ -236,20 +208,51 @@ export const LeaveRepository = {
     const mappedType = mapLegacyLeaveType(leaveData.type || leaveData.leaveType || "ANNUAL_LEAVE");
     const requestedDays = leaveData.totalDays || calculateLeaveDays(leaveData.startDate, leaveData.endDate);
 
-    // 1. Employee Active check
+    // 1. Employee Active check & authoritative tenant-scoped org metadata resolution
+    let resolvedBranchId = "";
+    let resolvedDepartmentId = "";
+    let resolvedTeamId = "";
     try {
       let empSnap = await getDoc(doc(db, "employees", employeeId));
       if (!empSnap.exists() && businessId) {
         empSnap = await getDoc(doc(db, `businesses/${businessId}/employees`, employeeId));
       }
       if (empSnap.exists()) {
-        const emp = empSnap.data() as Employee;
+        const emp = empSnap.data() as Employee & Record<string, any>;
+        const empBiz = String(emp.business_id || emp.businessId || "").trim();
+        if (empBiz && empBiz !== businessId) {
+          throw new Error("Incohérence entreprise : l'employé ciblé appartient à une autre entreprise.");
+        }
         if (emp.status === "TERMINATED" || emp.status === "SUSPENDED" || emp.isActive === false) {
           throw new Error("Impossible de créer une demande de congé pour un employé inactif ou résilié.");
         }
+        const empBranchCamel = typeof emp.branchId === "string" ? emp.branchId.trim() : "";
+        const empBranchSnake = typeof emp.branch_id === "string" ? emp.branch_id.trim() : "";
+        if (empBranchCamel && empBranchSnake && empBranchCamel !== empBranchSnake) {
+          throw new Error("Incohérence succursale sur la fiche employé.");
+        }
+        const empDeptCamel = typeof emp.departmentId === "string" ? emp.departmentId.trim() : "";
+        const empDeptSnake = typeof emp.department_id === "string" ? emp.department_id.trim() : "";
+        if (empDeptCamel && empDeptSnake && empDeptCamel !== empDeptSnake) {
+          throw new Error("Incohérence département sur la fiche employé.");
+        }
+        const empTeamCamel = typeof emp.teamId === "string" ? emp.teamId.trim() : "";
+        const empTeamSnake = typeof emp.team_id === "string" ? emp.team_id.trim() : "";
+        if (empTeamCamel && empTeamSnake && empTeamCamel !== empTeamSnake) {
+          throw new Error("Incohérence équipe sur la fiche employé.");
+        }
+        resolvedBranchId = empBranchCamel || empBranchSnake;
+        resolvedDepartmentId = empDeptCamel || empDeptSnake;
+        resolvedTeamId = empTeamCamel || empTeamSnake;
       }
     } catch (err: any) {
-      if (err?.message?.includes("employé inactif ou résilié")) {
+      if (
+        err?.message?.includes("employé inactif ou résilié") ||
+        err?.message?.includes("Incohérence entreprise") ||
+        err?.message?.includes("Incohérence succursale") ||
+        err?.message?.includes("Incohérence département") ||
+        err?.message?.includes("Incohérence équipe")
+      ) {
         throw err;
       }
       console.warn("[LeaveRepository] Non-blocking employee lookup warning:", err?.code || err?.message);
@@ -304,6 +307,24 @@ export const LeaveRepository = {
     const leaveId = leaveData.id || `lv_${Math.random().toString(36).substring(2, 9)}`;
     const timestamp = new Date().toISOString();
 
+    const rawLeaveData = leaveData as Record<string, any>;
+    const inputBranch = typeof rawLeaveData.branchId === "string" ? rawLeaveData.branchId.trim() : "";
+    const inputDept = typeof rawLeaveData.departmentId === "string" ? rawLeaveData.departmentId.trim() : "";
+    const inputTeam = typeof rawLeaveData.teamId === "string" ? rawLeaveData.teamId.trim() : "";
+    if (resolvedBranchId && inputBranch && inputBranch !== resolvedBranchId) {
+      throw new Error("Incohérence succursale : la demande ne correspond pas à la succursale de l'employé.");
+    }
+    if (resolvedDepartmentId && inputDept && inputDept !== resolvedDepartmentId) {
+      throw new Error("Incohérence département : la demande ne correspond pas au département de l'employé.");
+    }
+    if (resolvedTeamId && inputTeam && inputTeam !== resolvedTeamId) {
+      throw new Error("Incohérence équipe : la demande ne correspond pas à l'équipe de l'employé.");
+    }
+
+    const finalBranchId = resolvedBranchId || inputBranch;
+    const finalDepartmentId = resolvedDepartmentId || inputDept;
+    const finalTeamId = resolvedTeamId || inputTeam;
+
     const newLeave: LeaveRecord = {
       ...leaveData,
       id: leaveId,
@@ -314,8 +335,11 @@ export const LeaveRepository = {
       totalDays: requestedDays,
       createdAt: timestamp,
       updatedAt: timestamp,
-      submittedBy: actor.name
-    };
+      submittedBy: actor.name,
+      ...(finalBranchId ? { branchId: finalBranchId } : {}),
+      ...(finalDepartmentId ? { departmentId: finalDepartmentId } : {}),
+      ...(finalTeamId ? { teamId: finalTeamId } : {}),
+    } as LeaveRecord;
 
     // Atomic write to `/leave_requests` and `/leaves` SSOT
     await runTransaction(db, async (transaction) => {

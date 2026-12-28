@@ -40,6 +40,14 @@ import {
   evaluateAttendanceRecordForDisplay,
   formatTimeInBusinessTimezone
 } from "./attendanceCalculator";
+import {
+  canActorReadAttendanceRecord,
+  canActorReadScopedLeave,
+  compareAttendanceDesc,
+  decodeScopedAttendanceCursor,
+  encodeScopedAttendanceCursor,
+  resolveActorScopedTeam
+} from "./scopedAttendancePolicy";
 import { verifyBadgeHmacSignature } from "../staff/services/BadgeAdminService";
 
 const STANDARD_CLOCK_TOLERANCE_MINUTES = 15;
@@ -605,20 +613,92 @@ export const ServerAttendanceService = {
       throw new FinopsException("INACTIVE_ACTOR", "Actor user profile is inactive or suspended.");
     }
 
+    const tokenBiz = !isInvalidAttendanceTenantId(reqUser.business_id)
+      ? reqUser.business_id.trim()
+      : null;
+    const docBiz = extractCanonicalBusinessId(userData);
+
+    // Reject tenant conflicts across trusted sources (SUPER_ADMIN may intentionally target another tenant via x-business-id)
+    if (!reqUser.isSuperAdmin && tokenBiz && docBiz && tokenBiz !== docBiz) {
+      throw new FinopsException(
+        "CROSS_TENANT_ATTENDANCE_DENIED",
+        "Actor token business_id conflicts with user profile business_id."
+      );
+    }
+
+    // Canonical verified tenant before resolving employee links (never trust empData to override tenant)
+    const verifiedActorBiz = tokenBiz || docBiz || null;
+    const empIdHint =
+      (typeof userData?.employeeId === "string" && userData.employeeId.trim()) ||
+      (typeof userData?.employee_id === "string" && userData.employee_id.trim()) ||
+      null;
+
     // Attempt to locate actor's employee record for branch/department/team scoping
     let empData: Record<string, any> | null = null;
     const directEmpSnap = await adminDb.collection("employees").doc(uid).get();
-    empData = toRecordData(directEmpSnap);
-
-    if (!empData) {
-      const empIdHint =
-        (typeof userData?.employeeId === "string" && userData.employeeId.trim()) ||
-        (typeof userData?.employee_id === "string" && userData.employee_id.trim()) ||
-        null;
-      if (empIdHint) {
-        const hintSnap = await adminDb.collection("employees").doc(empIdHint).get();
-        empData = toRecordData(hintSnap);
+    const directEmpData = toRecordData(directEmpSnap);
+    if (directEmpData) {
+      const directEmpBiz = extractCanonicalBusinessId(directEmpData);
+      if (!reqUser.isSuperAdmin && verifiedActorBiz && directEmpBiz && directEmpBiz !== verifiedActorBiz) {
+        throw new FinopsException(
+          "CROSS_TENANT_ATTENDANCE_DENIED",
+          "Direct employee record belongs to a different tenant."
+        );
       }
+      if (!reqUser.isSuperAdmin && verifiedActorBiz && !directEmpBiz) {
+        throw new FinopsException(
+          "MISSING_TENANT_CONTEXT",
+          "Direct employee record lacks a canonical business_id."
+        );
+      }
+      if (!reqUser.isSuperAdmin && empIdHint && empIdHint !== directEmpData.id) {
+        throw new FinopsException(
+          "IDENTITY_SPOOFING_DETECTED",
+          "User profile employeeId conflicts with UID-linked employee record."
+        );
+      }
+      empData = directEmpData;
+    }
+
+    if (!empData && empIdHint) {
+      // P2-1: Strictly validate empIdHint against verifiedActorBiz (fail-closed)
+      if (!reqUser.isSuperAdmin && !verifiedActorBiz) {
+        throw new FinopsException(
+          "MISSING_TENANT_CONTEXT",
+          "Cannot resolve employeeId link without a verified user/token business_id."
+        );
+      }
+      const hintSnap = await adminDb.collection("employees").doc(empIdHint).get();
+      const hintData = toRecordData(hintSnap);
+      if (!hintData) {
+        throw new FinopsException(
+          "INVALID_EMPLOYEE_LINK",
+          "User profile references a non-existent employee record."
+        );
+      }
+      const hintBiz = extractCanonicalBusinessId(hintData);
+      if (!hintBiz) {
+        throw new FinopsException(
+          "MISSING_TENANT_CONTEXT",
+          "Linked employee record lacks a canonical business_id."
+        );
+      }
+      if (!reqUser.isSuperAdmin && hintBiz !== verifiedActorBiz) {
+        throw new FinopsException(
+          "CROSS_TENANT_ATTENDANCE_DENIED",
+          "Linked employee record belongs to a different tenant."
+        );
+      }
+      const hintBoundUids = [hintData.firebase_uid, hintData.uid, hintData.userId]
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim());
+      if (hintBoundUids.length > 0 && !hintBoundUids.includes(uid)) {
+        throw new FinopsException(
+          "IDENTITY_SPOOFING_DETECTED",
+          "Linked employee record is bound to a different Firebase UID."
+        );
+      }
+      empData = hintData;
     }
 
     if (!empData) {
@@ -629,28 +709,32 @@ export const ServerAttendanceService = {
           .limit(1)
           .get();
         if (!byFirebaseUidSnap.empty) {
-          empData = toRecordData(byFirebaseUidSnap.docs[0]);
+          const uidEmp = toRecordData(byFirebaseUidSnap.docs[0]);
+          if (uidEmp) {
+            const uidEmpBiz = extractCanonicalBusinessId(uidEmp);
+            if (!reqUser.isSuperAdmin && verifiedActorBiz && uidEmpBiz && uidEmpBiz !== verifiedActorBiz) {
+              throw new FinopsException(
+                "CROSS_TENANT_ATTENDANCE_DENIED",
+                "Employee record matched by firebase_uid belongs to a different tenant."
+              );
+            }
+            if (!reqUser.isSuperAdmin && verifiedActorBiz && !uidEmpBiz) {
+              throw new FinopsException(
+                "MISSING_TENANT_CONTEXT",
+                "Employee record matched by firebase_uid lacks a canonical business_id."
+              );
+            }
+            empData = uidEmp;
+          }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof FinopsException) throw err;
         // Fallback index tolerance
       }
     }
 
-    const tokenBiz = !isInvalidAttendanceTenantId(reqUser.business_id)
-      ? reqUser.business_id.trim()
-      : null;
-    const docBiz = extractCanonicalBusinessId(userData);
     let empBiz = extractCanonicalBusinessId(empData);
-
-    // Reject tenant conflicts across trusted sources (SUPER_ADMIN may intentionally target another tenant via x-business-id)
-    if (!reqUser.isSuperAdmin && tokenBiz && docBiz && tokenBiz !== docBiz) {
-      throw new FinopsException(
-        "CROSS_TENANT_ATTENDANCE_DENIED",
-        "Actor token business_id conflicts with user profile business_id."
-      );
-    }
-
-    const preliminaryActorBiz = tokenBiz || docBiz || empBiz || null;
+    const preliminaryActorBiz = verifiedActorBiz || empBiz || null;
 
     // Verified-email self-binding fallback (same tenant, no conflicting firebase_uid/uid/userId)
     if (!empData && reqUser.emailVerified === true && typeof reqUser.email === "string" && reqUser.email.trim() && preliminaryActorBiz) {
@@ -4898,6 +4982,385 @@ export const ServerAttendanceService = {
       justifications,
       payrollCycles,
       shifts
+    };
+  },
+
+  /**
+   * GATE ATTENDANCE-PLANNING-02A / 02C — Server-authoritative, strictly scoped
+   * attendance & team-leaves read endpoint (GET /api/attendance/scoped).
+   *
+   * P2-2: Eliminates full-collection Admin SDK reads by pushing `business_id`,
+   * optional `date` range, `orderBy("date", "desc")`, and (for scoped teams <= 40)
+   * `employeeId` constraints using ONLY existing Production-READY composite indexes:
+   *   - attendance_logs / attendance_records: (business_id ASC, employeeId ASC, date DESC)
+   *   - attendance_logs / attendance_records: (business_id ASC, date DESC)
+   *   - leaves: (business_id ASC, employeeId ASC)
+   *
+   * Cursor pagination uses deterministic `(date DESC, id DESC)` ordering with zero
+   * duplicates between `attendance_records` and `attendance_logs` and zero lost rows.
+   *
+   * P3-1: Leaves are re-validated per document with `canActorReadScopedLeave`.
+   */
+  async getScopedAttendanceWithAdmin(
+    adminDb: Firestore,
+    reqUser: AuthenticatedUser,
+    params: {
+      startDate?: string;
+      endDate?: string;
+      limit?: number;
+      cursor?: string;
+    } = {}
+  ): Promise<{
+    records: Record<string, any>[];
+    leaves: Record<string, any>[];
+    allowedTeamEmployeeIds: string[];
+    timezone: string;
+    total: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+    truncated: boolean;
+    leavesTruncated: boolean;
+    metrics: {
+      attendanceRecordsRead: number;
+      attendanceLogsRead: number;
+      leavesRead: number;
+      strategy: "PER_EMPLOYEE_INDEX" | "BOUNDED_DATE_CURSOR";
+    };
+    scope: {
+      role: string;
+      businessId: string;
+      branchIds: string[];
+      departmentIds: string[];
+      teamIds: string[];
+      employeeId: string | null;
+      isFullTenant: boolean;
+    };
+  }> {
+    const PER_EMPLOYEE_STRATEGY_MAX = 40;
+    const MAX_LEAVES_PER_EMPLOYEE = 100;
+    const MAX_LEAVES_TENANT_SCAN = 500;
+    const MAX_BOUNDED_SCAN_PER_COLLECTION = 2000;
+    const MAX_PER_EMP_SAME_DATE_CAP = 500;
+
+    const actor = await this.resolveTrustedActor(adminDb, reqUser);
+    const canonicalBusinessId = actor.business_id;
+    if (!canonicalBusinessId) {
+      throw new FinopsException("MISSING_TENANT_CONTEXT", "Contexte entreprise introuvable.");
+    }
+
+    let decodedCursor: { d: string; id: string } | null = null;
+    if (typeof params.cursor === "string" && params.cursor.trim()) {
+      decodedCursor = decodeScopedAttendanceCursor(params.cursor);
+      if (!decodedCursor) {
+        throw new FinopsException("INVALID_CURSOR", "Curseur de pagination invalide.");
+      }
+    }
+
+    const [{ rules, timezone }, employeesSnap] = await Promise.all([
+      this.loadTenantAttendanceRulesAndTimezone(adminDb, canonicalBusinessId),
+      adminDb
+        .collection("employees")
+        .where("business_id", "==", canonicalBusinessId)
+        .get()
+    ]);
+
+    const tenantEmployees = (employeesSnap?.docs || [])
+      .map((d: any) => toRecordData(d))
+      .filter((e: any): e is Record<string, any> => Boolean(e));
+
+    const employeeById = new Map<string, Record<string, any>>();
+    for (const emp of tenantEmployees) {
+      if (emp.id) employeeById.set(String(emp.id), emp);
+    }
+
+    const scope = resolveActorScopedTeam(actor, tenantEmployees);
+    if (!scope.allowed || !scope.canonicalRole) {
+      throw new FinopsException(scope.code === "ALLOWED" ? "FORBIDDEN_ATTENDANCE_ROLE" : scope.code, scope.reason);
+    }
+
+    const safeLimit = Math.min(Math.max(Number(params.limit) || 50, 1), 200);
+    const startDate = params.startDate && isValidDateOnly(params.startDate) ? params.startDate : null;
+    const endDate = params.endDate && isValidDateOnly(params.endDate) ? params.endDate : null;
+    const effectiveEndDate =
+      decodedCursor && endDate
+        ? decodedCursor.d < endDate
+          ? decodedCursor.d
+          : endDate
+        : decodedCursor
+          ? decodedCursor.d
+          : endDate;
+    const decodedCursorKey = decodedCursor ? { date: decodedCursor.d, id: decodedCursor.id } : null;
+    const todayStr = getTodayInBusinessTimezone(timezone);
+
+    let attendanceRecordsRead = 0;
+    let attendanceLogsRead = 0;
+    let leavesRead = 0;
+    let truncated = false;
+    let leavesTruncated = false;
+
+    const mergedById = new Map<string, Record<string, any>>();
+    const ingestDoc = (d: any) => {
+      const data = toRecordData(d);
+      if (!data) return;
+      if (!canActorReadAttendanceRecord(actor, scope, data)) return;
+
+      const existing = mergedById.get(d.id);
+      if (!existing) {
+        mergedById.set(d.id, data);
+      } else {
+        const prevTs = new Date(existing.updatedAt || 0).getTime();
+        const nextTs = new Date(data.updatedAt || 0).getTime();
+        const winner = nextTs >= prevTs ? { ...existing, ...data } : { ...data, ...existing };
+        winner.checkIn = data.checkIn || existing.checkIn;
+        winner.checkOut = data.checkOut || existing.checkOut;
+        mergedById.set(d.id, winner);
+      }
+    };
+
+    const allowedEmpIdList = Array.from(scope.allowedEmployeeIds);
+    const usePerEmployeeStrategy =
+      !scope.isFullTenant &&
+      allowedEmpIdList.length > 0 &&
+      allowedEmpIdList.length <= PER_EMPLOYEE_STRATEGY_MAX;
+
+    const buildDateOrderedQuery = (colName: string, extraEmployeeId?: string) => {
+      let q: any = adminDb
+        .collection(colName)
+        .where("business_id", "==", canonicalBusinessId);
+      if (extraEmployeeId) {
+        q = q.where("employeeId", "==", extraEmployeeId);
+      }
+      if (startDate) {
+        q = q.where("date", ">=", startDate);
+      }
+      if (effectiveEndDate) {
+        q = q.where("date", "<=", effectiveEndDate);
+      }
+      return q.orderBy("date", "desc");
+    };
+
+    if (usePerEmployeeStrategy) {
+      // Exact existing index: (business_id ASC, employeeId ASC, date DESC)
+      const perEmpFetchBase = Math.min(safeLimit + 2, 100);
+      await Promise.all(
+        allowedEmpIdList.map(async (empId) => {
+          const fetchCollectionForEmp = async (
+            colName: "attendance_records" | "attendance_logs"
+          ) => {
+            let curLimit = perEmpFetchBase;
+            while (true) {
+              const snap = await buildDateOrderedQuery(colName, empId).limit(curLimit).get();
+              const docs = snap?.docs || [];
+              if (colName === "attendance_records") attendanceRecordsRead += docs.length;
+              else attendanceLogsRead += docs.length;
+
+              for (const d of docs) ingestDoc(d);
+
+              // If cursor is active and every returned doc is still on cursor.d (rare same-day burst),
+              // expand ONLY this employee up to MAX_PER_EMP_SAME_DATE_CAP so we never skip rows.
+              const allOnCursorDate =
+                decodedCursor &&
+                docs.length === curLimit &&
+                docs.every((d: any) => String(d.data?.()?.date || "").slice(0, 10) === decodedCursor!.d);
+              if (allOnCursorDate && curLimit < MAX_PER_EMP_SAME_DATE_CAP) {
+                curLimit = Math.min(curLimit * 2, MAX_PER_EMP_SAME_DATE_CAP);
+                continue;
+              }
+              if (allOnCursorDate && curLimit >= MAX_PER_EMP_SAME_DATE_CAP) {
+                truncated = true;
+              }
+              break;
+            }
+          };
+          await Promise.all([
+            fetchCollectionForEmp("attendance_records"),
+            fetchCollectionForEmp("attendance_logs"),
+          ]);
+        })
+      );
+    } else {
+      // Exact existing index: (business_id ASC, date DESC) — bounded date-slice cursor loop
+      const batchSize = Math.min(Math.max(safeLimit * 2, 50), 250);
+      let cursorDateUpper = effectiveEndDate;
+      let scannedRec = 0;
+      let scannedLog = 0;
+
+      while (true) {
+        const buildBatchQuery = (colName: string) => {
+          let q: any = adminDb
+            .collection(colName)
+            .where("business_id", "==", canonicalBusinessId);
+          if (startDate) q = q.where("date", ">=", startDate);
+          if (cursorDateUpper) q = q.where("date", "<=", cursorDateUpper);
+          return q.orderBy("date", "desc").limit(batchSize);
+        };
+
+        const [recSnap, logSnap] = await Promise.all([
+          buildBatchQuery("attendance_records").get(),
+          buildBatchQuery("attendance_logs").get(),
+        ]);
+
+        const recDocs = recSnap?.docs || [];
+        const logDocs = logSnap?.docs || [];
+        attendanceRecordsRead += recDocs.length;
+        attendanceLogsRead += logDocs.length;
+        scannedRec += recDocs.length;
+        scannedLog += logDocs.length;
+
+        for (const d of recDocs) ingestDoc(d);
+        for (const d of logDocs) ingestDoc(d);
+
+        // Count authorized records strictly AFTER cursor
+        const eligibleCount = Array.from(mergedById.values()).filter((rec) => {
+          const d = String(rec.date || "").slice(0, 10);
+          if (startDate && d < startDate) return false;
+          if (endDate && d > endDate) return false;
+          if (decodedCursorKey && compareAttendanceDesc(rec, decodedCursorKey) <= 0) return false;
+          return true;
+        }).length;
+
+        if (eligibleCount > safeLimit) break;
+
+        const exhaustedBoth = recDocs.length < batchSize && logDocs.length < batchSize;
+        if (exhaustedBoth) break;
+
+        if (
+          scannedRec >= MAX_BOUNDED_SCAN_PER_COLLECTION ||
+          scannedLog >= MAX_BOUNDED_SCAN_PER_COLLECTION
+        ) {
+          truncated = true;
+          break;
+        }
+
+        // Advance cursorDateUpper strictly earlier than the oldest date seen in full batch(es)
+        const candidateDates: string[] = [];
+        for (const d of recDocs) {
+          const dt = String(d.data?.()?.date || "").slice(0, 10);
+          if (dt) candidateDates.push(dt);
+        }
+        for (const d of logDocs) {
+          const dt = String(d.data?.()?.date || "").slice(0, 10);
+          if (dt) candidateDates.push(dt);
+        }
+        candidateDates.sort();
+        const oldestDate = candidateDates[0];
+        if (!oldestDate) break;
+        if (cursorDateUpper && oldestDate >= cursorDateUpper) {
+          // Entire batch fell on a single day; cannot safely advance strictly past that day without skipping rows
+          truncated = true;
+          break;
+        }
+        // Step back 1 calendar day to avoid infinite loop on boundary date while merging whole days cleanly
+        const parsed = new Date(`${oldestDate}T00:00:00.000Z`);
+        parsed.setUTCDate(parsed.getUTCDate() - 1);
+        cursorDateUpper = parsed.toISOString().slice(0, 10);
+        if (startDate && cursorDateUpper < startDate) break;
+      }
+    }
+
+    const allEligible: Array<Record<string, any>> = Array.from(mergedById.values())
+      .filter((rec) => {
+        const d = String(rec.date || "").slice(0, 10);
+        if (startDate && d < startDate) return false;
+        if (endDate && d > endDate) return false;
+        if (decodedCursorKey && compareAttendanceDesc(rec, decodedCursorKey) <= 0) return false;
+        return true;
+      })
+      .sort(compareAttendanceDesc)
+      .map((rec): Record<string, any> => {
+        const evalResult = evaluateAttendanceRecordForDisplay(
+          rec,
+          todayStr,
+          rules as AttendanceRulesExtended
+        );
+        return {
+          ...rec,
+          effectiveStatus: evalResult.effectiveStatus,
+          isInProgress: evalResult.isInProgress,
+          isIncomplete: evalResult.isIncomplete,
+        };
+      });
+
+    const hasMore = allEligible.length > safeLimit;
+    const records = hasMore ? allEligible.slice(0, safeLimit) : allEligible;
+    const lastRec = records.length > 0 ? records[records.length - 1] : null;
+    const nextCursor =
+      hasMore && lastRec && lastRec.date && lastRec.id
+        ? encodeScopedAttendanceCursor({
+            d: String(lastRec.date).slice(0, 10),
+            id: String(lastRec.id),
+          })
+        : null;
+
+    // P2-2 + P3-1: Scoped leaves read using existing (business_id ASC, employeeId ASC) index
+    // for scoped teams, or bounded limit for full-tenant/large branches, validated per doc.
+    const leavesById = new Map<string, Record<string, any>>();
+    if (usePerEmployeeStrategy) {
+      await Promise.all(
+        allowedEmpIdList.map(async (empId) => {
+          const snap = await adminDb
+            .collection("leaves")
+            .where("business_id", "==", canonicalBusinessId)
+            .where("employeeId", "==", empId)
+            .limit(MAX_LEAVES_PER_EMPLOYEE)
+            .get();
+          const docs = snap?.docs || [];
+          leavesRead += docs.length;
+          if (docs.length >= MAX_LEAVES_PER_EMPLOYEE) leavesTruncated = true;
+          for (const d of docs) {
+            const data = toRecordData(d);
+            if (!data) continue;
+            if (canActorReadScopedLeave(actor, scope, data, employeeById)) {
+              leavesById.set(d.id, data);
+            }
+          }
+        })
+      );
+    } else {
+      const snap = await adminDb
+        .collection("leaves")
+        .where("business_id", "==", canonicalBusinessId)
+        .limit(MAX_LEAVES_TENANT_SCAN)
+        .get();
+      const docs = snap?.docs || [];
+      leavesRead += docs.length;
+      if (docs.length >= MAX_LEAVES_TENANT_SCAN) leavesTruncated = true;
+      for (const d of docs) {
+        const data = toRecordData(d);
+        if (!data) continue;
+        if (canActorReadScopedLeave(actor, scope, data, employeeById)) {
+          leavesById.set(d.id, data);
+        }
+      }
+    }
+
+    const leaves = Array.from(leavesById.values());
+
+    return {
+      records,
+      leaves,
+      allowedTeamEmployeeIds: allowedEmpIdList,
+      timezone,
+      total: records.length,
+      hasMore,
+      nextCursor,
+      truncated,
+      leavesTruncated,
+      metrics: {
+        attendanceRecordsRead,
+        attendanceLogsRead,
+        leavesRead,
+        strategy: usePerEmployeeStrategy ? "PER_EMPLOYEE_INDEX" : "BOUNDED_DATE_CURSOR",
+      },
+      scope: {
+        role: scope.canonicalRole,
+        businessId: canonicalBusinessId,
+        branchIds: scope.branchIds,
+        departmentIds: scope.departmentIds,
+        teamIds: scope.teamIds,
+        employeeId: actor.employeeId || null,
+        isFullTenant: scope.isFullTenant,
+      },
     };
   }
 };

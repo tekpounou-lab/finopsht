@@ -105,8 +105,18 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
     payrollRecords = [],
     payrollCycles = [],
     attendanceRecords = [],
+    attendanceLoading = false,
+    attendanceError = null,
+    retryAttendance,
+    scopedLeaves = null,
+    allowedTeamEmployeeIds = null,
+    attendanceTimezone = null,
     forensicLogs = [],
     leaves = [],
+    leavesError = null,
+    leavesHasMore = false,
+    leavesTruncated = false,
+    retryLeaves,
     events = [],
     employeeContracts = [],
     employeeBadges = [],
@@ -579,6 +589,9 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 isOffline={false}
                 employees={employees}
                 attendanceRecords={attendanceRecords}
+                attendanceLoading={attendanceLoading}
+                attendanceError={attendanceError}
+                onRetryAttendance={retryAttendance}
                 branches={liveBranches}
                 departments={liveDepartments}
                 onAddEvent={() => {}}
@@ -606,6 +619,10 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 current_business_id={resolvedBusinessId}
                 employees={employees}
                 leaves={leaves}
+                leavesError={leavesError}
+                leavesHasMore={leavesHasMore}
+                leavesTruncated={leavesTruncated}
+                onRetryLeaves={retryLeaves}
                 onAddEvent={() => {}}
                 onAddForensicLog={() => {}}
               />
@@ -691,6 +708,12 @@ export function DashboardShell({ initialTab, initialSubTab }: DashboardShellProp
                 branches={liveBranches}
                 departments={liveDepartments}
                 attendanceRecords={attendanceRecords}
+                attendanceLoading={attendanceLoading}
+                attendanceError={attendanceError}
+                onRetryAttendance={retryAttendance}
+                scopedTeamLeaves={scopedLeaves}
+                allowedTeamEmployeeIds={allowedTeamEmployeeIds}
+                attendanceTimezone={attendanceTimezone}
                 payrollRecords={payrollRecords}
                 payrollCycles={payrollCycles}
                 salaryAdvances={salaryAdvances}

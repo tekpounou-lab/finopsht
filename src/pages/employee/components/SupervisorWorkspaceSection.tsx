@@ -2,13 +2,21 @@ import React, { useState } from "react";
 import { Users, CheckCircle2, XCircle, Clock, Calendar, ShieldCheck, ShieldAlert, AlertCircle, Search, Filter, Eye, X } from "lucide-react";
 import { Employee, LeaveRecord, AttendanceRecord, Shift } from "../../../types";
 import { LeaveRepository } from "../../../repositories/LeaveRepository";
+import { getTodayInBusinessTimezone } from "../../../domains/attendance/manualOverrideCalculator";
+import type { AttendanceReadError } from "../../../domains/attendance/scopedAttendancePolicy";
 import { motion, AnimatePresence } from "motion/react";
 
 interface SupervisorWorkspaceSectionProps {
   currentSupervisor: Employee;
   employees: Employee[];
   leaves: LeaveRecord[];
+  scopedTeamLeaves?: LeaveRecord[] | null;
+  allowedTeamEmployeeIds?: string[] | null;
   attendanceRecords: AttendanceRecord[];
+  attendanceLoading?: boolean;
+  attendanceError?: AttendanceReadError | null;
+  onRetryAttendance?: () => void;
+  businessTimezone?: string | null;
   shifts: Shift[];
   departments: any[];
   branches: any[];
@@ -19,7 +27,13 @@ export const SupervisorWorkspaceSection: React.FC<SupervisorWorkspaceSectionProp
   currentSupervisor,
   employees,
   leaves,
+  scopedTeamLeaves = null,
+  allowedTeamEmployeeIds = null,
   attendanceRecords,
+  attendanceLoading = false,
+  attendanceError = null,
+  onRetryAttendance,
+  businessTimezone = null,
   shifts,
   departments,
   branches,
@@ -35,31 +49,75 @@ export const SupervisorWorkspaceSection: React.FC<SupervisorWorkspaceSectionProp
   const [errorMsg, setErrorMsg] = useState("");
 
   const isFr = true; // Defaulting to FR as in the banner
-  
-  // Filter team members: employees assigned to supervisor or in the supervisor's department
-  const myTeam = employees.filter(e => {
-    // If managerId matches supervisor id
+
+  const serverAllowedSet =
+    Array.isArray(allowedTeamEmployeeIds) ? new Set(allowedTeamEmployeeIds.map(String)) : null;
+
+  // Filter team members strictly within tenant + authorized scope.
+  // Supervisor ALWAYS sees themselves in their own team/attendance view (Maker-Checker still prevents self-approval).
+  const myTeam = employees.filter((e) => {
+    if (!e || !e.id) return false;
+    if (currentSupervisor.business_id && e.business_id && e.business_id !== currentSupervisor.business_id) {
+      return false;
+    }
+    if (serverAllowedSet !== null) {
+      return serverAllowedSet.has(e.id) || e.id === currentSupervisor.id;
+    }
+    if (e.id === currentSupervisor.id) return true;
     if (e.managerId && e.managerId === currentSupervisor.id) return true;
-    // If in the same department and not the supervisor
-    if (e.departmentId && e.departmentId === currentSupervisor.departmentId && e.id !== currentSupervisor.id) return true;
-    // If supervisor role is MANAGER or OWNER or ADMIN, show all or branch
+    if (
+      e.departmentId &&
+      currentSupervisor.departmentId &&
+      e.departmentId === currentSupervisor.departmentId &&
+      (!currentSupervisor.branchId || !e.branchId || e.branchId === currentSupervisor.branchId)
+    ) {
+      return true;
+    }
     if (currentSupervisor.role === "OWNER" || currentSupervisor.role === "SUPER_ADMIN") return true;
-    if (currentSupervisor.role === "MANAGER" && e.branchId === currentSupervisor.branchId) return true;
+    if (
+      currentSupervisor.role === "MANAGER" &&
+      currentSupervisor.branchId &&
+      e.branchId === currentSupervisor.branchId
+    ) {
+      return true;
+    }
     return false;
   });
 
-  const teamIds = new Set(myTeam.map(e => e.id));
+  const teamIds = new Set(myTeam.map((e) => e.id));
+  if (currentSupervisor.id) teamIds.add(currentSupervisor.id);
 
-  // Team Leave Requests
-  const teamLeaves = leaves.filter(l => teamIds.has(l.employeeId) || l.business_id === currentSupervisor.business_id);
-  const pendingLeaves = teamLeaves.filter(l => l.status === "PENDING" || l.status === "SUBMITTED" || l.status === "MANAGER_REVIEW");
+  // Team Leave Requests — NEVER fall back to tenant-wide `business_id` matching.
+  // Prefer server-scoped leaves returned by GET /api/attendance/scoped when available.
+  const sourceLeaves = scopedTeamLeaves !== null ? scopedTeamLeaves : leaves;
+  const teamLeaves = sourceLeaves.filter((l) => {
+    if (!l) return false;
+    if (currentSupervisor.business_id && l.business_id && l.business_id !== currentSupervisor.business_id) {
+      return false;
+    }
+    const leaveEmpId = String(l.employeeId || (l as any).employee_id || "");
+    return Boolean(leaveEmpId && teamIds.has(leaveEmpId));
+  });
+  const pendingLeaves = teamLeaves.filter(
+    (l) => l.status === "PENDING" || l.status === "SUBMITTED" || l.status === "MANAGER_REVIEW"
+  );
 
-  // Today's Date YYYY-MM-DD
-  const todayStr = new Date().toISOString().split("T")[0];
-  const teamAttendanceToday = attendanceRecords.filter(a => a.date === todayStr && teamIds.has(a.employeeId));
-  const presentCount = teamAttendanceToday.filter(a => a.checkIn).length;
+  // Today's Date YYYY-MM-DD in business timezone (default: America/Port-au-Prince)
+  const todayStr = getTodayInBusinessTimezone(businessTimezone);
+  const effectiveAttendance = attendanceError?.isPermissionError ? [] : attendanceRecords;
+  const matchesTeamEmployee = (rec: AttendanceRecord): boolean => {
+    const recEmpId = String(rec.employeeId || (rec as any).employee_id || "");
+    return Boolean(recEmpId && teamIds.has(recEmpId));
+  };
+  const teamAttendanceToday = effectiveAttendance.filter((a) => {
+    if (currentSupervisor.business_id && a.business_id && a.business_id !== currentSupervisor.business_id) {
+      return false;
+    }
+    return a.date === todayStr && matchesTeamEmployee(a);
+  });
+  const presentCount = teamAttendanceToday.filter((a) => a.checkIn).length;
 
-  const teamShifts = shifts.filter(s => teamIds.has(s.employeeId));
+  const teamShifts = shifts.filter((s) => teamIds.has(s.employeeId));
 
   // Approve Leave Request
   const handleApproveLeave = async (leave: LeaveRecord) => {
@@ -191,6 +249,35 @@ export const SupervisorWorkspaceSection: React.FC<SupervisorWorkspaceSectionProp
       </div>
 
       {/* MESSAGES */}
+      {attendanceError && (
+        <div
+          id="supervisor-attendance-error"
+          role="alert"
+          className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/40 text-rose-200 text-xs flex items-center justify-between gap-4 font-mono"
+        >
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold text-rose-300">
+                {attendanceError.isPermissionError
+                  ? "Accès refusé aux présences d'équipe"
+                  : "Erreur de chargement des présences"}
+              </span>{" "}
+              <span className="text-[10px] opacity-80">[{attendanceError.code}]</span>
+              <p className="text-rose-200/90 mt-0.5 font-sans">{attendanceError.message}</p>
+            </div>
+          </div>
+          {onRetryAttendance && (
+            <button
+              onClick={onRetryAttendance}
+              disabled={attendanceLoading}
+              className="px-3 py-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-100 hover:bg-rose-500/30 font-bold text-[11px] whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              Réessayer
+            </button>
+          )}
+        </div>
+      )}
       {successMsg && (
         <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center gap-2 font-mono">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -221,9 +308,15 @@ export const SupervisorWorkspaceSection: React.FC<SupervisorWorkspaceSectionProp
         <div className="glass p-5 rounded-2xl border border-slate-800 space-y-2">
           <span className="text-[10px] font-mono uppercase font-bold text-slate-400">Taux de Présence Aujourd'hui</span>
           <div className="text-xl font-black text-emerald-400 font-mono">
-            {myTeam.length > 0 ? Math.round((presentCount / myTeam.length) * 100) : 100}%
+            {attendanceError
+              ? "Indisponible"
+              : `${myTeam.length > 0 ? Math.round((presentCount / myTeam.length) * 100) : 0}%`}
           </div>
-          <p className="text-[10px] text-emerald-400 font-mono">{presentCount} présent(s) sur {myTeam.length}</p>
+          <p className="text-[10px] text-emerald-400 font-mono">
+            {attendanceError
+              ? "Erreur d'accès aux présences"
+              : `${presentCount} présent(s) sur ${myTeam.length}`}
+          </p>
         </div>
       </div>
 
@@ -342,7 +435,9 @@ export const SupervisorWorkspaceSection: React.FC<SupervisorWorkspaceSectionProp
               </thead>
               <tbody className="divide-y divide-slate-850">
                 {myTeam.map((emp, i) => {
-                  const att = teamAttendanceToday.find(a => a.employeeId === emp.id);
+                  const att = teamAttendanceToday.find(
+                    (a) => a.employeeId === emp.id || (a as any).employee_id === emp.id
+                  );
 
                   return (
                     <tr key={i} className="text-slate-300 hover:bg-slate-950/20">

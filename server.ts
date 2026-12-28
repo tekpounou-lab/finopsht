@@ -57,6 +57,7 @@ import {
 import { approvalRouter } from "./src/modules/workflow/approval/serverApprovalRoutes";
 import { transferRouter } from "./src/routes/transferRoutes";
 import { attendanceRouter } from "./src/routes/attendanceRoutes";
+import { leavesRouter } from "./src/routes/leavesRoutes";
 import { uniqueSessionRouter } from "./src/routes/uniqueSessionRoutes";
 import { requireActiveUniqueSession } from "./src/domains/security/uniqueSessionMiddleware";
 import { trustedDeviceRouter, kioskDeviceRouter } from "./src/routes/trustedDeviceRoutes";
@@ -1044,6 +1045,7 @@ export async function createApp() {
     transferRouter
   );
   app.use("/api/attendance", attendanceRouter);
+  app.use("/api/leaves", leavesRouter);
   // FTDS Gate 25B-1: Single active session per UID (never mounted on /api/audit/forensic-logs)
   app.use("/api/security/session", uniqueSessionRouter);
   // FTDS Gate 25C-1: Trusted Devices & Kiosk Devices core API (not yet enforced on business routes)
