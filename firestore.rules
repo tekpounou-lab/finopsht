@@ -355,11 +355,34 @@ service cloud.firestore {
         ));
     }
 
-    function canReadTenantAttendance(bizId, docData) {
-      let b = bizId;
-      let d = docData;
+    function hasConsistentBranchFields(data) {
+      let hasSnake = 'branch_id' in data && data.branch_id != null && data.branch_id != '';
+      let hasCamel = 'branchId' in data && data.branchId != null && data.branchId != '';
+      return !(hasSnake && hasCamel) || data.branch_id == data.branchId;
+    }
+
+    function isLegacyUnassignedBranch(data) {
+      let branch = getDocBranchId(data);
+      return hasConsistentBranchFields(data) && (branch == '' || branch == null || branch == 'BRANCH_DEFAULT');
+    }
+
+    function canManagerAccessLegacyLinkedEmployee(bizId, docData) {
+      let empId = docData.get('employeeId', docData.get('employee_id', ''));
+      return empId is string &&
+        empId != '' &&
+        exists(/databases/$(database)/documents/employees/$(empId)) &&
+        canManagerAccessEmpDoc(bizId, get(/databases/$(database)/documents/employees/$(empId)).data);
+    }
+
+    function canManagerAccessEmpDoc(bizId, empData) {
+      return (empData.get('business_id', '') == bizId || empData.get('businessId', '') == bizId) &&
+        hasConsistentBranchFields(empData) &&
+        canAccessTargetBranch(empData);
+    }
+
+    function canGetWithLegacyFallback(d, checkBranchOrSelf) {
+      let b = getBusinessId(d);
       let role = getActorRoleLower();
-      let docBranch = getDocBranchId(d);
       return isAuthenticated() && (
         isSuperAdmin() ||
         (
@@ -368,9 +391,37 @@ service cloud.firestore {
           (
             isDocBusinessOwner(b) ||
             role in ['owner', 'admin', 'owner_admin', 'accountant', 'hr_payroll', 'hr_manager', 'payroll_manager', 'director', 'auditor'] ||
-            (role == 'manager' && (canAccessTargetBranch(d) || docBranch in ['', 'BRANCH_DEFAULT'] || isSelfEmployeeRecord(d))) ||
-            (role in ['supervisor', 'team_leader'] && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
-            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
+            (role == 'manager' && (
+              (hasConsistentBranchFields(d) && canAccessTargetBranch(d)) ||
+              (checkBranchOrSelf && isLegacyUnassignedBranch(d) && canManagerAccessLegacyLinkedEmployee(b, d))
+            )) ||
+            (role in ['supervisor', 'team_leader'] && hasConsistentBranchFields(d) && canAccessTargetBranch(d)) ||
+            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && hasConsistentBranchFields(d) && canAccessTargetBranch(d)) ||
+            isSelfEmployeeRecord(d)
+          )
+        )
+      );
+    }
+
+    function canGetLegacyAttendanceOrBadge(docData) {
+      return canGetWithLegacyFallback(docData, true);
+    }
+
+    function canReadTenantAttendance(bizId, docData) {
+      let b = bizId;
+      let d = docData;
+      let role = getActorRoleLower();
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        (
+          !(b in ['none', '', null]) &&
+          isTenantScoped(b) &&
+          (
+            isDocBusinessOwner(b) ||
+            role in ['owner', 'admin', 'owner_admin', 'accountant', 'hr_payroll', 'hr_manager', 'payroll_manager', 'director', 'auditor'] ||
+            (role == 'manager' && ((hasConsistentBranchFields(d) && canAccessTargetBranch(d)) || isSelfEmployeeRecord(d))) ||
+            (role in ['supervisor', 'team_leader'] && ((hasConsistentBranchFields(d) && canAccessTargetBranch(d)) || isSelfEmployeeRecord(d))) ||
+            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && ((hasConsistentBranchFields(d) && canAccessTargetBranch(d)) || isSelfEmployeeRecord(d))) ||
             isSelfEmployeeRecord(d)
           )
         )
@@ -381,7 +432,6 @@ service cloud.firestore {
       let b = bizId;
       let d = docData;
       let role = getActorRoleLower();
-      let docBranch = getDocBranchId(d);
       return isAuthenticated() && (
         isSuperAdmin() ||
         (
@@ -390,9 +440,9 @@ service cloud.firestore {
           (
             isDocBusinessOwner(b) ||
             role in ['owner', 'admin', 'owner_admin', 'accountant', 'hr_payroll', 'hr_manager', 'payroll_manager', 'director', 'auditor'] ||
-            (role == 'manager' && (canAccessTargetBranch(d) || docBranch in ['', 'BRANCH_DEFAULT'] || isSelfEmployeeRecord(d))) ||
-            (role in ['supervisor', 'team_leader'] && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
-            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && (canAccessTargetBranch(d) || isSelfEmployeeRecord(d))) ||
+            (role == 'manager' && ((hasConsistentBranchFields(d) && canAccessTargetBranch(d)) || isSelfEmployeeRecord(d))) ||
+            (role in ['supervisor', 'team_leader'] && ((hasConsistentBranchFields(d) && canAccessTargetBranch(d)) || isSelfEmployeeRecord(d))) ||
+            (role in ['head_teller', 'master_head_teller'] && hasExplicitAttendanceDelegation(b) && ((hasConsistentBranchFields(d) && canAccessTargetBranch(d)) || isSelfEmployeeRecord(d))) ||
             isSelfEmployeeRecord(d)
           )
         )
@@ -407,7 +457,11 @@ service cloud.firestore {
     }
 
     function getDocBranchId(data) {
-      return data.get('branch_id', data.get('branchId', ''));
+      let bSnake = data.get('branch_id', '');
+      let bCamel = data.get('branchId', '');
+      return (bSnake != '' && bSnake != null)
+        ? bSnake
+        : ((bCamel != '' && bCamel != null) ? bCamel : '');
     }
 
     function getActorBranchId() {
@@ -487,7 +541,78 @@ service cloud.firestore {
       );
     }
 
-    function canReadInternalTransferDoc(data) {
+    function hasConsistentNamedPair(data, snakeKey, camelKey) {
+      let hasSnake = snakeKey in data && data[snakeKey] != null && data[snakeKey] != '';
+      let hasCamel = camelKey in data && data[camelKey] != null && data[camelKey] != '';
+      return !(hasSnake && hasCamel) || data[snakeKey] == data[camelKey];
+    }
+
+    function hasConsistentInternalTransferBranches(data) {
+      return hasConsistentBranchFields(data) &&
+        hasConsistentNamedPair(data, 'source_branch_id', 'sourceBranchId') &&
+        hasConsistentNamedPair(data, 'destination_branch_id', 'destinationBranchId');
+    }
+
+    function getNamedBranchField(data, snakeKey, camelKey) {
+      let sVal = data.get(snakeKey, '');
+      let cVal = data.get(camelKey, '');
+      return (sVal != '' && sVal != null) ? sVal : ((cVal != '' && cVal != null) ? cVal : '');
+    }
+
+    function isInternalTransferBranchAllowed(data, actorBr, prof) {
+      let mainBr = getDocBranchId(data);
+      let srcBr = getNamedBranchField(data, 'source_branch_id', 'sourceBranchId');
+      let dstBr = getNamedBranchField(data, 'destination_branch_id', 'destinationBranchId');
+      return isDocBranchAllowed(mainBr, actorBr, prof) ||
+        isDocBranchAllowed(srcBr, actorBr, prof) ||
+        isDocBranchAllowed(dstBr, actorBr, prof);
+    }
+
+    function isAssignedEmpActiveForUid(bizId, emp) {
+      let st = emp.get('status', '');
+      return hasConsistentTenantFields(emp) &&
+        (emp.get('business_id', '') == bizId || emp.get('businessId', '') == bizId) &&
+        !(st is string && st.upper() in ['INACTIVE', 'SUSPENDED', 'TERMINATED', 'DELETED', 'DISABLED', 'ARCHIVED']) &&
+        emp.get('isActive', true) != false &&
+        emp.get('active', true) != false &&
+        request.auth.uid in [
+          emp.get('firebase_uid', ''),
+          emp.get('uid', ''),
+          emp.get('userId', '')
+        ];
+    }
+
+    function isActiveTillAssignedToUid(bizId, d, till) {
+      let tillBr = getDocBranchId(till);
+      let dstBr = getNamedBranchField(d, 'destination_branch_id', 'destinationBranchId');
+      let fallbackBr = dstBr != '' ? dstBr : getDocBranchId(d);
+      let st = till.get('status', '');
+      let assignedId = till.get('assigned_teller_id', '');
+      return hasConsistentTenantFields(till) &&
+        hasConsistentBranchFields(till) &&
+        (till.get('business_id', '') == bizId || till.get('businessId', '') == bizId) &&
+        !(st is string && st.upper() in ['INACTIVE', 'SUSPENDED', 'CLOSED', 'DELETED', 'DISABLED', 'ARCHIVED']) &&
+        till.get('isActive', true) != false &&
+        till.get('active', true) != false &&
+        (fallbackBr == '' || tillBr == fallbackBr) &&
+        assignedId is string && assignedId != '' && (
+          assignedId == request.auth.uid ||
+          (exists(/databases/$(database)/documents/employees/$(assignedId)) &&
+            isAssignedEmpActiveForUid(bizId, get(/databases/$(database)/documents/employees/$(assignedId)).data))
+        );
+    }
+
+    function isDirectAssignedDestinationTeller(bizId, d) {
+      let dstType = d.get('destination_type', '');
+      let dstId = d.get('destination_id', '');
+      return hasConsistentInternalTransferBranches(d) &&
+        dstType is string && dstType.upper() == 'TILL' &&
+        dstId is string && dstId != '' &&
+        exists(/databases/$(database)/documents/cash_tills/$(dstId)) &&
+        isActiveTillAssignedToUid(bizId, d, get(/databases/$(database)/documents/cash_tills/$(dstId)).data);
+    }
+
+    function canReadInternalTransferDocInternal(data, allowAssignedTillGet) {
       let b = getBusinessId(data);
       let tok = request.auth.token;
       let prof = hasUserData() ? getMyProfile() : {};
@@ -498,16 +623,90 @@ service cloud.firestore {
       let actorBr = tok.get('branch_id', tok.get('branchId', '')) != ''
         ? tok.get('branch_id', tok.get('branchId', ''))
         : prof.get('branch_id', prof.get('branchId', ''));
-      let brOk = isDocBranchAllowed(data.get('branch_id', data.get('branchId', '')), actorBr, prof) ||
-        isDocBranchAllowed(data.get('source_branch_id', data.get('sourceBranchId', '')), actorBr, prof) ||
-        isDocBranchAllowed(data.get('destination_branch_id', data.get('destinationBranchId', '')), actorBr, prof);
+      let isInitiator = data.get('initiator_id', '') == request.auth.uid;
       return isAuthenticated() && !(b in ['none', '', null]) && (
         (actorBiz == b && (
           role in ['owner', 'owner_admin', 'admin', 'accountant', 'auditor'] ||
-          (role == 'master_head_teller' && (!hasBranchAllowlist(prof) || brOk)) ||
-          (role in ['manager', 'head_teller', 'senior_teller', 'junior_teller', 'teller'] && brOk)
+          (role == 'master_head_teller' && (
+            isInitiator ||
+            (hasBranchAllowlist(prof) && hasConsistentInternalTransferBranches(data) && isInternalTransferBranchAllowed(data, '', prof))
+          )) ||
+          (role in ['manager', 'head_teller'] && (
+            isInitiator ||
+            (hasConsistentInternalTransferBranches(data) && isInternalTransferBranchAllowed(data, actorBr, prof))
+          )) ||
+          (role in ['senior_teller', 'junior_teller', 'teller'] && (
+            isInitiator ||
+            (allowAssignedTillGet && isDirectAssignedDestinationTeller(b, data))
+          ))
         )) ||
         isDocBusinessOwner(b)
+      );
+    }
+
+    // GATE TILL-04F: list strictly denies branch-wide/tenant-wide reads for Tellers
+    // and empty-allowlist MASTER_HEAD_TELLER. Operational visibility goes through
+    // GET /api/cash/transfers/internal/visible.
+    function canReadInternalTransferDoc(data) {
+      return canReadInternalTransferDocInternal(data, false);
+    }
+
+    function canGetInternalTransferDoc(data) {
+      return canReadInternalTransferDocInternal(data, true);
+    }
+
+    // === GATE ATTENDANCE-PLANNING-03B: SCOPED LEAVES READ POLICY ===
+    // Reuses existing branch/field consistency helpers without altering
+    // Attendance/Badges (03A) or Internal Transfers (04F) rules.
+    function hasConsistentLeaveFields(data) {
+      return hasConsistentBranchFields(data) &&
+        hasConsistentNamedPair(data, 'employee_id', 'employeeId') &&
+        hasConsistentNamedPair(data, 'department_id', 'departmentId') &&
+        hasConsistentNamedPair(data, 'team_id', 'teamId');
+    }
+
+    function isLeaveDeptOrTeamAllowed(data, actorDept, prof) {
+      let dept = getNamedBranchField(data, 'department_id', 'departmentId');
+      let team = getNamedBranchField(data, 'team_id', 'teamId');
+      return (dept != '' && (
+          (actorDept != '' && dept == actorDept) ||
+          dept in prof.get('authorizedDepartmentIds', [])
+        )) ||
+        (team != '' && team in prof.get('authorizedTeamIds', []));
+    }
+
+    function canReadLeaveDoc(data) {
+      let b = getBusinessId(data);
+      let tok = request.auth.token;
+      let prof = hasUserData() ? getMyProfile() : {};
+      let role = tok.get('role', '') != '' ? tok.get('role', '').lower() : prof.get('role', '').lower();
+      let actorBiz = tok.get('businessId', tok.get('business_id', '')) != ''
+        ? tok.get('businessId', tok.get('business_id', ''))
+        : (prof.get('businessId', '') != '' ? prof.get('businessId', '') : prof.get('business_id', ''));
+      let actorBr = tok.get('branch_id', tok.get('branchId', '')) != ''
+        ? tok.get('branch_id', tok.get('branchId', ''))
+        : prof.get('branch_id', prof.get('branchId', ''));
+      let actorDept = tok.get('department_id', tok.get('departmentId', '')) != ''
+        ? tok.get('department_id', tok.get('departmentId', ''))
+        : prof.get('department_id', prof.get('departmentId', ''));
+      return isAuthenticated() && !(b in ['none', '', null]) && hasConsistentLeaveFields(data) && (
+        isDocBusinessOwner(b) ||
+        (actorBiz == b && (
+          role in ['owner', 'owner_admin', 'admin', 'hr_payroll', 'hr_manager', 'payroll_manager', 'director', 'accountant', 'auditor'] ||
+          (role == 'master_head_teller' && (
+            (hasBranchAllowlist(prof) && isDocBranchAllowed(getDocBranchId(data), '', prof)) ||
+            isSelfEmployeeRecord(data)
+          )) ||
+          (role in ['manager', 'head_teller'] && (
+            isDocBranchAllowed(getDocBranchId(data), actorBr, prof) ||
+            isSelfEmployeeRecord(data)
+          )) ||
+          (role in ['supervisor', 'team_leader'] && (
+            (isDocBranchAllowed(getDocBranchId(data), actorBr, prof) && isLeaveDeptOrTeamAllowed(data, actorDept, prof)) ||
+            isSelfEmployeeRecord(data)
+          )) ||
+          isSelfEmployeeRecord(data)
+        ))
       );
     }
 
@@ -1531,7 +1730,7 @@ service cloud.firestore {
     }
 
     match /internal_transfers/{id} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadInternalTransferDoc(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canGetInternalTransferDoc(resource.data)));
       allow list: if isAuthenticated() && (isSuperAdmin() || canReadInternalTransferDoc(resource.data));
       allow create, delete: if false; // Forced through trusted server API /api/cash/transfers/internal/* (Server Admin SDK only)
       allow update: if false; // Denied to client SDK; getBusinessId(request.resource.data) == getBusinessId(resource.data)
@@ -1906,7 +2105,7 @@ service cloud.firestore {
     match /employee_badges/{badgeId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadEmployeeBadge(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1919,7 +2118,7 @@ service cloud.firestore {
     match /attendance_adjustment_requests/{requestId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1931,7 +2130,7 @@ service cloud.firestore {
     match /attendance_logs/{recordId} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1943,7 +2142,7 @@ service cloud.firestore {
     match /attendance_records/{id} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1955,7 +2154,7 @@ service cloud.firestore {
     match /attendance_sessions/{id} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1967,7 +2166,7 @@ service cloud.firestore {
     match /attendance_events/{id} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -1979,7 +2178,7 @@ service cloud.firestore {
     match /attendance/{id} {
       allow get: if isAuthenticated() && (
         isSuperAdmin() ||
-        (resource != null && canReadTenantAttendance(getBusinessId(resource.data), resource.data))
+        (resource != null && canGetLegacyAttendanceOrBadge(resource.data))
       );
       allow list: if isAuthenticated() && (
         isSuperAdmin() ||
@@ -2239,16 +2438,16 @@ service cloud.firestore {
 
     // === LEAVE RECORDS & MANAGEMENT ===
     match /leaves/{leaveId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadLeaveDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadLeaveDoc(resource.data));
       allow create: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(request.resource.data)));
       allow update: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
       allow delete: if isSuperAdmin() || (isAuthenticated() && isTenantAdminOrManager(getBusinessId(resource.data)));
     }
 
     match /leave_requests/{leaveId} {
-      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && isTenantScoped(getBusinessId(resource.data))));
-      allow list: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(resource.data)));
+      allow get: if isAuthenticated() && (isSuperAdmin() || (resource != null && canReadLeaveDoc(resource.data)));
+      allow list: if isAuthenticated() && (isSuperAdmin() || canReadLeaveDoc(resource.data));
       allow create: if isAuthenticated() && (isSuperAdmin() || isTenantScoped(getBusinessId(request.resource.data)));
       allow update: if isAuthenticated() && (isSuperAdmin() || isTenantAdminOrManager(getBusinessId(resource.data)));
       allow delete: if isSuperAdmin() || (isAuthenticated() && isTenantAdminOrManager(getBusinessId(resource.data)));
