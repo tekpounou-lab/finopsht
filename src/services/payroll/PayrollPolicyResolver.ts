@@ -5,6 +5,7 @@ import { STATUTORY_TAX_RATES, SURVIVAL_FLOOR_HTG } from "../../constants/finance
 export interface ResolveParameterParams {
   businessId?: string;
   effectiveDate?: string; // YYYY-MM-DD
+  businessSettings?: Record<string, any> | null;
   employeeContext?: {
     id?: string;
     customValue?: any;
@@ -47,6 +48,88 @@ export interface EffectiveResolvedPolicy {
   resolvedParameters: Record<string, PolicyResolutionResult<any>>;
 }
 
+export interface ValidatedPayrollOperationalConfig {
+  frequency?: "WEEKLY" | "BIWEEKLY" | "MONTHLY";
+  standard_hours?: number;
+  ot_rate_normal?: number;
+  ot_rate_holiday?: number;
+  late_penalty_cents?: number;
+  absence_penalty_cents?: number;
+  require_attendance_for_payroll?: boolean;
+}
+
+const ALLOWED_OPERATIONAL_FREQUENCIES = new Set(["WEEKLY", "BIWEEKLY", "MONTHLY"]);
+
+/**
+ * LOT R4-B6 (P1-4): Strict fail-closed validator & reader for `business_settings.payroll_operational_config`.
+ * - Enforces tenant match when `business_id` is present on the settings document.
+ * - Accepts ONLY the 7 non-tax operational parameters; NEVER allows tax/survival-floor overrides.
+ * - Throws on invalid schema, out-of-range rates, or negative penalty amounts.
+ */
+export function resolveValidatedOperationalConfig(
+  businessSettings: Record<string, any> | null | undefined,
+  expectedBusinessId: string
+): ValidatedPayrollOperationalConfig | null {
+  if (!businessSettings || typeof businessSettings !== "object") return null;
+  const docBiz = String(businessSettings.business_id || businessSettings.businessId || businessSettings.id || "").trim();
+  if (docBiz && docBiz !== expectedBusinessId) {
+    throw new Error(`OPERATIONAL_CONFIG_TENANT_MISMATCH: settings belong to [${docBiz}], expected [${expectedBusinessId}].`);
+  }
+  const raw = businessSettings.payroll_operational_config;
+  if (!raw || typeof raw !== "object") return null;
+
+  const out: ValidatedPayrollOperationalConfig = {};
+  if (raw.frequency !== undefined && raw.frequency !== null && raw.frequency !== "") {
+    const freq = String(raw.frequency).trim().toUpperCase();
+    if (!ALLOWED_OPERATIONAL_FREQUENCIES.has(freq)) {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: invalid frequency [${freq}].`);
+    }
+    out.frequency = freq as any;
+  }
+  if (raw.standard_hours !== undefined && raw.standard_hours !== null) {
+    const h = Number(raw.standard_hours);
+    if (!Number.isFinite(h) || h <= 0 || h > 300) {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: standard_hours out of range [${raw.standard_hours}].`);
+    }
+    out.standard_hours = h;
+  }
+  if (raw.ot_rate_normal !== undefined && raw.ot_rate_normal !== null) {
+    const r = Number(raw.ot_rate_normal);
+    if (!Number.isFinite(r) || r < 1 || r > 5) {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: ot_rate_normal out of range [${raw.ot_rate_normal}].`);
+    }
+    out.ot_rate_normal = r;
+  }
+  if (raw.ot_rate_holiday !== undefined && raw.ot_rate_holiday !== null) {
+    const r = Number(raw.ot_rate_holiday);
+    if (!Number.isFinite(r) || r < 1 || r > 5) {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: ot_rate_holiday out of range [${raw.ot_rate_holiday}].`);
+    }
+    out.ot_rate_holiday = r;
+  }
+  if (raw.late_penalty_cents !== undefined && raw.late_penalty_cents !== null) {
+    const c = Number(raw.late_penalty_cents);
+    if (!Number.isFinite(c) || c < 0 || !Number.isInteger(c)) {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: late_penalty_cents invalid [${raw.late_penalty_cents}].`);
+    }
+    out.late_penalty_cents = c;
+  }
+  if (raw.absence_penalty_cents !== undefined && raw.absence_penalty_cents !== null) {
+    const c = Number(raw.absence_penalty_cents);
+    if (!Number.isFinite(c) || c < 0 || !Number.isInteger(c)) {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: absence_penalty_cents invalid [${raw.absence_penalty_cents}].`);
+    }
+    out.absence_penalty_cents = c;
+  }
+  if (raw.require_attendance_for_payroll !== undefined && raw.require_attendance_for_payroll !== null) {
+    if (typeof raw.require_attendance_for_payroll !== "boolean") {
+      throw new Error(`INVALID_OPERATIONAL_CONFIG: require_attendance_for_payroll must be boolean.`);
+    }
+    out.require_attendance_for_payroll = raw.require_attendance_for_payroll;
+  }
+  return out;
+}
+
 export class PayrollPolicyResolver {
   /**
    * Resolves all policy parameters for a tenant and effective date in a single deterministic pass.
@@ -85,38 +168,47 @@ export class PayrollPolicyResolver {
       ? await PayrollPolicyRepository.getEffectivePolicy(params.businessId, params.effectiveDate)
       : null;
 
-    const stdHours = Number(results["standard_hours"]?.value) || 96;
+    // LOT R4-B6 (P1-4): Validate & apply non-tax operational config when businessSettings is supplied
+    const opConfig =
+      params.businessId && params.businessSettings
+        ? resolveValidatedOperationalConfig(params.businessSettings, params.businessId)
+        : null;
+
+    const stdHours = opConfig?.standard_hours ?? (Number(results["standard_hours"]?.value) || 96);
     const enableTaxes = Boolean(results["enable_social_taxes"]?.value);
     const onaEnabled = enableTaxes && results["ona_enabled"]?.value !== false;
     const ofatmaEnabled = enableTaxes && results["ofatma_enabled"]?.value !== false;
     const enableFloor = Boolean(results["enable_survival_floor"]?.value);
     const floorHtg = Number(results["survival_floor_htg"]?.value);
-    const requireAtt = Boolean(results["require_attendance_for_payroll"]?.value);
+    const requireAtt =
+      opConfig?.require_attendance_for_payroll !== undefined
+        ? opConfig.require_attendance_for_payroll
+        : Boolean(results["require_attendance_for_payroll"]?.value);
 
     return {
       policyId: tenantPol?.id,
       version: tenantPol?.version,
       effectiveFrom: tenantPol?.effectiveFrom,
       effectiveTo: tenantPol?.effectiveTo,
-      frequency: (results["frequency"]?.value || "BIWEEKLY") as any,
+      frequency: (opConfig?.frequency || results["frequency"]?.value || "BIWEEKLY") as any,
       currency: (results["currency"]?.value || "HTG") as any,
       standardHoursPerCycle: stdHours,
       standardQuinzaineHours: stdHours,
       attendanceToleranceHours: tenantPol?.attendanceToleranceHours ?? (stdHours - 2),
       workingDaysBasis: tenantPol?.workingDaysBasis ?? 22,
-      overtimeRate150: Number(results["ot_rate_normal"]?.value) || 1.5,
-      overtimeRate200: Number(results["ot_rate_holiday"]?.value) || 2.0,
-      latePenaltyCents: Number(results["late_penalty_cents"]?.value) || 0,
-      absencePenaltyCents: Number(results["absence_penalty_cents"]?.value) || 0,
+      overtimeRate150: opConfig?.ot_rate_normal ?? (Number(results["ot_rate_normal"]?.value) || 1.5),
+      overtimeRate200: opConfig?.ot_rate_holiday ?? (Number(results["ot_rate_holiday"]?.value) || 2.0),
+      latePenaltyCents: opConfig?.late_penalty_cents ?? (Number(results["late_penalty_cents"]?.value) || 0),
+      absencePenaltyCents: opConfig?.absence_penalty_cents ?? (Number(results["absence_penalty_cents"]?.value) || 0),
       enableTaxes,
       enableSocialTaxes: enableTaxes,
       onaEnabled,
       ofatmaEnabled,
-      onaEmployeeRate: Number(results["cnss_ona_employee_rate"]?.value) ?? 0.06,
-      onaEmployerRate: Number(results["cnss_ona_employer_rate"]?.value) ?? 0.06,
-      ofatmaEmployeeRate: Number(results["ofatma_cns_employee_rate"]?.value) ?? 0.02,
-      ofatmaEmployerRate: Number(results["ofatma_cns_employer_rate"]?.value) ?? 0.03,
-      defaultCommissionRate: Number(results["commission_rate"]?.value) ?? 0.05,
+      onaEmployeeRate: Number.isFinite(Number(results["cnss_ona_employee_rate"]?.value)) ? Number(results["cnss_ona_employee_rate"]?.value) : STATUTORY_TAX_RATES.ONA.EMPLOYEE_RATE,
+      onaEmployerRate: Number.isFinite(Number(results["cnss_ona_employer_rate"]?.value)) ? Number(results["cnss_ona_employer_rate"]?.value) : STATUTORY_TAX_RATES.ONA.EMPLOYER_RATE,
+      ofatmaEmployeeRate: Number.isFinite(Number(results["ofatma_cns_employee_rate"]?.value)) ? Number(results["ofatma_cns_employee_rate"]?.value) : STATUTORY_TAX_RATES.OFATMA.EMPLOYEE_RATE,
+      ofatmaEmployerRate: Number.isFinite(Number(results["ofatma_cns_employer_rate"]?.value)) ? Number(results["ofatma_cns_employer_rate"]?.value) : STATUTORY_TAX_RATES.OFATMA.EMPLOYER_RATE_DEFAULT,
+      defaultCommissionRate: Number.isFinite(Number(results["commission_rate"]?.value)) ? Number(results["commission_rate"]?.value) : 0,
       enableSurvivalFloor: enableFloor,
       enable_survival_floor: enableFloor,
       survivalFloorHTG: isNaN(floorHtg) ? SURVIVAL_FLOOR_HTG : floorHtg,
@@ -337,7 +429,7 @@ export class PayrollPolicyResolver {
       case "commission_rate":
       case "defaultCommissionRate":
       case "default_commission_rate":
-        return 0.05;
+        return 0;
 
       case "standard_hours":
       case "standardHoursPerCycle":
@@ -351,7 +443,7 @@ export class PayrollPolicyResolver {
 
       case "enable_survival_floor":
       case "enableSurvivalFloor":
-        return true;
+        return false;
 
       case "ot_rate_normal":
       case "overtimeRate150":

@@ -49,7 +49,7 @@ export const StructuresTab: React.FC<StructuresTabProps> = ({
           onClick={() => {
             onOpenStructureModal({
               employee_id: employees.filter(e => e.business_id === currentBusinessId)[0]?.id || "",
-              base_salary_cents: toCents(15000),
+              base_salary_cents: 0,
               salary_interval: "MONTHLY",
               payment_currency: "HTG",
               social_tax_eligible: true,
@@ -99,7 +99,7 @@ export const StructuresTab: React.FC<StructuresTabProps> = ({
                       {struct ? (
                         <span>{(struct.base_salary_cents / 100).toLocaleString()}</span>
                       ) : (
-                        <span className="text-slate-500 font-light italic">Non configuré ({(emp.baseSalary || 15000).toLocaleString()} fallback)</span>
+                        <span className="text-slate-500 font-light italic">Non configuré</span>
                       )}
                     </td>
                     <td className="py-3 px-4 text-center font-semibold text-slate-350 font-mono">
@@ -131,8 +131,8 @@ export const StructuresTab: React.FC<StructuresTabProps> = ({
                         onClick={() => {
                           onOpenStructureModal(struct || {
                             employee_id: emp.id,
-                            base_salary_cents: struct ? struct.base_salary_cents : toCents(emp.baseSalary || 15000),
-                            salary_interval: struct ? struct.salary_interval : "MONTHLY",
+                            base_salary_cents: emp.baseSalary && emp.baseSalary > 0 ? toCents(emp.baseSalary) : 0,
+                            salary_interval: "MONTHLY",
                             payment_currency: struct ? struct.payment_currency : "HTG",
                             social_tax_eligible: struct ? struct.social_tax_eligible : true,
                             insurance_cents: struct ? struct.insurance_cents : 0,

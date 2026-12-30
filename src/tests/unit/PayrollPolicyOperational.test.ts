@@ -182,6 +182,7 @@ describe("Phase P1-4: Payroll & HR Policy Engine Operationalization Suite", () =
 
       const taxConfig = {
         enable_social_taxes: true,
+        enableSurvivalFloor: true,
         cnssRateEmployee: 0.06,
         cnsRateEmployee: 0.02,
         survivalFloorHTG: 15000,
@@ -197,9 +198,10 @@ describe("Phase P1-4: Payroll & HR Policy Engine Operationalization Suite", () =
 
       // Gross = 16000. Deductions = 8% (1280) + 5000 advance = 6280.
       // Net without floor = 9720 (< 15000).
-      // Since gross (16000) >= floor (15000), survival floor applies and net is raised to 15000.
+      // Since gross (16000) >= floor (15000), survival floor applies after statutory deductions (+280 -> 15000),
+      // and advances (-5000) are deducted after the floor (never absorbed by floor -> 10000).
       expect(result.survivalFloorApplied).toBe(true);
-      expect(result.finalPayout).toBe(15000);
+      expect(result.finalPayout).toBe(10000);
     });
 
     it("Custom overtime rates normal & holiday are respected in calculation", () => {

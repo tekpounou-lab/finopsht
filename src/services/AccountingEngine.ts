@@ -501,27 +501,34 @@ export const createPayrollReversalJournalEntry = (
     };
   });
 
-  // 5. Construct balanced reversal JournalEntry lines
-  let totalDebitCents = 0;
-  let totalCreditCents = 0;
-
-  const reversalLines = reversalTransactions.map((tx) => {
+  // 5. Construct balanced double-entry reversal JournalEntry lines (both Debit AND Credit sides)
+  const reversalLines = reversalTransactions.flatMap((tx) => {
     const dAcc = tx.debit_account || "2100_PAYROLL_CLEARING";
     const cAcc = tx.credit_account || "5100_PAYROLL_EXPENSE";
     const cents = tx.amount_cents || 0;
 
-    totalDebitCents += cents;
-    totalCreditCents += cents;
-
-    return {
-      accountId: dAcc,
-      accountCode: dAcc.split("_")[0],
-      accountName: dAcc,
-      debitCents: cents,
-      creditCents: 0,
-      description: `[CONTRE-PASSATION] ${tx.description}`,
-    };
+    return [
+      {
+        accountId: dAcc,
+        accountCode: dAcc.split("_")[0],
+        accountName: dAcc,
+        debitCents: cents,
+        creditCents: 0,
+        description: `[CONTRE-PASSATION DEBIT] ${tx.description}`,
+      },
+      {
+        accountId: cAcc,
+        accountCode: cAcc.split("_")[0],
+        accountName: cAcc,
+        debitCents: 0,
+        creditCents: cents,
+        description: `[CONTRE-PASSATION CREDIT] ${tx.description}`,
+      },
+    ];
   });
+
+  const totalDebitCents = reversalLines.reduce((sum, l) => sum + (l.debitCents || 0), 0);
+  const totalCreditCents = reversalLines.reduce((sum, l) => sum + (l.creditCents || 0), 0);
 
   const reversalJournalEntry: JournalEntry = {
     id: `je_rev_pay_${cycle.id}_${Date.now()}`,

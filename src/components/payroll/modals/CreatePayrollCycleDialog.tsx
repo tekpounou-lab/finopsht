@@ -4,6 +4,11 @@ import { toast } from "sonner";
 import { PayrollCycle } from "../../../types";
 import { formatPayrollCycleName } from "../../../utils/dateUtils";
 import { PayrollRepository } from "../../../repositories/PayrollRepository";
+import { auth } from "../../../lib/firebase";
+import {
+  periodsOverlapInclusive,
+  isCycleActiveForOverlap,
+} from "../../../domains/payroll/services/PayrollGovernanceEngine";
 
 export interface CreatePayrollCycleDialogProps {
   isOpen: boolean;
@@ -111,7 +116,7 @@ export const CreatePayrollCycleDialog: React.FC<CreatePayrollCycleDialogProps> =
       return;
     }
 
-    // 4. Validation: Deduplication against existing cycles
+    // 4. Validation: Deduplication + inclusive period overlap detection (P0-A3)
     if (existingCycles && existingCycles.length > 0) {
       const duplicate = existingCycles.some(
         (c) => (c.cycleName || c.label || "").trim().toLowerCase() === finalName.toLowerCase()
@@ -122,8 +127,23 @@ export const CreatePayrollCycleDialog: React.FC<CreatePayrollCycleDialogProps> =
         toast.error(msg);
         return;
       }
+
+      const overlapping = existingCycles.find(
+        (c) =>
+          isCycleActiveForOverlap(c) &&
+          c.startDate &&
+          c.endDate &&
+          periodsOverlapInclusive(startDate, endDate, c.startDate, c.endDate)
+      );
+      if (overlapping) {
+        const msg = `Chevauchement de période détecté avec le cycle actif "${overlapping.cycleName || overlapping.label || overlapping.id}" (${overlapping.startDate} → ${overlapping.endDate}).`;
+        setError(msg);
+        toast.error(msg);
+        return;
+      }
     }
 
+    const authenticatedUid = auth?.currentUser?.uid;
     const payload: PayrollCycle = {
       id: "cyc_" + Date.now().toString(36) + Math.random().toString(36).substring(2, 6),
       business_id: current_business_id,
@@ -132,6 +152,7 @@ export const CreatePayrollCycleDialog: React.FC<CreatePayrollCycleDialogProps> =
       startDate,
       endDate,
       status: "DRAFT",
+      ...(authenticatedUid ? { createdBy: authenticatedUid, generated_by: authenticatedUid } : {}),
       created_at: new Date().toISOString(),
     };
 

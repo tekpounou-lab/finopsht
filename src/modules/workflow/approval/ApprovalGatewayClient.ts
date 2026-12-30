@@ -1,6 +1,7 @@
 import { auth } from "../../../lib/firebase";
 import { ApprovalRepository } from "./ApprovalRepository";
 import { ApprovalInstance, ApprovalStatus } from "./types";
+import { PayrollInputSnapshotRepository } from "../../../repositories/PayrollInputSnapshotRepository";
 
 export class ApprovalGatewayClient {
   private static async getAuthToken(): Promise<string> {
@@ -13,12 +14,20 @@ export class ApprovalGatewayClient {
 
   /**
    * Initiates payroll approval via trusted backend Gateway.
+   * LOT R4-A2 (P0-2): When businessId is provided, captures the server-authoritative
+   * immutable snapshot first via POST /api/payroll/cycles/:cycleId/snapshot.
    */
-  public static async initiatePayrollApproval(cycleId: string): Promise<{
+  public static async initiatePayrollApproval(
+    cycleId: string,
+    businessId?: string
+  ): Promise<{
     instanceId: string;
     status: ApprovalStatus;
     lockId: string;
   }> {
+    if (businessId && businessId.trim()) {
+      await PayrollInputSnapshotRepository.createAuthoritativeSnapshotViaApi(businessId.trim(), cycleId);
+    }
     const token = await this.getAuthToken();
     const response = await fetch("/api/approvals/payroll/initiate", {
       method: "POST",
@@ -26,7 +35,7 @@ export class ApprovalGatewayClient {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`
       },
-      body: JSON.stringify({ cycleId })
+      body: JSON.stringify({ cycleId, ...(businessId ? { businessId } : {}) })
     });
 
     const data = await response.json();

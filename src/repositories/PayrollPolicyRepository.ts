@@ -7,7 +7,12 @@ import {
   writeBatch,
   serverTimestamp,
 } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import { db, auth } from "../lib/firebase";
+import { safeFetchJson } from "../utils/safeFetch";
+import {
+  validateDecimalTaxRate,
+  validateCanonicalDateOnly
+} from "../domains/payroll/services/PayrollGovernanceEngine";
 import {
   PayrollPolicy,
   PayrollPolicySchema,
@@ -196,7 +201,8 @@ export class PayrollPolicyRepository {
   }
 
   /**
-   * Creates a new versioned PayrollPolicy document and updates active status atomically.
+   * @deprecated P1-B3: Direct Client SDK writes to payrollPolicies/tax_config are blocked by firestore.rules.
+   * Use `saveTaxPolicyViaApi()` (PUT /api/payroll/tax-policy) in all browser/production flows.
    */
   public static async saveAndActivatePolicy(
     businessId: string,
@@ -204,6 +210,11 @@ export class PayrollPolicyRepository {
     actor: { id: string; email?: string; role?: string },
     options?: { baseVersion?: number }
   ): Promise<PayrollPolicy> {
+    if (typeof window !== "undefined") {
+      throw new Error(
+        "CLIENT_SDK_WRITE_DISABLED: saveAndActivatePolicy est désactivé côté client. Utilisez saveTaxPolicyViaApi() (PUT /api/payroll/tax-policy)."
+      );
+    }
     if (!businessId || !businessId.trim() || businessId === "BIZ_MAIN") {
       throw new Error("TENANT_UNRESOLVED: businessId is required to persist payroll policy. Substitution with BIZ_MAIN is forbidden.");
     }
@@ -411,5 +422,78 @@ export class PayrollPolicyRepository {
     }
 
     return newPolicy;
+  }
+
+  /**
+   * P0-A1 / P1-B2: Canonical server-side tax policy update routed exclusively via PUT /api/payroll/tax-policy (Admin SDK).
+   * Uses safeFetchJson (Bearer + CSRF + FTDS + credentials: include), explicit x-idempotency-key,
+   * backend-aligned fields (masterEnabled/onaEnabled/ofatmaEnabled), and extracts data.currentPolicy.
+   */
+  public static async saveTaxPolicyViaApi(params: {
+    businessId: string;
+    effectiveFrom: string;
+    masterEnabled?: boolean;
+    onaEnabled?: boolean;
+    ofatmaEnabled?: boolean;
+    enableSocialTaxes?: boolean;
+    onaEmployeeRate: number;
+    onaEmployerRate: number;
+    ofatmaEmployeeRate: number;
+    ofatmaEmployerRate: number;
+    reason?: string;
+    idempotencyKey?: string;
+  }): Promise<any> {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new Error("Authentification requise pour modifier la politique fiscale de paie.");
+    }
+    const effectiveFrom = validateCanonicalDateOnly(params.effectiveFrom, "effectiveFrom");
+    const onaEmployeeRate = validateDecimalTaxRate(params.onaEmployeeRate, "onaEmployeeRate");
+    const onaEmployerRate = validateDecimalTaxRate(params.onaEmployerRate, "onaEmployerRate");
+    const ofatmaEmployeeRate = validateDecimalTaxRate(params.ofatmaEmployeeRate, "ofatmaEmployeeRate");
+    const ofatmaEmployerRate = validateDecimalTaxRate(params.ofatmaEmployerRate, "ofatmaEmployerRate");
+
+    const masterEnabled =
+      params.masterEnabled !== undefined
+        ? Boolean(params.masterEnabled)
+        : params.enableSocialTaxes !== undefined
+          ? Boolean(params.enableSocialTaxes)
+          : true;
+    const onaEnabled = params.onaEnabled !== undefined ? Boolean(params.onaEnabled) : masterEnabled;
+    const ofatmaEnabled = params.ofatmaEnabled !== undefined ? Boolean(params.ofatmaEnabled) : masterEnabled;
+
+    const idempotencyKey =
+      params.idempotencyKey && params.idempotencyKey.trim().length >= 8
+        ? params.idempotencyKey.trim()
+        : `tax_pol_${params.businessId}_${effectiveFrom}_${masterEnabled ? 1 : 0}_${onaEnabled ? 1 : 0}_${ofatmaEnabled ? 1 : 0}_${Math.round(onaEmployeeRate * 10000)}_${Math.round(onaEmployerRate * 10000)}_${Math.round(ofatmaEmployeeRate * 10000)}_${Math.round(ofatmaEmployerRate * 10000)}`;
+
+    const data = await safeFetchJson<{
+      success?: boolean;
+      currentPolicy?: any;
+      history?: any[];
+    }>("/api/payroll/tax-policy", {
+      method: "PUT",
+      credentials: "include",
+      headers: {
+        "x-idempotency-key": idempotencyKey,
+      },
+      body: JSON.stringify({
+        businessId: params.businessId,
+        effectiveFrom,
+        masterEnabled,
+        onaEnabled,
+        ofatmaEnabled,
+        onaEmployeeRate,
+        onaEmployerRate,
+        ofatmaEmployeeRate,
+        ofatmaEmployerRate,
+        ...(params.reason ? { reason: params.reason } : {}),
+      }),
+    });
+
+    if (!data?.currentPolicy) {
+      throw new Error("Réponse serveur invalide : currentPolicy manquant.");
+    }
+    return data.currentPolicy;
   }
 }

@@ -6,6 +6,11 @@ import { FinancialTransactionContext } from "../../accounting/security/Financial
 import { AccountingEngine } from "../../../services/AccountingEngine";
 import { EmployeeReceivableService } from "../../../services/payroll/EmployeeReceivableService";
 import { PayrollCycle, PayrollRecord, LedgerTransaction, EmployeeReceivable } from "../../../types";
+import {
+  authorizePayrollAction,
+  enumeratePeriodDays,
+  buildPayrollPeriodDayLockId,
+} from "./PayrollGovernanceEngine";
 import { ServerAttendanceService } from "../../attendance/ServerAttendanceService";
 import { FirestoreReadTelemetry } from "../../../services/observability/FirestoreReadTelemetry";
 import { isQuotaExceededError } from "../../../utils/resilientFirestore";
@@ -90,6 +95,27 @@ export class PayrollReversalAdminService {
       claimedBusinessId: body.business_id ?? body.businessId
     });
 
+    const emergencyOverrideReason =
+      typeof body.emergencyOverrideReason === "string" ? body.emergencyOverrideReason.trim() : "";
+
+    // P0-A3: Enforce PAYROLL_RBAC_MATRIX (blocks SUPER_ADMIN ordinary reversal without explicit emergencyOverrideReason >= 15 chars)
+    if (preAuth.uid !== "SYSTEM") {
+      authorizePayrollAction({
+        actor: {
+          uid: preAuth.uid,
+          role: preAuth.role,
+          business_id: preAuth.businessId,
+          isSuperAdmin: preAuth.isSuperAdmin,
+        } as any,
+        action: "REVERSE",
+        targetBusinessId: preAuth.businessId,
+        cycleInitiatorIds: ["__PRE_AUTH_PLACEHOLDER__"],
+        payloadRole: body.role,
+        payloadBusinessId: body.business_id ?? body.businessId,
+        emergencyOverrideReason,
+      });
+    }
+
     const started = Date.now();
     let execRes: any;
     try {
@@ -99,6 +125,7 @@ export class PayrollReversalAdminService {
         cycle: PayrollCycle;
         records: PayrollRecord[];
         ledgerTransactions: LedgerTransaction[];
+        periodDayLocksToRelease: Array<{ lockId: string; ref: any }>;
       },
       Omit<ReversePayrollCycleResult, "replayed">
     >({
@@ -154,105 +181,254 @@ export class PayrollReversalAdminService {
           );
         }
 
-        // Maker-Checker / Segregation of Duties check
-        const initiatorId = String(
-          cycle.generated_by || (cycle as any).createdBy || (cycle as any).sealedBy || ""
-        ).trim();
-        if (
-          auth.uid !== "SYSTEM" &&
-          initiatorId &&
-          initiatorId === auth.uid &&
-          ["SENIOR_TELLER", "HEAD_TELLER", "MANAGER", "ACCOUNTANT"].includes(auth.role)
-        ) {
-          throw new FinopsException(
-            "SEGREGATION_OF_DUTIES_VIOLATION",
-            `[SegregationOfDutiesViolation] L'utilisateur '${auth.uid}' (${auth.role}) ayant initié le cycle ${cycle.id} ne peut pas exécuter lui-même la contre-passation (Règle Maker-Checker).`
-          );
+        // P0-C: Strict Maker-Checker / Segregation of Duties check for ALL roles (no implicit OWNER/ADMIN exemption)
+        const initiatorIds = Array.from(
+          new Set(
+            [
+              (cycle as any).createdBy,
+              cycle.generated_by,
+              (cycle as any).calculatedBy,
+              (cycle as any).sealedByUid,
+              (cycle as any).sealedBy,
+              (cycle as any).sealed_by
+            ]
+              .map((v) => (typeof v === "string" ? v.trim() : ""))
+              .filter(Boolean)
+          )
+        );
+        const emergencyOverrideReason =
+          typeof body.emergencyOverrideReason === "string" ? body.emergencyOverrideReason.trim() : "";
+        const isAuditedSuperAdminEmergency =
+          Boolean(auth.isSuperAdmin) && emergencyOverrideReason.length >= 15;
+
+        if (auth.uid !== "SYSTEM") {
+          if (initiatorIds.length === 0 && !isAuditedSuperAdminEmergency) {
+            throw new FinopsException(
+              "MISSING_CYCLE_INITIATOR",
+              `Contre-passation refusée (fail-closed) : le cycle de paie ${cycle.id} ne possède aucune identité d'initiateur fiable.`
+            );
+          }
+          if (initiatorIds.includes(auth.uid) && !isAuditedSuperAdminEmergency) {
+            throw new FinopsException(
+              "SEGREGATION_OF_DUTIES_VIOLATION",
+              `[SegregationOfDutiesViolation] L'utilisateur '${auth.uid}' (${auth.role}) ayant initié, calculé ou scellé le cycle ${cycle.id} ne peut pas exécuter lui-même la contre-passation (Règle Maker-Checker).`
+            );
+          }
         }
 
-        // Read payroll_records & ledger_transactions for this cycle inside the same transaction (before any writes)
+        // Read payroll_records & ledger_transactions for this cycle inside the same transaction (before any writes).
+        // P0-C: Always read from authoritative server Firestore; never accept client-supplied body.records or body.ledgerTransactions.
         const MAX_REVERSAL_SCAN = 500;
         let records: PayrollRecord[] = [];
         try {
           const recCol = params.adminDb.collection("payroll_records");
-          if (typeof recCol.where === "function") {
-            let recQuery: any = recCol.where("payroll_cycle_id", "==", cycleId);
-            if (typeof recQuery.limit === "function") recQuery = recQuery.limit(MAX_REVERSAL_SCAN + 1);
-            const recSnap = await transaction.get(recQuery);
-            if (recSnap && Array.isArray(recSnap.docs)) {
-              if (recSnap.docs.length > MAX_REVERSAL_SCAN) {
-                throw new FinopsException(
-                  "PAYROLL_REVERSAL_TRUNCATED",
-                  `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} bulletins détectés pour ce cycle, complétude non démontrable.`
-                );
-              }
-              records = recSnap.docs.map((d: any) => ({ id: d.id, ...d.data() } as PayrollRecord));
-            }
-          }
-        } catch (recErr: any) {
-          if (recErr instanceof FinopsException) throw recErr;
-          const errCode = String(recErr?.code || "").toLowerCase();
-          if (isQuotaExceededError(recErr) || Boolean(errCode)) {
+          if (!recCol || typeof recCol.where !== "function") {
             throw new FinopsException(
               "PAYROLL_LOCK_CHECK_FAILED",
-              `Contre-passation de paie refusée (fail-closed) lors de la lecture des bulletins: ${recErr?.message || "Erreur Firestore"}`
+              "Contre-passation de paie refusée (fail-closed) : impossible d'interroger la collection serveur payroll_records."
             );
           }
-          // Query not supported in minimal test mocks without .code; fall back to validated body.records below
-        }
-
-        if (records.length === 0 && Array.isArray(body.records)) {
-          records = body.records.filter(
-            (r: any) => r && (!r.business_id || r.business_id === auth.businessId)
+          let recQuery: any = recCol.where("payroll_cycle_id", "==", cycleId);
+          if (typeof recQuery.limit === "function") recQuery = recQuery.limit(MAX_REVERSAL_SCAN + 1);
+          const recSnap = await transaction.get(recQuery);
+          if (!recSnap || !Array.isArray(recSnap.docs)) {
+            throw new FinopsException(
+              "PAYROLL_LOCK_CHECK_FAILED",
+              "Contre-passation de paie refusée (fail-closed) : réponse serveur invalide lors de la lecture des bulletins."
+            );
+          }
+          if (recSnap.docs.length > MAX_REVERSAL_SCAN) {
+            throw new FinopsException(
+              "PAYROLL_REVERSAL_TRUNCATED",
+              `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} bulletins détectés pour ce cycle, complétude non démontrable.`
+            );
+          }
+          records = recSnap.docs.map((d: any) => ({ id: d.id, ...d.data() } as PayrollRecord));
+        } catch (recErr: any) {
+          if (recErr instanceof FinopsException) throw recErr;
+          throw new FinopsException(
+            "PAYROLL_LOCK_CHECK_FAILED",
+            `Contre-passation de paie refusée (fail-closed) lors de la lecture des bulletins: ${recErr?.message || "Erreur Firestore"}`
           );
         }
 
+        for (const rec of records) {
+          const recBiz = String(rec.business_id || (rec as any).businessId || "").trim();
+          if (!recBiz || recBiz !== auth.businessId) {
+            throw new FinopsException("FORBIDDEN_TENANT_ACCESS", "Bulletin d'un autre tenant détecté lors de la contre-passation.");
+          }
+        }
+
+        // LOT R4-B7 (P1-9): Strictly query GL entries for THIS tenant & cycle only (never scan all tenant GLs)
         let ledgerTransactions: LedgerTransaction[] = [];
         try {
           const txCol = params.adminDb.collection("ledger_transactions");
-          if (typeof txCol.where === "function") {
-            let txQuery: any = txCol.where("business_id", "==", auth.businessId);
-            if (typeof txQuery.limit === "function") txQuery = txQuery.limit(MAX_REVERSAL_SCAN + 1);
-            const txSnap = await transaction.get(txQuery);
-            if (txSnap && Array.isArray(txSnap.docs)) {
-              if (txSnap.docs.length > MAX_REVERSAL_SCAN) {
-                throw new FinopsException(
-                  "PAYROLL_REVERSAL_TRUNCATED",
-                  `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} écritures GL détectées, complétude comptable non démontrable.`
-                );
-              }
-              ledgerTransactions = txSnap.docs
-                .map((d: any) => ({ id: d.id, ...d.data() } as LedgerTransaction))
-                .filter(
-                  (t: any) =>
-                    t.payrollCycleId === cycleId ||
-                    t.payroll_cycle_id === cycleId ||
-                    t.metadata?.cycleId === cycleId
-                );
-            }
-          }
-        } catch (txErr: any) {
-          if (txErr instanceof FinopsException) throw txErr;
-          const errCode = String(txErr?.code || "").toLowerCase();
-          if (isQuotaExceededError(txErr) || Boolean(errCode)) {
+          if (!txCol || typeof txCol.where !== "function") {
             throw new FinopsException(
               "PAYROLL_LOCK_CHECK_FAILED",
-              `Contre-passation de paie refusée (fail-closed) lors de la lecture GL: ${txErr?.message || "Erreur Firestore"}`
+              "Contre-passation de paie refusée (fail-closed) : impossible d'interroger la collection serveur ledger_transactions."
             );
           }
-          // Query not supported in minimal test mocks without .code; fall back to body.ledgerTransactions if provided
-        }
+          const byId = new Map<string, LedgerTransaction>();
 
-        if (ledgerTransactions.length === 0 && Array.isArray(body.ledgerTransactions)) {
-          ledgerTransactions = body.ledgerTransactions.filter(
-            (t: any) => t && (!t.business_id || t.business_id === auth.businessId)
+          // 1) Deterministic payroll GL document IDs emitted by PayrollJournalBuilder (`tx_pay_${cycleId}_*`)
+          // LOT R4-D (P1-3A): Exact 10 suffixes aligned 1:1 with PayrollJournalBuilder.ts
+          const deterministicGlSuffixes = [
+            "net",
+            "ona",
+            "ofatma",
+            "other_taxes",
+            "adv",
+            "manual_deductions",
+            "ona_employer",
+            "ofatma_employer",
+            "other_employer_taxes",
+            "floor_subsidy",
+          ];
+          if (typeof txCol.doc === "function") {
+            for (const suffix of deterministicGlSuffixes) {
+              const docId = `tx_pay_${cycleId}_${suffix}`;
+              const snap = await transaction.get(txCol.doc(docId));
+              if (snap?.exists) {
+                const data = { id: snap.id, ...(snap.data() || {}) } as any;
+                const txBiz = String(data.business_id || data.businessId || "").trim();
+                if (!txBiz || txBiz !== auth.businessId) {
+                  throw new FinopsException(
+                    "FORBIDDEN_TENANT_ACCESS",
+                    `Écriture GL ${docId} hors périmètre tenant détectée lors de la contre-passation.`
+                  );
+                }
+                byId.set(data.id, data as LedgerTransaction);
+              }
+            }
+          }
+
+          // 2) Scoped query by business_id + payroll_cycle_id (catches any non-standard cycle GL entries without scanning unrelated cycles)
+          let cycleTxQuery: any = txCol
+            .where("business_id", "==", auth.businessId)
+            .where("payroll_cycle_id", "==", cycleId);
+          if (typeof cycleTxQuery.limit === "function") cycleTxQuery = cycleTxQuery.limit(MAX_REVERSAL_SCAN + 1);
+          const cycleTxSnap = await transaction.get(cycleTxQuery);
+          if (cycleTxSnap && Array.isArray(cycleTxSnap.docs)) {
+            if (cycleTxSnap.docs.length > MAX_REVERSAL_SCAN) {
+              throw new FinopsException(
+                "PAYROLL_REVERSAL_TRUNCATED",
+                `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} écritures GL détectées pour le cycle ${cycleId}.`
+              );
+            }
+            for (const d of cycleTxSnap.docs) {
+              const data = { id: d.id, ...(d.data() || {}) } as any;
+              const txBiz = String(data.business_id || data.businessId || "").trim();
+              if (!txBiz || txBiz !== auth.businessId) {
+                throw new FinopsException("FORBIDDEN_TENANT_ACCESS", `Écriture GL ${data.id} hors tenant.`);
+              }
+              byId.set(data.id, data as LedgerTransaction);
+            }
+          }
+
+          // 3) Scoped metadata.cycleId query for legacy GL docs lacking top-level payroll_cycle_id
+          let metaTxQuery: any = txCol
+            .where("business_id", "==", auth.businessId)
+            .where("metadata.cycleId", "==", cycleId);
+          if (typeof metaTxQuery.limit === "function") metaTxQuery = metaTxQuery.limit(MAX_REVERSAL_SCAN + 1);
+          const metaTxSnap = await transaction.get(metaTxQuery);
+          if (metaTxSnap && Array.isArray(metaTxSnap.docs)) {
+            if (metaTxSnap.docs.length > MAX_REVERSAL_SCAN) {
+              throw new FinopsException(
+                "PAYROLL_REVERSAL_TRUNCATED",
+                `Contre-passation refusée (fail-closed): plus de ${MAX_REVERSAL_SCAN} écritures GL metadata détectées pour le cycle ${cycleId}.`
+              );
+            }
+            for (const d of metaTxSnap.docs) {
+              const data = { id: d.id, ...(d.data() || {}) } as any;
+              const txBiz = String(data.business_id || data.businessId || "").trim();
+              if (!txBiz || txBiz !== auth.businessId) {
+                throw new FinopsException("FORBIDDEN_TENANT_ACCESS", `Écriture GL ${data.id} hors tenant.`);
+              }
+              byId.set(data.id, data as LedgerTransaction);
+            }
+          }
+
+          ledgerTransactions = Array.from(byId.values()).filter(
+            (t: any) =>
+              t.payrollCycleId === cycleId ||
+              t.payroll_cycle_id === cycleId ||
+              t.metadata?.cycleId === cycleId ||
+              String(t.id || "").startsWith(`tx_pay_${cycleId}_`)
+          );
+        } catch (txErr: any) {
+          if (txErr instanceof FinopsException) throw txErr;
+          throw new FinopsException(
+            "PAYROLL_LOCK_CHECK_FAILED",
+            `Contre-passation de paie refusée (fail-closed) lors de la lecture GL: ${txErr?.message || "Erreur Firestore"}`
           );
         }
 
-        return { cycleRef, cycle, records, ledgerTransactions };
+        // LOT R2-A3: Read active per-day period locks BEFORE any write so reversal releases them atomically
+        const periodDayLocksToRelease: Array<{ lockId: string; ref: any }> = [];
+        if (cycle.startDate && cycle.endDate) {
+          const cycleCurrency = String((cycle as any).currency || "HTG").trim().toUpperCase();
+          try {
+            const days = enumeratePeriodDays(cycle.startDate, cycle.endDate);
+            for (const day of days) {
+              const lockId = buildPayrollPeriodDayLockId(auth.businessId, cycleCurrency, day);
+              const lockRef = params.adminDb.collection("ledger_reference_locks").doc(lockId);
+              const lockSnap = await transaction.get(lockRef);
+              if (lockSnap?.exists) {
+                const lockData = lockSnap.data() || {};
+                if (lockData.status === "ACTIVE" && lockData.cycleId === cycle.id) {
+                  periodDayLocksToRelease.push({ lockId, ref: lockRef });
+                }
+              }
+            }
+          } catch {
+            // Legacy cycles with non-canonical dates have no canonical period day locks
+          }
+        }
+
+        // LOT R4-B7 / R4-D (P1-3B): Strict pre-write Firestore 500-write transaction capacity guard (plafond sûr: 480)
+        // Accurately detect disbursed/settled SEALED cycles (aligned with AccountingEngine.createPayrollReversalJournalEntry)
+        // so Case B `SETTLEMENT_PRESERVED_PENDING_RECOVERY` counts `records.length` employee_receivables writes,
+        // without treating an undisbursed SEALED cycle as disbursed or double-counting any write.
+        const MAX_FIRESTORE_ATOMIC_REVERSAL_WRITES = 480;
+        const hasSettlementGlTx = ledgerTransactions.some(
+          (tx: any) =>
+            !tx.isReversal &&
+            !tx.is_reversal &&
+            tx.type !== "REVERSAL" &&
+            (tx.metadata?.component === "SALARY_SETTLEMENT" ||
+              tx.category === "SETTLEMENT" ||
+              tx.credit_account === "1010_BANK" ||
+              tx.credit_account === "1000_CASH" ||
+              tx.debit_account === "1010_BANK" ||
+              tx.debit_account === "1000_CASH" ||
+              tx.debitAccount === "1010_BANK" ||
+              tx.creditAccount === "1010_BANK")
+        );
+        const isDisbursedOrSettled = Boolean(
+          hasSettlementGlTx ||
+            String((cycle as any).paymentStatus || "").trim().toUpperCase() === "PAID" ||
+            String((cycle as any).settlementStatus || "").trim().toUpperCase() === "SETTLEMENT_PRESERVED_PENDING_RECOVERY" ||
+            String((cycle as any).disbursementStatus || "").trim().toUpperCase() === "DISBURSED"
+        );
+        const estimatedTotalWrites =
+          2 +
+          records.length +
+          ledgerTransactions.length +
+          (isDisbursedOrSettled ? records.length : 0) +
+          periodDayLocksToRelease.length +
+          2;
+        if (estimatedTotalWrites > MAX_FIRESTORE_ATOMIC_REVERSAL_WRITES) {
+          throw new FinopsException(
+            "PAYROLL_REVERSAL_TX_LIMIT_EXCEEDED",
+            `La contre-passation atomique nécessite ${estimatedTotalWrites} écritures Firestore (plafond sûr: ${MAX_FIRESTORE_ATOMIC_REVERSAL_WRITES}, limite Firestore: 500).`
+          );
+        }
+
+        return { cycleRef, cycle, records, ledgerTransactions, periodDayLocksToRelease };
       },
       validateAndWrite: ({ transaction, auth, reads, serverIsoDate }) => {
-        const { cycleRef, cycle, records, ledgerTransactions } = reads;
+        const { cycleRef, cycle, records, ledgerTransactions, periodDayLocksToRelease } = reads;
         const actorName = (params.actor as any)?.name || params.actor?.email || auth.uid;
         const suffix = crypto.randomBytes(4).toString("hex");
         const reversalCycleId = `cyc_rev_${cycle.id.replace(/^cyc_/, "")}_${suffix}`;
@@ -277,7 +453,8 @@ export class PayrollReversalAdminService {
           isReversed: false,
           created_at: serverIsoDate,
           updated_at: serverIsoDate,
-          generated_by: actorName,
+          createdBy: auth.uid,
+          generated_by: auth.uid,
           recordsCount: records.length
         } as any);
 
@@ -350,7 +527,8 @@ export class PayrollReversalAdminService {
             ofatmaEmployer: -ofatmaEmprAmt,
             cns_employer_cents: -ofatmaEmprC,
             employer_tax_cents: -(onaEmprC + ofatmaEmprC),
-            employer_deductions_cents: -(onaEmprC + ofatmaEmprC),
+            employer_deductions_cents: -Math.round(emprContribTot * 100),
+            employer_contributions_cents: -Math.round(emprContribTot * 100),
             employeeContributionsTotal: -empContribTot,
             employerContributionsTotal: -emprContribTot,
             employerPayrollCostTotal: -emprCostTot,
@@ -437,6 +615,7 @@ export class PayrollReversalAdminService {
             reversalCycleId,
             reversedAt: serverIsoDate,
             reversedBy: actorName,
+            reversedByUid: auth.uid,
             reversalReason: reason,
             updated_at: serverIsoDate
           },
@@ -466,6 +645,22 @@ export class PayrollReversalAdminService {
         for (const prop of recoveryProposals) {
           const propRef = params.adminDb.collection("employee_receivables").doc(prop.id);
           transaction.set(propRef, stripUndefined({ ...prop, updatedAt: serverIsoDate }), { merge: true });
+        }
+
+        // LOT R2-A3: Atomically release per-day period locks ONLY inside the committed reversal transaction
+        for (const lock of periodDayLocksToRelease) {
+          transaction.set(
+            lock.ref,
+            {
+              status: "RELEASED",
+              releasedBy: auth.uid,
+              releasedAt: serverIsoDate,
+              releaseReason: reason,
+              reversalCycleId,
+              updatedAt: serverIsoDate,
+            },
+            { merge: true }
+          );
         }
 
         return {

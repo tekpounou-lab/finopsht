@@ -187,13 +187,12 @@ export class EmployeeReceivableService {
       );
     }
 
-    // Segregation of Duties / Maker-Checker
+    // Segregation of Duties / Maker-Checker (no implicit SUPER_ADMIN self-approval bypass — PAYROLL-02C-R)
     const normalizedApproverRole = approver.role ? approver.role.trim().toUpperCase() : "";
     if (
       approver.id !== "SYSTEM" &&
       proposal.createdById &&
-      approver.id === proposal.createdById &&
-      normalizedApproverRole !== "SUPER_ADMIN"
+      approver.id === proposal.createdById
     ) {
       throw new FinopsException(
         "SEGREGATION_OF_DUTIES_VIOLATION",
@@ -386,7 +385,12 @@ export class EmployeeReceivableService {
 
     const now = new Date().toISOString();
     const txDate = repaymentDate || now.split("T")[0];
-    const repaymentId = `repay_${receivable.id}_${Date.now().toString(36)}`;
+    // LOT R4-B9A: Collision-free repayment ID (deterministic from operationNonce when provided,
+    // or high-entropy suffix so concurrent/same-millisecond repayments NEVER collide).
+    const opNonce = typeof (params as any).operationNonce === "string" && (params as any).operationNonce.trim()
+      ? (params as any).operationNonce.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16)
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const repaymentId = `repay_${receivable.id}_${opNonce}`;
 
     const repayment: EmployeeReceivableRepayment = {
       id: repaymentId,

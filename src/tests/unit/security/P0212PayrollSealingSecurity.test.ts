@@ -2,6 +2,11 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import { PayrollSealingAdminService, MAX_ATOMIC_PAYROLL_SEAL_RECORDS } from "../../../domains/payroll/services/PayrollSealingAdminService";
+import {
+  AUTHORITATIVE_SNAPSHOT_COLLECTION,
+  buildAuthoritativeSnapshotId,
+  computeAuthoritativeSnapshotHash,
+} from "../../../domains/payroll/services/PayrollSnapshotAdminService";
 import { PayrollRepository } from "../../../repositories/PayrollRepository";
 import { PayrollService } from "../../../services/payroll/PayrollService";
 
@@ -16,17 +21,46 @@ function createInMemoryAdminDb(opts?: {
     path: `${colName}/${docId}`
   });
 
+  const makeQuery = (colName: string, filters: Array<{ field: string; op: string; val: any }> = [], maxDocs?: number) => {
+    const q: any = {
+      __isQuery: true,
+      colName,
+      filters,
+      maxDocs,
+      where: (field: string, op: string, val: any) =>
+        makeQuery(colName, [...filters, { field, op, val }], maxDocs),
+      limit: (n: number) => makeQuery(colName, filters, n),
+      get: async () => {
+        const docs: any[] = [];
+        for (const [k, v] of store.entries()) {
+          if (!k.startsWith(`${colName}/`)) continue;
+          const id = k.slice(colName.length + 1);
+          const match = filters.every((f) => f.op === "==" && v?.[f.field] === f.val);
+          if (match) {
+            docs.push({ id, data: () => ({ ...v }) });
+          }
+        }
+        return { docs: typeof maxDocs === "number" ? docs.slice(0, maxDocs) : docs };
+      }
+    };
+    return q;
+  };
+
   const adminDb: any = {
     store,
     collection: (colName: string) => ({
-      doc: (docId?: string) => makeDocRef(colName, docId || `auto_${store.size + 1}`)
+      doc: (docId?: string) => makeDocRef(colName, docId || `auto_${store.size + 1}`),
+      where: (field: string, op: string, val: any) => makeQuery(colName, [{ field, op, val }])
     }),
     runTransaction: async (fn: (tx: any) => Promise<any>) => {
       const staged: Array<{ path: string; data: Record<string, any>; merge: boolean }> = [];
       const tx = {
-        get: async (ref: any) => {
-          const data = store.get(ref.path);
-          return { exists: !!data, id: ref.id, data: () => (data ? { ...data } : undefined) };
+        get: async (refOrQuery: any) => {
+          if (refOrQuery?.__isQuery) {
+            return refOrQuery.get();
+          }
+          const data = store.get(refOrQuery.path);
+          return { exists: !!data, id: refOrQuery.id, data: () => (data ? { ...data } : undefined) };
         },
         set: (ref: any, data: Record<string, any>, setOpts?: { merge?: boolean }) => {
           if (opts?.failForensicWrite && ref.path.startsWith("forensic_logs/")) {
@@ -65,12 +99,25 @@ const DRAFT_CYCLE = {
   endDate: "2026-12-15",
   generated_by: "uid_creator_other",
   isReversed: false,
-  currency: "HTG"
+  currency: "HTG",
+  policySnapshot: {
+    policyId: "statutory_baseline",
+    version: 1,
+    onaEmployeeRate: 0.06,
+    onaEmployerRate: 0.06,
+    ofatmaEmployeeRate: 0.02,
+    ofatmaEmployerRate: 0.03
+  }
 } as any;
 
 const SAMPLE_RECORDS = [
   {
     id: "rec_p0212_1",
+    payroll_cycle_id: "cyc_p0212_1",
+    cycleId: "cyc_p0212_1",
+    business_id: "biz_p0212",
+    branch_id: "branch_1",
+    department_id: "dept_ops",
     employeeId: "emp_1",
     employeeName: "Marie Claire",
     grossSalary: 12000,
@@ -97,13 +144,24 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
   it("1-5. Valid sealing persists cycle, payslips, payroll_records, balanced GL entries, reference locks, and HMAC V2 audit atomically", async () => {
     const adminDb = createInMemoryAdminDb();
     adminDb.store.set("payroll_cycles/cyc_p0212_1", { ...DRAFT_CYCLE });
+    adminDb.store.set("payroll_records/rec_p0212_1", { ...SAMPLE_RECORDS[0] });
+    const snapId = buildAuthoritativeSnapshotId("biz_p0212", "cyc_p0212_1");
+    adminDb.store.set(`${AUTHORITATIVE_SNAPSHOT_COLLECTION}/${snapId}`, {
+      id: snapId, business_id: "biz_p0212", businessId: "biz_p0212",
+      payroll_cycle_id: "cyc_p0212_1", cycleId: "cyc_p0212_1",
+      startDate: DRAFT_CYCLE.startDate, endDate: DRAFT_CYCLE.endDate, currency: "HTG",
+      recordsCount: 1, recordIds: ["rec_p0212_1"],
+      hashVersion: "v2",
+      integrityHash: computeAuthoritativeSnapshotHash({ businessId: "biz_p0212", cycleId: "cyc_p0212_1", startDate: DRAFT_CYCLE.startDate, endDate: DRAFT_CYCLE.endDate, currency: "HTG", cycle: DRAFT_CYCLE, records: SAMPLE_RECORDS }),
+      authoritative: true, immutable: true, source: "SERVER_ADMIN_SDK", createdBy: "uid_creator_1", createdAt: "2026-06-15T00:00:00.000Z"
+    });
 
     const res = await PayrollSealingAdminService.sealPayrollCycle({
       adminDb,
       actor: { uid: "uid_owner_1", role: "OWNER", business_id: "biz_p0212", isSuperAdmin: false } as any,
       cycleId: "cyc_p0212_1",
       idempotencyKey: "idem_seal_1",
-      body: { businessId: "biz_p0212", branchId: "branch_1", records: SAMPLE_RECORDS }
+      body: { businessId: "biz_p0212", branchId: "branch_1" }
     });
 
     expect(res.replayed).toBe(false);
@@ -118,7 +176,10 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
       expect(adminDb.store.get(`ledger_transactions/${gl.id}`)?.status).toBe("POSTED");
     }
     const locks = (Array.from(adminDb.store.keys()) as string[]).filter((k) => k.startsWith("ledger_reference_locks/"));
-    expect(locks.length).toBe(res.ledgerTransactions.length);
+    const glLocks = locks.filter((k) => !k.startsWith("ledger_reference_locks/payroll_period_"));
+    const periodDayLocks = locks.filter((k) => k.startsWith("ledger_reference_locks/payroll_period_"));
+    expect(glLocks.length).toBe(res.ledgerTransactions.length);
+    expect(periodDayLocks.length).toBe(15);
     const forensic = (Array.from(adminDb.store.keys()) as string[]).filter((k) => k.startsWith("forensic_logs/"));
     expect(forensic.length).toBeGreaterThanOrEqual(1);
   });
@@ -157,19 +218,27 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
     adminDb.store.set("payroll_cycles/cyc_cancelled", { ...DRAFT_CYCLE, id: "cyc_cancelled", status: "CANCELLED" });
     adminDb.store.set("payroll_cycles/cyc_reversed", { ...DRAFT_CYCLE, id: "cyc_reversed", isReversed: true });
     adminDb.store.set("payroll_cycles/cyc_ok", { ...DRAFT_CYCLE, id: "cyc_ok" });
+    adminDb.store.set("payroll_records/rec_neg", {
+      ...SAMPLE_RECORDS[0],
+      id: "rec_neg",
+      payroll_cycle_id: "cyc_ok",
+      cycleId: "cyc_ok",
+      grossSalary: -100,
+      gross_salary_cents: -10000
+    });
 
     const actor: any = { uid: "uid_owner_1", role: "OWNER", business_id: "biz_p0212", isSuperAdmin: false };
 
     await expect(
-      PayrollSealingAdminService.sealPayrollCycle({ adminDb, actor, cycleId: "cyc_sealed", idempotencyKey: "k1", body: { businessId: "biz_p0212", records: SAMPLE_RECORDS } })
+      PayrollSealingAdminService.sealPayrollCycle({ adminDb, actor, cycleId: "cyc_sealed", idempotencyKey: "k1", body: { businessId: "biz_p0212" } })
     ).rejects.toThrow(/CYCLE_ALREADY_SEALED|scellé/i);
 
     await expect(
-      PayrollSealingAdminService.sealPayrollCycle({ adminDb, actor, cycleId: "cyc_cancelled", idempotencyKey: "k2", body: { businessId: "biz_p0212", records: SAMPLE_RECORDS } })
+      PayrollSealingAdminService.sealPayrollCycle({ adminDb, actor, cycleId: "cyc_cancelled", idempotencyKey: "k2", body: { businessId: "biz_p0212" } })
     ).rejects.toThrow(/CYCLE_CANCELLED_OR_REVERSED|annulé/i);
 
     await expect(
-      PayrollSealingAdminService.sealPayrollCycle({ adminDb, actor, cycleId: "cyc_reversed", idempotencyKey: "k3", body: { businessId: "biz_p0212", records: SAMPLE_RECORDS } })
+      PayrollSealingAdminService.sealPayrollCycle({ adminDb, actor, cycleId: "cyc_reversed", idempotencyKey: "k3", body: { businessId: "biz_p0212" } })
     ).rejects.toThrow(/CYCLE_CANCELLED_OR_REVERSED|contrepassé/i);
 
     await expect(
@@ -178,9 +247,18 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
         actor,
         cycleId: "cyc_ok",
         idempotencyKey: "k4",
-        body: { businessId: "biz_p0212", records: [{ ...SAMPLE_RECORDS[0], grossSalary: -100, gross_salary_cents: -10000 }] }
+        body: { businessId: "biz_p0212" }
       })
     ).rejects.toThrow(/INVALID_PAYROLL_AMOUNT|négatif/i);
+
+    adminDb.store.delete("payroll_records/rec_neg");
+    adminDb.store.set("payroll_records/rec_usd", {
+      ...SAMPLE_RECORDS[0],
+      id: "rec_usd",
+      payroll_cycle_id: "cyc_ok",
+      cycleId: "cyc_ok",
+      currency: "USD"
+    });
 
     await expect(
       PayrollSealingAdminService.sealPayrollCycle({
@@ -188,7 +266,7 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
         actor,
         cycleId: "cyc_ok",
         idempotencyKey: "k5",
-        body: { businessId: "biz_p0212", records: [{ ...SAMPLE_RECORDS[0], currency: "USD" }] }
+        body: { businessId: "biz_p0212" }
       })
     ).rejects.toThrow(/CURRENCY_MISMATCH|incompatible/i);
   });
@@ -196,6 +274,17 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
   it("15-18. Idempotent replay, cross-actor key rejection, payload mismatch rejection, and concurrency lock", async () => {
     const adminDb = createInMemoryAdminDb();
     adminDb.store.set("payroll_cycles/cyc_p0212_1", { ...DRAFT_CYCLE });
+    adminDb.store.set("payroll_records/rec_p0212_1", { ...SAMPLE_RECORDS[0] });
+    const snapId = buildAuthoritativeSnapshotId("biz_p0212", "cyc_p0212_1");
+    adminDb.store.set(`${AUTHORITATIVE_SNAPSHOT_COLLECTION}/${snapId}`, {
+      id: snapId, business_id: "biz_p0212", businessId: "biz_p0212",
+      payroll_cycle_id: "cyc_p0212_1", cycleId: "cyc_p0212_1",
+      startDate: DRAFT_CYCLE.startDate, endDate: DRAFT_CYCLE.endDate, currency: "HTG",
+      recordsCount: 1, recordIds: ["rec_p0212_1"],
+      hashVersion: "v2",
+      integrityHash: computeAuthoritativeSnapshotHash({ businessId: "biz_p0212", cycleId: "cyc_p0212_1", startDate: DRAFT_CYCLE.startDate, endDate: DRAFT_CYCLE.endDate, currency: "HTG", cycle: DRAFT_CYCLE, records: SAMPLE_RECORDS }),
+      authoritative: true, immutable: true, source: "SERVER_ADMIN_SDK", createdBy: "uid_creator_1", createdAt: "2026-06-15T00:00:00.000Z"
+    });
     const actor: any = { uid: "uid_owner_1", role: "OWNER", business_id: "biz_p0212", isSuperAdmin: false };
 
     const first = await PayrollSealingAdminService.sealPayrollCycle({
@@ -244,6 +333,7 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
     for (const opts of [{ failForensicWrite: true }, { failPayslipWrite: true }, { failGlWrite: true }]) {
       const adminDb = createInMemoryAdminDb(opts);
       adminDb.store.set("payroll_cycles/cyc_p0212_1", { ...DRAFT_CYCLE });
+      adminDb.store.set("payroll_records/rec_p0212_1", { ...SAMPLE_RECORDS[0] });
 
       await expect(
         PayrollSealingAdminService.sealPayrollCycle({
@@ -278,6 +368,6 @@ describe("P0-2.12 Backend-Owned Atomic Payroll Sealing", () => {
     expect(sealAtomicSection).not.toContain("MessageQueue.persistAndPublishWithBatch");
     expect(sealAtomicSection).not.toMatch(/\b(setDoc|updateDoc|addDoc)\b/);
 
-    expect(MAX_ATOMIC_PAYROLL_SEAL_RECORDS).toBe(200);
+    expect(MAX_ATOMIC_PAYROLL_SEAL_RECORDS).toBe(150);
   });
 });

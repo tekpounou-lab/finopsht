@@ -15,17 +15,46 @@ function createInMemoryAdminDb(opts?: {
     path: `${colName}/${docId}`
   });
 
+  const makeQuery = (colName: string, filters: Array<{ field: string; op: string; val: any }> = [], maxDocs?: number) => {
+    const q: any = {
+      __isQuery: true,
+      colName,
+      filters,
+      maxDocs,
+      where: (field: string, op: string, val: any) =>
+        makeQuery(colName, [...filters, { field, op, val }], maxDocs),
+      limit: (n: number) => makeQuery(colName, filters, n),
+      get: async () => {
+        const docs: any[] = [];
+        for (const [k, v] of store.entries()) {
+          if (!k.startsWith(`${colName}/`)) continue;
+          const id = k.slice(colName.length + 1);
+          const match = filters.every((f) => f.op === "==" && v?.[f.field] === f.val);
+          if (match) {
+            docs.push({ id, data: () => ({ ...v }) });
+          }
+        }
+        return { docs: typeof maxDocs === "number" ? docs.slice(0, maxDocs) : docs };
+      }
+    };
+    return q;
+  };
+
   const adminDb: any = {
     store,
     collection: (colName: string) => ({
-      doc: (docId?: string) => makeDocRef(colName, docId || `auto_${store.size + 1}`)
+      doc: (docId?: string) => makeDocRef(colName, docId || `auto_${store.size + 1}`),
+      where: (field: string, op: string, val: any) => makeQuery(colName, [{ field, op, val }])
     }),
     runTransaction: async (fn: (tx: any) => Promise<any>) => {
       const staged: Array<{ path: string; data: Record<string, any>; merge: boolean }> = [];
       const tx = {
-        get: async (ref: any) => {
-          const data = store.get(ref.path);
-          return { exists: !!data, id: ref.id, data: () => (data ? { ...data } : undefined) };
+        get: async (refOrQuery: any) => {
+          if (refOrQuery?.__isQuery) {
+            return refOrQuery.get();
+          }
+          const data = store.get(refOrQuery.path);
+          return { exists: !!data, id: refOrQuery.id, data: () => (data ? { ...data } : undefined) };
         },
         set: (ref: any, data: Record<string, any>, setOpts?: { merge?: boolean }) => {
           if (opts?.failForensicWrite && ref.path.startsWith("forensic_logs/")) {
@@ -67,6 +96,11 @@ const SEALED_CYCLE = {
 const SAMPLE_RECORDS = [
   {
     id: "rec_1",
+    payroll_cycle_id: "cyc_p0211_1",
+    cycleId: "cyc_p0211_1",
+    business_id: "biz_p0211",
+    branch_id: "branch_1",
+    department_id: "dept_ops",
     employeeId: "emp_1",
     employeeName: "Jean Dupont",
     grossSalary: 10000,
@@ -94,6 +128,7 @@ describe("P0-2.11 Payroll Reversal Backend Migration & Fallback Removal", () => 
   it("1-2. Authorized payroll reversal persists atomically with balanced GL entries & HMAC V2 log", async () => {
     const adminDb = createInMemoryAdminDb();
     adminDb.store.set("payroll_cycles/cyc_p0211_1", { ...SEALED_CYCLE });
+    adminDb.store.set("payroll_records/rec_1", { ...SAMPLE_RECORDS[0] });
 
     const res = await PayrollReversalAdminService.reversePayrollCycle({
       adminDb,
@@ -152,6 +187,7 @@ describe("P0-2.11 Payroll Reversal Backend Migration & Fallback Removal", () => 
   it("5-8. Enforces double-reversal lock, concurrency safety, same-actor idempotent replay, and cross-actor idempotency lock", async () => {
     const adminDb = createInMemoryAdminDb();
     adminDb.store.set("payroll_cycles/cyc_p0211_1", { ...SEALED_CYCLE });
+    adminDb.store.set("payroll_records/rec_1", { ...SAMPLE_RECORDS[0] });
     const actor: any = { uid: "uid_owner", role: "OWNER", business_id: "biz_p0211", isSuperAdmin: false };
 
     // First reversal succeeds
@@ -200,6 +236,7 @@ describe("P0-2.11 Payroll Reversal Backend Migration & Fallback Removal", () => 
   it("9-10. Rolls back all writes atomically on HMAC audit failure or business cycle write failure", async () => {
     const dbAuditFail = createInMemoryAdminDb({ failForensicWrite: true });
     dbAuditFail.store.set("payroll_cycles/cyc_p0211_1", { ...SEALED_CYCLE });
+    dbAuditFail.store.set("payroll_records/rec_1", { ...SAMPLE_RECORDS[0] });
 
     await expect(
       PayrollReversalAdminService.reversePayrollCycle({
@@ -215,6 +252,7 @@ describe("P0-2.11 Payroll Reversal Backend Migration & Fallback Removal", () => 
 
     const dbCycleFail = createInMemoryAdminDb({ failCycleWrite: true });
     dbCycleFail.store.set("payroll_cycles/cyc_p0211_1", { ...SEALED_CYCLE });
+    dbCycleFail.store.set("payroll_records/rec_1", { ...SAMPLE_RECORDS[0] });
 
     await expect(
       PayrollReversalAdminService.reversePayrollCycle({

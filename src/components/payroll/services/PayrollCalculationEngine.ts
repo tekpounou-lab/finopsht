@@ -5,6 +5,8 @@
 
 import { BusinessTaxConfiguration } from "../../../repositories/BusinessAdministrationRepository";
 import { TaxPolicyEngine } from "../../../services/payroll/TaxPolicyEngine";
+import { calculateUnifiedSurvivalFloor } from "../../../domains/payroll/services/PayrollIntegrityEngine";
+import { isDateInEffectiveRange } from "../../../domains/payroll/services/PayrollGovernanceEngine";
 import {
   STATUTORY_TAX_RATES,
   SURVIVAL_FLOOR_HTG,
@@ -174,33 +176,23 @@ export function resolveTaxRatesForDate(
     return getActiveRates();
   }
 
-  // Search through history to find matching effective period with explicit deterministic precedence
+  // Search through history using unified [effectiveFrom, effectiveTo) semantics (effectiveFrom INCLUSIVE, effectiveTo EXCLUSIVE)
   const matches = config.history.filter(record => {
     const fromOnly = toNormalizedDateOnly(record.effectiveFrom);
     const toOnly = record.effectiveTo ? toNormalizedDateOnly(record.effectiveTo) : null;
 
     if (targetDateOnly && fromOnly) {
-      if (targetDateOnly < fromOnly) return false;
-      if (toOnly && targetDateOnly > toOnly) return false;
-      return true;
+      return isDateInEffectiveRange(targetDateOnly, fromOnly, toOnly);
     }
 
     const from = new Date(record.effectiveFrom);
     if (isNaN(from.getTime())) return false;
-    
-    // Must be on or after the starting date
     if (targetDate < from) return false;
 
-    // If effectiveTo is defined, must be on or before it (inclusive of the entire end day)
     if (record.effectiveTo) {
       const to = new Date(record.effectiveTo);
-      if (!isNaN(to.getTime())) {
-        if (record.effectiveTo.length <= 10) {
-          to.setHours(23, 59, 59, 999);
-        }
-        if (targetDate > to) {
-          return false;
-        }
+      if (!isNaN(to.getTime()) && targetDate >= to) {
+        return false;
       }
     }
 
@@ -382,20 +374,23 @@ export function calculateEmployeePayrollItem(
   const grossPay = safeBaseSalary + overtimePayout + safeBonuses + safeCommissions;
   const taxDeductions = calculateTaxDeductions(grossPay, { ...(taxConfig || {}), ...rates }, safeBaseSalary);
 
-  let netPay = grossPay - taxDeductions.totalDeductions - safeAdvances;
-  let survivalFloorApplied = false;
-
   const resolvedFloor = rates.survivalFloorHTG;
+  const floorResult = calculateUnifiedSurvivalFloor({
+    grossCents: Math.round(grossPay * 100),
+    netAfterStatutoryCents: Math.round((grossPay - taxDeductions.totalDeductions) * 100),
+    advancesCents: Math.round(safeAdvances * 100),
+    voluntaryDeductionsCents: 0,
+    currency: (taxConfig as any)?.currency || "HTG",
+    payRegime: (item as any).payRegime || "FIXED",
+    hasValidContract: safeBaseSalary > 0 || safeCommissions > 0,
+    policyEnabled: (taxConfig as any)?.enableSurvivalFloor === true && resolvedFloor > 0,
+    periodFloorCents: Math.round(resolvedFloor * 100),
+    eligibleRegimes: (taxConfig as any)?.survivalFloorEligibleRegimes || ["FIXED", "HYBRID"],
+  });
 
-  // Survival Floor Protection: Enforce minimum net threshold if configured and gross pay allows
-  if (resolvedFloor > 0 && (netPay < resolvedFloor || grossPay < resolvedFloor)) {
-    if ((taxConfig as any)?.enableSurvivalFloor !== false) {
-      netPay = resolvedFloor;
-      survivalFloorApplied = true;
-    }
-  }
-
-  const finalPayout = Math.max(0, netPay);
+  const netPay = floorResult.netPayableCents / 100;
+  const survivalFloorApplied = floorResult.applied;
+  const finalPayout = netPay;
 
   // Generate SHA-256 integrity seal deterministically
   const sealPayload = `${businessId}:${employeeId}:${periodKey}:${grossPay}:${finalPayout}`;
@@ -506,17 +501,23 @@ export function calculatePayrollFromSnapshot(
         totalEmployerCost: grossPay,
       };
 
-  let netPay = grossPay - taxDeductions.totalDeductions - advances;
-  let survivalFloorApplied = false;
-
   const resolvedFloor = rates.survivalFloorHTG;
+  const floorResult = calculateUnifiedSurvivalFloor({
+    grossCents: Math.round(grossPay * 100),
+    netAfterStatutoryCents: Math.round((grossPay - taxDeductions.totalDeductions) * 100),
+    advancesCents: Math.round(advances * 100),
+    voluntaryDeductionsCents: Math.round(manualDeduction * 100),
+    currency: (snapshot as any).currency || (taxConfig as any)?.currency || "HTG",
+    payRegime: payRegime || "FIXED",
+    hasValidContract: baseSalary > 0 || commissions > 0,
+    policyEnabled: (taxConfig as any)?.enableSurvivalFloor === true && resolvedFloor > 0,
+    periodFloorCents: Math.round(resolvedFloor * 100),
+    eligibleRegimes: (taxConfig as any)?.survivalFloorEligibleRegimes || ["FIXED", "HYBRID"],
+  });
 
-  if (netPay < resolvedFloor && grossPay >= resolvedFloor) {
-    netPay = resolvedFloor;
-    survivalFloorApplied = true;
-  }
-
-  const finalPayout = Math.max(0, netPay);
+  const netPay = floorResult.netPayableCents / 100;
+  const survivalFloorApplied = floorResult.applied;
+  const finalPayout = netPay;
   const sealPayload = `${snapshot.business_id}:${snapshot.employee_id}:${snapshot.payroll_cycle_id || snapshot.cycleId}:${grossPay}:${finalPayout}:${snapshot.hash || snapshot.id}`;
   const integritySeal = `SHA256::` + btoa(sealPayload).slice(0, 32).toUpperCase();
 

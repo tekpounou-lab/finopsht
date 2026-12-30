@@ -9,12 +9,93 @@ import { ServerApprovalGateway } from "./ServerApprovalGateway";
 import { ApprovalExecutionWorker } from "./ApprovalExecutionWorker";
 import { ApprovalInitiateSchema, ApprovalDecideSchema, ApprovalCancelSchema } from "./schemas";
 import { requireActiveUniqueSession } from "../../../domains/security/uniqueSessionMiddleware";
-import { requireTrustedOperationalDevice } from "../../../domains/security/trustedDeviceMiddleware";
+import {
+  requireRecentReauth,
+  requireTrustedOperationalDevice
+} from "../../../domains/security/trustedDeviceMiddleware";
+import { enforceServerModuleEntitlement } from "../../../services/billing/ServerEntitlementGuard";
 
 export const approvalRouter = Router();
 
 // Apply server authentication to all approval gateway routes
 approvalRouter.use(authenticateToken);
+
+// LOT R4-B4 (P1-2): Server-authoritative SaaS Payroll module entitlement check (fail-closed)
+async function requirePayrollApprovalEntitlement(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: () => void
+) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        error: "UNAUTHORIZED",
+        message: "Authentication required."
+      });
+    }
+    const role = String(req.user.role || "").trim().toUpperCase();
+    if (req.user.isSuperAdmin || role === "SUPER_ADMIN") {
+      return next();
+    }
+    const businessId = resolveApprovalTenant(req, res);
+    if (!businessId) return;
+
+    const check = await enforceServerModuleEntitlement(
+      getAdminFirestore(),
+      {
+        uid: req.user.uid,
+        email: req.user.email || "",
+        role,
+        businessId,
+        isSuperAdmin: req.user.isSuperAdmin
+      },
+      businessId,
+      "payroll"
+    );
+    if (!check.allowed) {
+      return res.status(check.httpStatus || 403).json({
+        success: false,
+        error: check.error || "MODULE_NOT_ENTITLED",
+        code: check.error || "MODULE_NOT_ENTITLED",
+        message: check.message || "Le module Paie n'est pas activé pour cette entreprise."
+      });
+    }
+    return next();
+  } catch (err: any) {
+    return res.status(503).json({
+      success: false,
+      error: "ENTITLEMENT_CHECK_FAILED",
+      message: err?.message || "Impossible de vérifier l'abonnement Paie."
+    });
+  }
+}
+
+function isSnapshotOrIntegrityConflict(err: any): { match: boolean; code: string } {
+  const errCode = String(err?.code || "").trim();
+  const message = String(err?.message || "");
+  if (
+    errCode === "MISSING_AUTHORITATIVE_SNAPSHOT" ||
+    errCode === "UNTRUSTED_CLIENT_SNAPSHOT" ||
+    errCode === "INCOMPATIBLE_SNAPSHOT_VERSION" ||
+    errCode === "CONFLICTING_AMOUNT_ALIASES" ||
+    errCode === "MISSING_OR_INCOMPLETE_POLICY_SNAPSHOT" ||
+    errCode === "CONTRADICTORY_RECORD_TAX_RATE" ||
+    errCode.startsWith("SNAPSHOT_")
+  ) {
+    return { match: true, code: errCode };
+  }
+  if (
+    message.includes("MISSING_AUTHORITATIVE_SNAPSHOT") ||
+    message.includes("UNTRUSTED_CLIENT_SNAPSHOT") ||
+    message.includes("INCOMPATIBLE_SNAPSHOT_VERSION") ||
+    message.includes("CONFLICTING_AMOUNT_ALIASES") ||
+    message.includes("SNAPSHOT_")
+  ) {
+    return { match: true, code: errCode || "SNAPSHOT_CONFLICT" };
+  }
+  return { match: false, code: errCode };
+}
 
 function resolveApprovalTenant(req: AuthenticatedRequest, res: Response): string | null {
   const user = req.user!;
@@ -70,7 +151,7 @@ function resolveApprovalTenant(req: AuthenticatedRequest, res: Response): string
  * POST /api/approvals/payroll/initiate
  * Initiates an approval instance with an atomic mutex lock.
  */
-approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res: Response) => {
+approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, requireTrustedOperationalDevice, requirePayrollApprovalEntitlement, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const businessId = resolveApprovalTenant(req, res);
     if (!businessId) return;
@@ -125,6 +206,13 @@ approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, requireTrus
         message: "Payroll cycle is not in a valid status for approval initiation."
       });
     }
+    const snapCheck = isSnapshotOrIntegrityConflict(err);
+    if (snapCheck.match) {
+      return res.status(409).json({
+        error: snapCheck.code,
+        message
+      });
+    }
 
     return res.status(500).json({
       error: "INITIATION_FAILED",
@@ -136,8 +224,9 @@ approvalRouter.post("/payroll/initiate", requireActiveUniqueSession, requireTrus
 /**
  * POST /api/approvals/:instanceId/decide
  * Records an approval step decision (APPROVE/REJECT) with maker-checker checks.
+ * LOT R4-B4 (P1-2): Enforces requireRecentReauth(300) and requirePayrollApprovalEntitlement.
  */
-approvalRouter.post("/:instanceId/decide", requireActiveUniqueSession, requireTrustedOperationalDevice, async (req: AuthenticatedRequest, res: Response) => {
+approvalRouter.post("/:instanceId/decide", requireActiveUniqueSession, requireTrustedOperationalDevice, requireRecentReauth(300), requirePayrollApprovalEntitlement, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const businessId = resolveApprovalTenant(req, res);
     if (!businessId) return;
@@ -216,6 +305,13 @@ approvalRouter.post("/:instanceId/decide", requireActiveUniqueSession, requireTr
       return res.status(400).json({
         error: "INVALID_STATE",
         message: "Approval workflow step is not in an actionable state."
+      });
+    }
+    const snapCheck = isSnapshotOrIntegrityConflict(err);
+    if (snapCheck.match) {
+      return res.status(409).json({
+        error: snapCheck.code,
+        message
       });
     }
 

@@ -388,20 +388,19 @@ export const WorkforceDataEngine = {
     };
   },
   /**
-   * Persist a payroll inputs snapshot to Firestore
+   * LOT R3-D: Persist a non-authoritative client preview snapshot (create-only, no merge: true,
+   * no legacy payroll_inputs_snapshots dual-write). Authoritative sealing proof is exclusively
+   * created server-side via POST /api/payroll/cycles/:cycleId/snapshot.
    */
   async persistSnapshot(snapshot: PayrollInputSnapshot, actor: { id: string, name: string, role: string }): Promise<void> {
-    const snapRef = doc(db, "payroll_inputs_snapshots", snapshot.id);
-    await setDoc(snapRef, snapshot);
-
-    if (snapshot.business_id) {
-      try {
-        const tenantSnapRef = doc(db, `businesses/${snapshot.business_id}/payroll_input_snapshots`, snapshot.id);
-        await setDoc(tenantSnapRef, snapshot, { merge: true });
-      } catch (e) {
-        console.warn("[WorkforceDataEngine] Optional tenant path write warning:", e);
-      }
-    }
+    const cleanSnapshot = {
+      ...snapshot,
+      authoritative: false,
+      immutable: true,
+      source: "CLIENT_PREVIEW",
+    };
+    const snapRef = doc(db, "payroll_input_snapshots", snapshot.id);
+    await setDoc(snapRef, cleanSnapshot);
 
     await WorkforceAuditService.logTransition({
       action: "PAYROLL_INPUT_SNAPSHOT_GENERATED" as any,
@@ -411,7 +410,7 @@ export const WorkforceDataEngine = {
       employeeId: snapshot.employeeId,
       businessId: snapshot.business_id,
       before: null,
-      after: snapshot
+      after: cleanSnapshot
     });
   }
 };
