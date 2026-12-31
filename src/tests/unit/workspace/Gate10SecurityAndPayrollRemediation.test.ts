@@ -316,7 +316,7 @@ describe("FINOPS Gate 10 — P0/P1/P2 Security & Payroll Integrity Remediation",
 
       const cyclesBlock = extractMatchBlock("payroll_cycles/");
       expect(cyclesBlock).toContain("isTenantPayrollOrHrReader");
-      expect(cyclesBlock).toContain("canCreatePayrollCycle(request.resource.data)");
+      expect(cyclesBlock).toContain("allow create: if false");
       expect(cyclesBlock).toContain("canUpdatePayrollCycle(resource.data, request.resource.data)");
 
       const payrollRecordsBlock = extractMatchBlock("payroll_records/");
