@@ -38,6 +38,7 @@ import {
 import { useI18n } from "../i18n";
 import { toast } from "sonner";
 import { PayrollRepository } from "../repositories/PayrollRepository";
+import { canRolePerformPayrollAction } from "../domains/payroll/services/PayrollGovernanceEngine";
 import { 
   Landmark, 
   DollarSign, 
@@ -292,7 +293,9 @@ export default function PayrollEngine({
     }
   };
 
-  const canExecutePayroll = currentRole === "OWNER" || currentRole === "MANAGER" || currentRole === "SUPER_ADMIN";
+  const canExecutePayroll = canRolePerformPayrollAction(currentRole, "CALCULATE");
+  const canSealPayroll = canRolePerformPayrollAction(currentRole, "SEAL");
+  const canReversePayroll = canRolePerformPayrollAction(currentRole, "REVERSE");
 
   const handleCreateCycle = async (newCycle: PayrollCycle) => {
     console.debug(`[Payroll] Parent handleCreateCycle called for cycle ${newCycle.id} (${newCycle.cycleName})`);
@@ -507,7 +510,7 @@ export default function PayrollEngine({
                     <RotateCcw className="w-4 h-4 text-red-400" />
                     <span>Cycle Contre-passé</span>
                   </span>
-                ) : canExecutePayroll ? (
+                ) : canReversePayroll ? (
                   <button
                     type="button"
                     id="reverse-sealed-cycle-btn"
@@ -539,7 +542,7 @@ export default function PayrollEngine({
                   <span>Exécuter le calcul</span>
                 </button>
 
-                {activeCycleRecords.length > 0 && (
+                {activeCycleRecords.length > 0 && canSealPayroll && (
                   <button
                     type="button"
                     id="seal-payroll-cycle-btn"

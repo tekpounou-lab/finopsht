@@ -157,6 +157,7 @@ describe("BI-P1.7.1-P0A Controlled Payroll Export Integrity Acceptance Test Suit
 
     const { handleExportData } = useBIExport({
       currentBusiness: mockBusiness,
+      currentRole: "OWNER",
       reportType,
       employees: rawEmployees,
       ledgerTransactions: [],
@@ -341,6 +342,7 @@ describe("BI-P1.7.1-P0A Controlled Payroll Export Integrity Acceptance Test Suit
 
     const { handleExportData } = useBIExport({
       currentBusiness: mockBusiness,
+      currentRole: "OWNER",
       reportType: "payroll",
       employees: rawEmployees,
       ledgerTransactions: [],
@@ -363,7 +365,7 @@ describe("BI-P1.7.1-P0A Controlled Payroll Export Integrity Acceptance Test Suit
 
     handleExportData("excel");
 
-    expect(excelSpy).toHaveBeenCalledWith("PAYROLL", samplePayrollRecords, "BIZ_TENANT_HAITI_01");
+    expect(excelSpy).toHaveBeenCalledWith("PAYROLL", samplePayrollRecords, "BIZ_TENANT_HAITI_01", "OWNER");
   });
 
   it("[TC-EXP-18] Accounting mode regression: Cash/Accrual toggle does not alter payroll record scope", () => {

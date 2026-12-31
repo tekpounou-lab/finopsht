@@ -53,6 +53,7 @@ export const EmployeeReceivableRecoveryPanel: React.FC<EmployeeReceivableRecover
   const [paymentMethod, setPaymentMethod] = useState<"CASH" | "BANK" | "MONCASH" | "NATCASH" | "WIRE">("BANK");
   const [repaymentNotes, setRepaymentNotes] = useState("");
   const [isSubmittingRepayment, setIsSubmittingRepayment] = useState(false);
+  const repaymentOpKeyRef = React.useRef<{ signature: string; key: string } | null>(null);
 
   // Fetch from Firestore or local props
   const fetchReceivables = async () => {
@@ -159,6 +160,14 @@ export const EmployeeReceivableRecoveryPanel: React.FC<EmployeeReceivableRecover
       role: currentUser.role || currentRole,
     };
 
+    const opSignature = `${repaymentModalItem.id}|${Math.round(amt * 100)}|${paymentMethod}|${repaymentNotes.trim()}`;
+    if (!repaymentOpKeyRef.current || repaymentOpKeyRef.current.signature !== opSignature) {
+      repaymentOpKeyRef.current = {
+        signature: opSignature,
+        key: EmployeeReceivableRepository.createOperationIdempotencyKey("repayment", repaymentModalItem.id),
+      };
+    }
+
     try {
       const { updatedReceivable } = await EmployeeReceivableRepository.recordRepayment(
         repaymentModalItem.id,
@@ -169,9 +178,12 @@ export const EmployeeReceivableRecoveryPanel: React.FC<EmployeeReceivableRecover
           treasuryAccount: paymentMethod === "CASH" ? "1000_CASH" : "1010_BANK",
           recordedBy,
           notes: repaymentNotes.trim() || "Encaissement effectif remboursement trop-perçu",
+          idempotencyKey: repaymentOpKeyRef.current.key,
         },
         repaymentModalItem
       );
+
+      repaymentOpKeyRef.current = null;
 
       // Update local UI state
       setReceivables((prev) =>

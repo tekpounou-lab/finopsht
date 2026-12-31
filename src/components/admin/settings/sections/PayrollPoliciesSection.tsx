@@ -9,6 +9,7 @@ import { BusinessSettingsRepository } from "../../../../repositories/organizatio
 import { PayrollPolicyRepository } from "../../../../repositories/PayrollPolicyRepository";
 import { BusinessResolver } from "../../../../services/business/BusinessResolver";
 import { TaxPolicyEngine } from "../../../../services/payroll/TaxPolicyEngine";
+import { resolveValidatedOperationalConfig } from "../../../../services/payroll/PayrollPolicyResolver";
 import { ConfigurationResolver } from "../../../../services/config/ConfigurationResolver";
 import { PayrollPolicy } from "../../../../types/payrollPolicy";
 import { toast } from "sonner";
@@ -19,6 +20,168 @@ const getSafeStorage = (): Storage | null => {
   if (typeof localStorage !== "undefined") return localStorage;
   return null;
 };
+
+/**
+ * LOT R4-D (P1-2): Pure form-hydration resolver that preserves the 7 validated non-tax operational
+ * settings from `business_settings.payroll_operational_config` via `resolveValidatedOperationalConfig`
+ * across mount, `hydratePolicy()`, and page reloads — without ever mixing tax policy fields.
+ */
+export function buildHydratedPayrollPolicyFormValues(
+  pol: any,
+  fallbackSettings?: any,
+  expectedBusinessId?: string
+) {
+  const p = pol || {};
+  let validatedOpConfig: ReturnType<typeof resolveValidatedOperationalConfig> = null;
+  if (fallbackSettings && expectedBusinessId) {
+    try {
+      validatedOpConfig = resolveValidatedOperationalConfig(fallbackSettings, expectedBusinessId);
+    } catch (err) {
+      console.warn("[PayrollPoliciesSection] Invalid payroll_operational_config ignored (falling back to defaults):", err);
+      validatedOpConfig = null;
+    }
+  }
+
+  const isTax = p.socialContributions?.enabled !== undefined
+    ? Boolean(p.socialContributions.enabled)
+    : p.enable_social_taxes !== undefined
+      ? Boolean(p.enable_social_taxes)
+      : p.enableTaxes !== undefined
+        ? Boolean(p.enableTaxes)
+        : TaxPolicyEngine.isSocialTaxEnabled(fallbackSettings);
+
+  const isFloor = p.survivalFloor?.enabled !== undefined
+    ? Boolean(p.survivalFloor.enabled)
+    : p.enable_survival_floor !== undefined
+      ? Boolean(p.enable_survival_floor)
+      : p.enableSurvivalFloor !== undefined
+        ? Boolean(p.enableSurvivalFloor)
+        : TaxPolicyEngine.isSurvivalFloorEnabled(fallbackSettings);
+
+  const floor = p.survivalFloor?.minimumNetHTG !== undefined
+    ? p.survivalFloor.minimumNetHTG
+    : p.survival_floor_htg !== undefined
+      ? p.survival_floor_htg
+      : p.survivalFloor !== undefined && typeof p.survivalFloor === "number"
+        ? p.survivalFloor
+        : TaxPolicyEngine.getSurvivalFloorAmount(fallbackSettings);
+
+  const isAtt = validatedOpConfig?.require_attendance_for_payroll !== undefined
+    ? validatedOpConfig.require_attendance_for_payroll
+    : p.attendance?.excludeWithoutRecords !== undefined
+      ? Boolean(p.attendance.excludeWithoutRecords)
+      : p.require_attendance_for_payroll !== undefined
+        ? Boolean(p.require_attendance_for_payroll)
+        : p.requireAttendanceForPayroll !== undefined
+          ? Boolean(p.requireAttendanceForPayroll)
+          : TaxPolicyEngine.isAttendanceRequiredForPayroll(fallbackSettings);
+
+  const rates = TaxPolicyEngine.resolveRates(fallbackSettings);
+  const onaEmp = p.socialContributions?.cnssOna?.employeeRate !== undefined
+    ? Math.round(p.socialContributions.cnssOna.employeeRate * 100)
+    : (p.tax_cnss_employee !== undefined ? Math.round(Number(p.tax_cnss_employee)) : Math.round(rates.employeeOnaRate * 100));
+
+  const onaEmpr = p.socialContributions?.cnssOna?.employerRate !== undefined
+    ? Math.round(p.socialContributions.cnssOna.employerRate * 100)
+    : (p.tax_cnss_employer !== undefined ? Math.round(Number(p.tax_cnss_employer)) : Math.round(rates.employerOnaRate * 100));
+
+  const ofatmaEmp = p.socialContributions?.ofatmaCns?.employeeRate !== undefined
+    ? Math.round(p.socialContributions.ofatmaCns.employeeRate * 100)
+    : (p.tax_cns_employee !== undefined ? Math.round(Number(p.tax_cns_employee)) : Math.round(rates.employeeOfatmaRate * 100));
+
+  const ofatmaEmpr = p.socialContributions?.ofatmaCns?.employerRate !== undefined
+    ? Math.round(p.socialContributions.ofatmaCns.employerRate * 100)
+    : (p.tax_cns_employer !== undefined ? Math.round(Number(p.tax_cns_employer)) : Math.round(rates.employerOfatmaRate * 100));
+
+  const commRate = p.commissions?.defaultSalesRate !== undefined
+    ? Math.round(p.commissions.defaultSalesRate * 100)
+    : (fallbackSettings?.payroll?.default_commission_rate ?? ((fallbackSettings?.payroll_policies?.defaultCommissionRate || 0) * 100));
+
+  return {
+    frequency: validatedOpConfig?.frequency || p.frequency || fallbackSettings?.payroll?.frequency || fallbackSettings?.payroll_policies?.frequency || "BIWEEKLY",
+    currency: p.currency || fallbackSettings?.payroll?.currency || fallbackSettings?.payroll_policies?.currency || "HTG",
+    standard_hours: validatedOpConfig?.standard_hours ?? p.standardHoursPerCycle ?? p.standard_hours ?? fallbackSettings?.payroll?.standard_hours ?? 96,
+    attendance_tolerance_hours: p.attendanceToleranceHours ?? p.attendance_tolerance_hours ?? fallbackSettings?.payroll?.attendance_tolerance_hours ?? 94,
+    working_days_basis: p.workingDaysBasis ?? p.working_days_basis ?? fallbackSettings?.payroll?.working_days_basis ?? 22,
+    ot_rate_normal: validatedOpConfig?.ot_rate_normal ?? p.overtime?.normalRate ?? p.ot_rate_normal ?? fallbackSettings?.payroll?.ot_rate_normal ?? 1.5,
+    ot_rate_holiday: validatedOpConfig?.ot_rate_holiday ?? p.overtime?.holidayRate ?? p.ot_rate_holiday ?? fallbackSettings?.payroll?.ot_rate_holiday ?? 2.0,
+    late_penalty_cents: validatedOpConfig?.late_penalty_cents ?? p.penalties?.lateFixedCents ?? p.late_penalty_cents ?? fallbackSettings?.payroll?.late_penalty_cents ?? 0,
+    absence_penalty_cents: validatedOpConfig?.absence_penalty_cents ?? p.penalties?.absencePerDayCents ?? p.absence_penalty_cents ?? fallbackSettings?.payroll?.absence_penalty_cents ?? 0,
+    tax_cnss_employee: onaEmp,
+    tax_cnss_employer: onaEmpr,
+    tax_cns_employee: ofatmaEmp,
+    tax_cns_employer: ofatmaEmpr,
+    enable_social_taxes: isTax,
+    enable_survival_floor: isFloor,
+    survival_floor_htg: floor,
+    default_commission_rate: commRate,
+    require_attendance_for_payroll: isAtt,
+  };
+}
+
+/**
+ * LOT R4-F (P1-2A): Unified initial form-value hydration used by `getInitialFormValues()`.
+ * Reads tenant-scoped localStorage cache when present and ALWAYS delegates to
+ * `buildHydratedPayrollPolicyFormValues()` so `resolveValidatedOperationalConfig()` is
+ * enforced identically with or without a cached policy and never overridden by stale cache.
+ */
+export function resolveInitialPayrollPoliciesFormValues(
+  businessId: string,
+  businessSettings?: any,
+  storage?: Pick<Storage, "getItem"> | null
+) {
+  let cachedPolicy: any = null;
+  try {
+    if (businessId && storage) {
+      let raw = storage.getItem(`finops_payroll_policy_${businessId}`);
+      if (!raw) {
+        const latestRaw = storage.getItem("finops_payroll_policy_latest");
+        if (latestRaw) {
+          const parsedLatest = JSON.parse(latestRaw);
+          if (parsedLatest && (parsedLatest.businessId === businessId || parsedLatest.business_id === businessId)) {
+            raw = latestRaw;
+          }
+        }
+      }
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && (parsed.businessId === businessId || parsed.business_id === businessId)) {
+          cachedPolicy = parsed;
+        }
+      }
+    }
+  } catch (e) {
+    cachedPolicy = null;
+  }
+
+  return buildHydratedPayrollPolicyFormValues(cachedPolicy || {}, businessSettings, businessId);
+}
+
+/**
+ * LOT R4-F (P1-2B): Builds the post-save `mergedSettings` object passed to `applyPolicyToForm()`,
+ * ensuring `payroll_operational_config` immediately reflects the 7 newly saved operational settings.
+ */
+export function buildPostSaveMergedSettings(
+  businessSettings: any,
+  businessId: string,
+  savedOperationalConfig: {
+    frequency: string;
+    standard_hours: number;
+    ot_rate_normal: number;
+    ot_rate_holiday: number;
+    late_penalty_cents: number;
+    absence_penalty_cents: number;
+    require_attendance_for_payroll: boolean;
+  },
+  extraFields: Record<string, any>
+) {
+  return {
+    ...(businessSettings || {}),
+    business_id: businessId,
+    ...extraFields,
+    payroll_operational_config: { ...savedOperationalConfig },
+  };
+}
 
 export default function PayrollPoliciesSection() {
   const { businessSettings, business } = useBusinessContext();
@@ -41,130 +204,8 @@ export default function PayrollPoliciesSection() {
   const businessId = isTenantResolved ? rawBusinessId! : "";
   const prevBusinessIdRef = useRef<string>(businessId);
 
-  const getInitialFormValues = () => {
-    try {
-      if (businessId) {
-        const storage = getSafeStorage();
-        if (storage) {
-          let raw = storage.getItem(`finops_payroll_policy_${businessId}`);
-          if (!raw) {
-            const latestRaw = storage.getItem("finops_payroll_policy_latest");
-            if (latestRaw) {
-              const parsedLatest = JSON.parse(latestRaw);
-              if (parsedLatest && (parsedLatest.businessId === businessId || parsedLatest.business_id === businessId)) {
-                raw = latestRaw;
-              }
-            }
-          }
-          if (raw) {
-            const p = JSON.parse(raw);
-            if (p && typeof p === "object" && (p.businessId === businessId || p.business_id === businessId)) {
-            const isTaxVal = p.socialContributions?.enabled !== undefined
-              ? Boolean(p.socialContributions.enabled)
-              : p.enable_social_taxes !== undefined
-                ? Boolean(p.enable_social_taxes)
-                : p.enableTaxes !== undefined
-                  ? Boolean(p.enableTaxes)
-                  : true;
-
-            const isFloorVal = p.survivalFloor?.enabled !== undefined
-              ? Boolean(p.survivalFloor.enabled)
-              : p.enable_survival_floor !== undefined
-                ? Boolean(p.enable_survival_floor)
-                : p.enableSurvivalFloor !== undefined
-                  ? Boolean(p.enableSurvivalFloor)
-                  : true;
-
-            const isAttVal = p.attendance?.excludeWithoutRecords !== undefined
-              ? Boolean(p.attendance.excludeWithoutRecords)
-              : p.require_attendance_for_payroll !== undefined
-                ? Boolean(p.require_attendance_for_payroll)
-                : p.requireAttendanceForPayroll !== undefined
-                  ? Boolean(p.requireAttendanceForPayroll)
-                  : true;
-
-            const floorHtg = p.survivalFloor?.minimumNetHTG !== undefined
-              ? p.survivalFloor.minimumNetHTG
-              : p.survival_floor_htg !== undefined
-                ? p.survival_floor_htg
-                : p.survivalFloor !== undefined && typeof p.survivalFloor === "number"
-                  ? p.survivalFloor
-                  : 15000;
-
-            const onaEmp = p.socialContributions?.cnssOna?.employeeRate !== undefined
-              ? Math.round(p.socialContributions.cnssOna.employeeRate * 100)
-              : (p.tax_cnss_employee !== undefined ? Math.round(Number(p.tax_cnss_employee)) : 6);
-
-            const onaEmpr = p.socialContributions?.cnssOna?.employerRate !== undefined
-              ? Math.round(p.socialContributions.cnssOna.employerRate * 100)
-              : (p.tax_cnss_employer !== undefined ? Math.round(Number(p.tax_cnss_employer)) : 6);
-
-            const ofatmaEmp = p.socialContributions?.ofatmaCns?.employeeRate !== undefined
-              ? Math.round(p.socialContributions.ofatmaCns.employeeRate * 100)
-              : (p.tax_cns_employee !== undefined ? Math.round(Number(p.tax_cns_employee)) : 2);
-
-            const ofatmaEmpr = p.socialContributions?.ofatmaCns?.employerRate !== undefined
-              ? Math.round(p.socialContributions.ofatmaCns.employerRate * 100)
-              : (p.tax_cns_employer !== undefined ? Math.round(Number(p.tax_cns_employer)) : 3);
-
-            const commRate = p.commissions?.defaultSalesRate !== undefined
-              ? Math.round(p.commissions.defaultSalesRate * 100)
-              : (p.default_commission_rate !== undefined ? Math.round(Number(p.default_commission_rate)) : 5);
-
-            return {
-              frequency: p.frequency || "BIWEEKLY",
-              currency: p.currency || "HTG",
-              standard_hours: p.standardHoursPerCycle ?? p.standard_hours ?? 96,
-              attendance_tolerance_hours: p.attendanceToleranceHours ?? p.attendance_tolerance_hours ?? 94,
-              working_days_basis: p.workingDaysBasis ?? p.working_days_basis ?? 22,
-              ot_rate_normal: p.overtime?.normalRate ?? p.ot_rate_normal ?? 1.5,
-              ot_rate_holiday: p.overtime?.holidayRate ?? p.ot_rate_holiday ?? 2.0,
-              late_penalty_cents: p.penalties?.lateFixedCents ?? p.late_penalty_cents ?? 0,
-              absence_penalty_cents: p.penalties?.absencePerDayCents ?? p.absence_penalty_cents ?? 0,
-              tax_cnss_employee: onaEmp,
-              tax_cnss_employer: onaEmpr,
-              tax_cns_employee: ofatmaEmp,
-              tax_cns_employer: ofatmaEmpr,
-              enable_social_taxes: isTaxVal,
-              enable_survival_floor: isFloorVal,
-              survival_floor_htg: floorHtg,
-              default_commission_rate: commRate,
-              require_attendance_for_payroll: isAttVal,
-            };
-          }
-        }
-      }
-    }
-  } catch (e) {}
-
-    const resolvedIsTaxEnabled = TaxPolicyEngine.isSocialTaxEnabled(businessSettings);
-    const resolvedIsFloorEnabled = TaxPolicyEngine.isSurvivalFloorEnabled(businessSettings);
-    const resolvedFloorAmount = TaxPolicyEngine.getSurvivalFloorAmount(businessSettings);
-    const resolvedRates = TaxPolicyEngine.resolveRates(businessSettings);
-    const resolvedIsAttendanceRequired = TaxPolicyEngine.isAttendanceRequiredForPayroll(businessSettings);
-
-    return {
-      ...(businessSettings?.payroll || {}),
-      frequency: businessSettings?.payroll?.frequency || businessSettings?.payroll_policies?.frequency || "BIWEEKLY",
-      currency: businessSettings?.payroll?.currency || businessSettings?.payroll_policies?.currency || "HTG",
-      standard_hours: businessSettings?.payroll?.standard_hours ?? businessSettings?.payroll_policies?.standardHoursPerCycle ?? businessSettings?.payroll_policies?.standardQuinzaineHours ?? 96,
-      attendance_tolerance_hours: businessSettings?.payroll?.attendance_tolerance_hours ?? businessSettings?.payroll_policies?.attendanceToleranceHours ?? 94,
-      working_days_basis: businessSettings?.payroll?.working_days_basis ?? businessSettings?.payroll_policies?.workingDaysBasis ?? 22,
-      ot_rate_normal: businessSettings?.payroll?.ot_rate_normal ?? businessSettings?.payroll_policies?.overtimeRate150 ?? 1.5,
-      ot_rate_holiday: businessSettings?.payroll?.ot_rate_holiday ?? businessSettings?.payroll_policies?.overtimeRate200 ?? 2.0,
-      late_penalty_cents: businessSettings?.payroll?.late_penalty_cents ?? businessSettings?.payroll_policies?.latePenaltyCents ?? 0,
-      absence_penalty_cents: businessSettings?.payroll?.absence_penalty_cents ?? businessSettings?.payroll_policies?.absencePenaltyCents ?? 0,
-      tax_cnss_employee: Math.round(resolvedRates.employeeOnaRate * 100),
-      tax_cnss_employer: Math.round(resolvedRates.employerOnaRate * 100),
-      tax_cns_employee: Math.round(resolvedRates.employeeOfatmaRate * 100),
-      tax_cns_employer: Math.round(resolvedRates.employerOfatmaRate * 100),
-      enable_social_taxes: resolvedIsTaxEnabled,
-      enable_survival_floor: resolvedIsFloorEnabled,
-      survival_floor_htg: resolvedFloorAmount,
-      default_commission_rate: (businessSettings?.payroll?.default_commission_rate ?? ((businessSettings?.payroll_policies?.defaultCommissionRate || 0) * 100)),
-      require_attendance_for_payroll: resolvedIsAttendanceRequired,
-    };
-  };
+  const getInitialFormValues = () =>
+    resolveInitialPayrollPoliciesFormValues(businessId, businessSettings, getSafeStorage());
 
   const { register, handleSubmit, watch, reset, setValue, formState: { isDirty } } = useForm({
     defaultValues: getInitialFormValues()
@@ -172,84 +213,12 @@ export default function PayrollPoliciesSection() {
 
   const applyPolicyToForm = useCallback((pol: any, fallbackSettings?: any) => {
     const p = pol || {};
-    const isTax = p.socialContributions?.enabled !== undefined
-      ? Boolean(p.socialContributions.enabled)
-      : p.enable_social_taxes !== undefined
-        ? Boolean(p.enable_social_taxes)
-        : p.enableTaxes !== undefined
-          ? Boolean(p.enableTaxes)
-          : TaxPolicyEngine.isSocialTaxEnabled(fallbackSettings);
-
-    const isFloor = p.survivalFloor?.enabled !== undefined
-      ? Boolean(p.survivalFloor.enabled)
-      : p.enable_survival_floor !== undefined
-        ? Boolean(p.enable_survival_floor)
-        : p.enableSurvivalFloor !== undefined
-          ? Boolean(p.enableSurvivalFloor)
-          : TaxPolicyEngine.isSurvivalFloorEnabled(fallbackSettings);
-
-    const floor = p.survivalFloor?.minimumNetHTG !== undefined
-      ? p.survivalFloor.minimumNetHTG
-      : p.survival_floor_htg !== undefined
-        ? p.survival_floor_htg
-        : p.survivalFloor !== undefined && typeof p.survivalFloor === "number"
-          ? p.survivalFloor
-          : TaxPolicyEngine.getSurvivalFloorAmount(fallbackSettings);
-
-    const isAtt = p.attendance?.excludeWithoutRecords !== undefined
-      ? Boolean(p.attendance.excludeWithoutRecords)
-      : p.require_attendance_for_payroll !== undefined
-        ? Boolean(p.require_attendance_for_payroll)
-        : p.requireAttendanceForPayroll !== undefined
-          ? Boolean(p.requireAttendanceForPayroll)
-          : TaxPolicyEngine.isAttendanceRequiredForPayroll(fallbackSettings);
-
-    const rates = TaxPolicyEngine.resolveRates(fallbackSettings);
-    const onaEmp = p.socialContributions?.cnssOna?.employeeRate !== undefined
-      ? Math.round(p.socialContributions.cnssOna.employeeRate * 100)
-      : (p.tax_cnss_employee !== undefined ? Math.round(Number(p.tax_cnss_employee)) : Math.round(rates.employeeOnaRate * 100));
-
-    const onaEmpr = p.socialContributions?.cnssOna?.employerRate !== undefined
-      ? Math.round(p.socialContributions.cnssOna.employerRate * 100)
-      : (p.tax_cnss_employer !== undefined ? Math.round(Number(p.tax_cnss_employer)) : Math.round(rates.employerOnaRate * 100));
-
-    const ofatmaEmp = p.socialContributions?.ofatmaCns?.employeeRate !== undefined
-      ? Math.round(p.socialContributions.ofatmaCns.employeeRate * 100)
-      : (p.tax_cns_employee !== undefined ? Math.round(Number(p.tax_cns_employee)) : Math.round(rates.employeeOfatmaRate * 100));
-
-    const ofatmaEmpr = p.socialContributions?.ofatmaCns?.employerRate !== undefined
-      ? Math.round(p.socialContributions.ofatmaCns.employerRate * 100)
-      : (p.tax_cns_employer !== undefined ? Math.round(Number(p.tax_cns_employer)) : Math.round(rates.employerOfatmaRate * 100));
-
-    const commRate = p.commissions?.defaultSalesRate !== undefined
-      ? Math.round(p.commissions.defaultSalesRate * 100)
-      : (fallbackSettings?.payroll?.default_commission_rate ?? ((fallbackSettings?.payroll_policies?.defaultCommissionRate || 0) * 100));
-
-    reset({
-      frequency: p.frequency || fallbackSettings?.payroll?.frequency || fallbackSettings?.payroll_policies?.frequency || "BIWEEKLY",
-      currency: p.currency || fallbackSettings?.payroll?.currency || fallbackSettings?.payroll_policies?.currency || "HTG",
-      standard_hours: p.standardHoursPerCycle ?? p.standard_hours ?? fallbackSettings?.payroll?.standard_hours ?? 96,
-      attendance_tolerance_hours: p.attendanceToleranceHours ?? p.attendance_tolerance_hours ?? fallbackSettings?.payroll?.attendance_tolerance_hours ?? 94,
-      working_days_basis: p.workingDaysBasis ?? p.working_days_basis ?? fallbackSettings?.payroll?.working_days_basis ?? 22,
-      ot_rate_normal: p.overtime?.normalRate ?? p.ot_rate_normal ?? fallbackSettings?.payroll?.ot_rate_normal ?? 1.5,
-      ot_rate_holiday: p.overtime?.holidayRate ?? p.ot_rate_holiday ?? fallbackSettings?.payroll?.ot_rate_holiday ?? 2.0,
-      late_penalty_cents: p.penalties?.lateFixedCents ?? p.late_penalty_cents ?? fallbackSettings?.payroll?.late_penalty_cents ?? 0,
-      absence_penalty_cents: p.penalties?.absencePerDayCents ?? p.absence_penalty_cents ?? fallbackSettings?.payroll?.absence_penalty_cents ?? 0,
-      tax_cnss_employee: onaEmp,
-      tax_cnss_employer: onaEmpr,
-      tax_cns_employee: ofatmaEmp,
-      tax_cns_employer: ofatmaEmpr,
-      enable_social_taxes: isTax,
-      enable_survival_floor: isFloor,
-      survival_floor_htg: floor,
-      default_commission_rate: commRate,
-      require_attendance_for_payroll: isAtt,
-    });
+    reset(buildHydratedPayrollPolicyFormValues(p, fallbackSettings, businessId));
 
     if (p.resolution?.mode) {
       setCanonicalMode(p.resolution.mode);
     }
-  }, [reset]);
+  }, [reset, businessId]);
 
   useEffect(() => {
     let isMounted = true;
@@ -401,51 +370,20 @@ export default function PayrollPoliciesSection() {
         requireAttendanceForPayroll: requireAttendance,
       };
 
-      const savedPolicy = await PayrollPolicyRepository.saveAndActivatePolicy(
+      // P0-A1: Route ALL tax/payroll policy updates exclusively through server API (/api/payroll/tax-policy)
+      // matching exact backend contract (masterEnabled/onaEnabled/ofatmaEnabled + x-idempotency-key + currentPolicy).
+      const savedPolicy = await PayrollPolicyRepository.saveTaxPolicyViaApi({
         businessId,
-        {
-          effectiveFrom: data.effective_from || new Date().toISOString().split("T")[0],
-          frequency: data.frequency,
-          currency: data.currency,
-          standardHoursPerCycle: standardHours,
-          attendanceToleranceHours: attendanceTolerance,
-          workingDaysBasis: workingDaysBasis,
-          overtime: {
-            normalRate: Number(data.ot_rate_normal) || 1.5,
-            holidayRate: Number(data.ot_rate_holiday) || 2.0,
-          },
-          penalties: {
-            lateFixedCents: latePenaltyCents,
-            absencePerDayCents: absencePenaltyCents,
-          },
-          socialContributions: {
-            enabled: enableTaxes,
-            cnssOna: {
-              employeeRate: onaEmpRate,
-              employerRate: onaEmprRate,
-            },
-            ofatmaCns: {
-              employeeRate: ofatmaEmpRate,
-              employerRate: ofatmaEmprRate,
-            },
-          },
-          commissions: {
-            defaultSalesRate: (Number(data.default_commission_rate) || 0) / 100,
-          },
-          survivalFloor: {
-            enabled: enableSurvivalFloor,
-            minimumNetHTG: survivalFloor,
-          },
-          attendance: {
-            excludeWithoutRecords: requireAttendance,
-          },
-          resolution: {
-            mode: canonicalMode,
-          },
-        },
-        { id: "usr_admin", role: "ADMIN" },
-        { baseVersion: activePolicy?.version }
-      );
+        effectiveFrom: data.effective_from || new Date().toISOString().split("T")[0],
+        masterEnabled: enableTaxes,
+        onaEnabled: enableTaxes,
+        ofatmaEnabled: enableTaxes,
+        onaEmployeeRate: onaEmpRate,
+        onaEmployerRate: onaEmprRate,
+        ofatmaEmployeeRate: ofatmaEmpRate,
+        ofatmaEmployerRate: ofatmaEmprRate,
+        reason: "Mise à jour gouvernance paie & taxes via PayrollPoliciesSection"
+      });
 
       setActivePolicy(savedPolicy);
       const storage = getSafeStorage();
@@ -456,74 +394,48 @@ export default function PayrollPoliciesSection() {
         } catch (e) {}
       }
 
-      try {
-        await updateSettings({
-          ...businessSettings,
-          enable_social_taxes: enableTaxes,
-          enableSocialTaxes: enableTaxes,
-          enableTaxes: enableTaxes,
-          enable_survival_floor: enableSurvivalFloor,
-          enableSurvivalFloor: enableSurvivalFloor,
-          survival_floor_htg: survivalFloor,
-          survivalFloor: survivalFloor,
-          require_attendance_for_payroll: requireAttendance,
-          requireAttendanceForPayroll: requireAttendance,
-          payroll: updatedPayroll,
-          payroll_policies: updatedPayrollPolicies,
-          tax_config: {
-            ...(businessSettings?.tax_config || {}),
-            enableTaxes: enableTaxes,
-            enabled: enableTaxes,
-            enable_social_taxes: enableTaxes,
-            cnssRateEmployee: onaEmpRate,
-            cnssRateEmployer: onaEmprRate,
-            cnsRateEmployee: ofatmaEmpRate,
-            cnsRateEmployer: ofatmaEmprRate,
-            survivalFloorHTG: survivalFloor,
-          }
-        });
-
-        await BusinessSettingsRepository.update(businessId, {
-          ...(businessSettings || {}),
-          enable_social_taxes: enableTaxes,
-          enableSocialTaxes: enableTaxes,
-          enableTaxes: enableTaxes,
-          enable_survival_floor: enableSurvivalFloor,
-          enableSurvivalFloor: enableSurvivalFloor,
-          survival_floor_htg: survivalFloor,
-          survivalFloor: survivalFloor,
-          require_attendance_for_payroll: requireAttendance,
-          requireAttendanceForPayroll: requireAttendance,
-          payroll: updatedPayroll,
-          payroll_policies: updatedPayrollPolicies,
-        });
-
-        await BusinessAdministrationRepository.savePayrollPolicy(businessId, {
-          ...updatedPayrollPolicies,
-          policyId: savedPolicy.id,
-          version: savedPolicy.versionLabel,
-          effectiveFrom: savedPolicy.effectiveFrom,
-        });
-
-        BusinessResolver.invalidateCache(businessId);
-      } catch (e) {
-        console.warn("[PayrollPoliciesSection] Settings synchronization warning:", e);
-      }
-
-      const mergedSettings = {
-        ...(businessSettings || {}),
-        payroll: updatedPayroll,
-        payroll_policies: updatedPayrollPolicies,
-        enable_social_taxes: enableTaxes,
-        enableSocialTaxes: enableTaxes,
-        enableTaxes: enableTaxes,
-        enable_survival_floor: enableSurvivalFloor,
-        enableSurvivalFloor: enableSurvivalFloor,
-        survival_floor_htg: survivalFloor,
-        survivalFloor: survivalFloor,
+      // LOT R2-C2 / R3-C / R4-F (P1-2B): Tax/payroll governance is persisted EXCLUSIVELY via PUT /api/payroll/tax-policy.
+      // Non-tax operational preferences (frequency, standard_hours, overtime, penalties, attendance requirement)
+      // are persisted separately without touching any of the 11 protected tax/payroll governance keys,
+      // and merged into `mergedSettings.payroll_operational_config` before `applyPolicyToForm`.
+      const savedOperationalConfig = {
+        frequency: data.frequency,
+        standard_hours: Number(data.standard_hours) || 96,
+        ot_rate_normal: Number(data.ot_rate_normal) || 1.5,
+        ot_rate_holiday: Number(data.ot_rate_holiday) || 2.0,
+        late_penalty_cents: latePenaltyCents,
+        absence_penalty_cents: absencePenaltyCents,
         require_attendance_for_payroll: requireAttendance,
-        requireAttendanceForPayroll: requireAttendance,
       };
+      try {
+        await BusinessSettingsRepository.update(businessId, {
+          require_attendance_for_payroll: requireAttendance,
+          requireAttendanceForPayroll: requireAttendance,
+          payroll_operational_config: savedOperationalConfig,
+        } as any);
+      } catch (opErr) {
+        console.warn("[PayrollPoliciesSection] Non-tax operational settings sync warning:", opErr);
+      }
+      BusinessResolver.invalidateCache(businessId);
+
+      const mergedSettings = buildPostSaveMergedSettings(
+        businessSettings,
+        businessId,
+        savedOperationalConfig,
+        {
+          payroll: updatedPayroll,
+          payroll_policies: updatedPayrollPolicies,
+          enable_social_taxes: enableTaxes,
+          enableSocialTaxes: enableTaxes,
+          enableTaxes: enableTaxes,
+          enable_survival_floor: enableSurvivalFloor,
+          enableSurvivalFloor: enableSurvivalFloor,
+          survival_floor_htg: survivalFloor,
+          survivalFloor: survivalFloor,
+          require_attendance_for_payroll: requireAttendance,
+          requireAttendanceForPayroll: requireAttendance,
+        }
+      );
 
       applyPolicyToForm(savedPolicy, mergedSettings);
 

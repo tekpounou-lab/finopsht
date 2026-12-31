@@ -3,7 +3,8 @@
  * Repository Pattern encapsulation for Firestore `businesses/{businessId}/payroll_input_snapshots`
  */
 
-import { db } from "../lib/firebase";
+import { db, auth } from "../lib/firebase";
+import { safeFetchJson } from "../utils/safeFetch";
 import {
   doc,
   getDoc,
@@ -22,8 +23,29 @@ const LEGACY_COLLECTION = "payroll_inputs_snapshots";
 
 export class PayrollInputSnapshotRepository {
   /**
-   * Save a single snapshot to Firestore
-   * Supports both saveSnapshot(snapshot) and saveSnapshot(businessId, snapshot)
+   * LOT R3-D: Creates the single server-authoritative immutable snapshot via
+   * POST /api/payroll/cycles/:cycleId/snapshot (deterministic ID, SHA-256 hash, Admin SDK).
+   */
+  public static async createAuthoritativeSnapshotViaApi(
+    businessId: string,
+    cycleId: string
+  ): Promise<{ replayed: boolean; snapshot: any }> {
+    if (!auth?.currentUser) {
+      throw new Error("Authentification requise pour créer un snapshot de paie autoritaire.");
+    }
+    return safeFetchJson<{ replayed: boolean; snapshot: any }>(
+      `/api/payroll/cycles/${encodeURIComponent(cycleId)}/snapshot`,
+      {
+        method: "POST",
+        credentials: "include",
+        body: JSON.stringify({ businessId }),
+      }
+    );
+  }
+
+  /**
+   * Save a single client preview snapshot (create-only, deterministic ID, no Date.now() collision,
+   * never marked authoritative — sealing exclusively consumes server-created authoritative snapshots).
    */
   public static async saveSnapshot(arg1: any, arg2?: any): Promise<void> {
     let businessId: string;
@@ -39,22 +61,27 @@ export class PayrollInputSnapshotRepository {
 
     if (!snapshot?.id) return;
     try {
-      const payload = {
+      const primaryRef = doc(db, PRIMARY_COLLECTION, snapshot.id);
+      const existingSnap = await getDoc(primaryRef);
+      if (existingSnap.exists()) {
+        // Immutable: never overwrite or create contradictory timestamped duplicates
+        return;
+      }
+
+      const immutablePayload = {
         ...snapshot,
+        id: snapshot.id,
         business_id: businessId,
         businessId,
+        authoritative: false,
+        source: "CLIENT_PREVIEW",
+        immutable: true,
+        createdAt: (snapshot as any).createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         server_updated_at: serverTimestamp(),
       };
 
-      // Dual write to primary and legacy collection for maximum compatibility
-      const primaryRef = doc(db, PRIMARY_COLLECTION, snapshot.id);
-      const legacyRef = doc(db, LEGACY_COLLECTION, snapshot.id);
-
-      await Promise.all([
-        setDoc(primaryRef, payload, { merge: true }),
-        setDoc(legacyRef, payload, { merge: true }),
-      ]);
+      await setDoc(primaryRef, immutablePayload);
     } catch (err) {
       console.error("[PayrollInputSnapshotRepository] Error saving snapshot:", err);
       throw err;
@@ -62,7 +89,7 @@ export class PayrollInputSnapshotRepository {
   }
 
   /**
-   * Save batch snapshots for a full cycle
+   * Save batch client preview snapshots (create-only, deterministic IDs, no Date.now() suffixes).
    */
   public static async saveSnapshots(businessId: string, snapshots: PayrollInputSnapshot[]): Promise<void> {
     if (!businessId || !snapshots || snapshots.length === 0) return;
@@ -73,14 +100,17 @@ export class PayrollInputSnapshotRepository {
       snapshots.forEach((snap) => {
         const payload = {
           ...snap,
+          id: snap.id,
+          authoritative: false,
+          source: "CLIENT_PREVIEW",
+          immutable: true,
           business_id: businessId,
           businessId,
+          createdAt: (snap as any).createdAt || nowIso,
           updatedAt: nowIso,
         };
         const primaryRef = doc(db, PRIMARY_COLLECTION, snap.id);
-        const legacyRef = doc(db, LEGACY_COLLECTION, snap.id);
-        batch.set(primaryRef, payload, { merge: true });
-        batch.set(legacyRef, payload, { merge: true });
+        batch.set(primaryRef, payload);
       });
 
       await batch.commit();
@@ -153,26 +183,11 @@ export class PayrollInputSnapshotRepository {
   }
 
   /**
-   * Lock all snapshots for a cycle once validated
+   * Lot D: Snapshots are immutable upon creation (`allow update, delete: if false` in firestore.rules).
+   * Locking is enforced server-side during atomic cycle sealing; client-side mutation is intentionally disabled.
    */
-  public static async lockSnapshotsForCycle(businessId: string, cycleId: string): Promise<void> {
-    if (!businessId || !cycleId) return;
-    try {
-      const snapshots = await this.getSnapshotsByCycle(businessId, cycleId);
-      if (snapshots.length === 0) return;
-
-      const batch = writeBatch(db);
-      snapshots.forEach((snap) => {
-        const primaryRef = doc(db, PRIMARY_COLLECTION, snap.id);
-        const legacyRef = doc(db, LEGACY_COLLECTION, snap.id);
-        const updateData = { status: "LOCKED", payrollStatus: "LOCKED", lockedAt: new Date().toISOString() };
-        batch.set(primaryRef, updateData, { merge: true });
-        batch.set(legacyRef, updateData, { merge: true });
-      });
-
-      await batch.commit();
-    } catch (err) {
-      console.error("[PayrollInputSnapshotRepository] Error locking snapshots:", err);
-    }
+  public static async lockSnapshotsForCycle(_businessId: string, _cycleId: string): Promise<void> {
+    // No-op on Client SDK: snapshots are create-only immutable records.
+    return;
   }
 }

@@ -76,7 +76,7 @@ export const PayrollRunTable: React.FC<PayrollRunTableProps> = ({
       
       const hours = (r as any).workedHours !== undefined
         ? (r as any).workedHours
-        : (r.worked_minutes ? Math.round(r.worked_minutes / 60) : 88);
+        : (typeof r.worked_minutes === "number" ? Math.round((r.worked_minutes / 60) * 100) / 100 : 0);
 
       const prime = extractVal(r.overtime_cents, (r as any).primes ?? (r as any).overtimePayout);
       const penalty = extractVal(r.penalties_cents, (r as any).penalties ?? (r as any).absencePenalties);

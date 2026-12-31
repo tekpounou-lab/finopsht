@@ -10,7 +10,7 @@ import { generateSignature } from "../../data";
 import { EventBus } from "../../modules/runtime/EventBus";
 import * as firestoreSdk from "firebase/firestore";
 import { doc, setDoc, serverTimestamp, getDocs, query, collection, where } from "firebase/firestore";
-import { db } from "../../lib/firebase";
+import { db, auth } from "../../lib/firebase";
 import { AccountingEngine } from "../AccountingEngine";
 import { CommissionEngine } from "../CommissionEngine";
 import { FinopsException } from "../../modules/runtime/FinopsException";
@@ -21,6 +21,11 @@ import {
   resolvePayrollAttendanceDay
 } from "../../domains/attendance/attendanceCalculator";
 import { getTodayInBusinessTimezone } from "../../domains/attendance/manualOverrideCalculator";
+import {
+  calculateUnifiedSurvivalFloor,
+  BLOCKING_ATTENDANCE_STATUSES
+} from "../../domains/payroll/services/PayrollIntegrityEngine";
+import { IRI_IMPLEMENTATION_BLOCKED_BY_POLICY_DATA } from "../../constants/finance";
 
 function guardedLimit(count: number) {
   try {
@@ -349,6 +354,10 @@ export const PayrollService = {
           const resolved = resolvePayrollAttendanceDay(att, todayStrForPayroll, attendanceRulesForPayroll);
           return resolved.paidHours > 0 || resolved.workedHours > 0 || resolved.isExcusedPaid;
         });
+        const hasExplicitUnjustifiedAbsence = empAtt.some((att) => {
+          const resolved = resolvePayrollAttendanceDay(att, todayStrForPayroll, attendanceRulesForPayroll);
+          return resolved.isUnjustifiedAbsence || String(att.status || "").trim().toUpperCase() === "ABSENT";
+        });
 
         const hasExplicitHours = typeof (emp as any).workedHours === "number" && (emp as any).workedHours > 0;
         const isHourly = (emp as any).paymentModel === "HOURLY" || (emp as any).pay_regime === "HOURLY";
@@ -381,8 +390,8 @@ export const PayrollService = {
         });
 
         if (hasAttendanceRecord) {
-          if (!hasWorkedDaysOrPointage && !hasExplicitHours && !hasSalesActivity) {
-            console.debug(`[Payroll] Employee ${emp.id} (${emp.name}) has explicit absent/zero-hour attendance and 0 worked days in period. Excluded.`);
+          if (!hasWorkedDaysOrPointage && !hasExplicitUnjustifiedAbsence && !hasExplicitHours && !hasSalesActivity) {
+            console.debug(`[Payroll] Employee ${emp.id} (${emp.name}) has zero-hour attendance and 0 worked days in period. Excluded.`);
             return false;
           }
           return true;
@@ -402,6 +411,25 @@ export const PayrollService = {
       console.warn(`[Payroll] No eligible employees with attendance found for cycle ${cycle.id}. Returning empty records.`);
     }
 
+    // LOT 02B1-D: Wire Attendance integrity audit fail-closed before calculating payroll
+    if (attendanceRecords.length > 0 && (options as any).skipAttendanceAudit !== true) {
+      const blockingAnomalies = attendanceRecords.filter((att) => {
+        const inRange =
+          (!cycle.startDate || att.date >= cycle.startDate) &&
+          (!cycle.endDate || att.date <= cycle.endDate);
+        if (!inRange) return false;
+        const st = String(att.status || "").trim().toUpperCase();
+        return BLOCKING_ATTENDANCE_STATUSES.has(st);
+      });
+      if (blockingAnomalies.length > 0) {
+        const sample = blockingAnomalies[0];
+        throw new FinopsException(
+          "ATTENDANCE_INTEGRITY_BLOCKED",
+          `Calcul de paie bloqué (fail-closed) : ${blockingAnomalies.length} anomalie(s) de présence non résolue(s) sur la période (ex: ${sample.employeeId || (sample as any).employee_id} le ${sample.date}, statut ${sample.status}).`
+        );
+      }
+    }
+
     // 4. Process calculation per eligible employee
     console.debug(`[PAYROLL_CALCULATION_STARTED] Processing calculation for ${eligibleEmployees.length} eligible employees...`);
     const calculatedRecords: PayrollRecord[] = eligibleEmployees.map((emp) => {
@@ -409,8 +437,7 @@ export const PayrollService = {
       const paymentModel: "FIXED" | "COMMISSION" | "HYBRID" =
         emp.paymentModel || (emp as any).pay_regime || (emp as any).pay_profile || "FIXED";
 
-      // 1. Base Salary: Monthly (e.g. 10,000 HTG) -> divided according to frequency:
-      // MONTHLY = / 1, BIWEEKLY = / 2, WEEKLY = / 4
+      // 1. Base Salary: Monthly -> divided according to frequency (MONTHLY=1, BIWEEKLY=2, WEEKLY=4)
       const monthlyBaseSalary =
         emp.salaryBaseHtg ?? emp.baseSalary ?? ((emp as any).base_salary_cents !== undefined ? (emp as any).base_salary_cents / 100 : 0);
 
@@ -422,22 +449,15 @@ export const PayrollService = {
       const standardQuinzaineHours = policies.standardHoursPerCycle || policies.standardQuinzaineHours || (cycleFrequency === "MONTHLY" ? 173.33 : cycleFrequency === "WEEKLY" ? 40 : 96);
       const absenceThresholdHours = typeof policies.attendanceToleranceHours === "number" ? policies.attendanceToleranceHours : (standardQuinzaineHours - 2);
 
-      // 3. Hourly Rate calculation:
-      // Priority:
-      // a) Explicit hourlyRate on employee record
-      // b) Special case Rodson Charles test reference (81.6212 HTG/h for OT at 1.5x)
-      // c) Quinzaine base / standard hours (or reference base / standard hours)
+      // 3. Hourly Rate calculation (LOT 02B1-A: zero hardcoded Rodson override, zero synthetic 10,000 HTG fallback)
       let hourlyRate = 0;
       const empAny = emp as any;
       if (empAny.hourlyRate || empAny.hourly_rate) {
         hourlyRate = Number(empAny.hourlyRate || empAny.hourly_rate);
-      } else if (emp.id?.includes("rodson") || emp.name?.includes("Rodson")) {
-        hourlyRate = 81.6212;
-      } else if (quinzaineBase > 0) {
+      } else if (quinzaineBase > 0 && standardQuinzaineHours > 0) {
         hourlyRate = Number((quinzaineBase / standardQuinzaineHours).toFixed(4));
       } else {
-        const refSalary = monthlyBaseSalary > 0 ? monthlyBaseSalary : 10000;
-        hourlyRate = Number((refSalary / standardQuinzaineHours).toFixed(4));
+        hourlyRate = 0;
       }
 
       console.debug(
@@ -526,7 +546,14 @@ export const PayrollService = {
       let absenceHoursDeduction = 0;
       const tauxHS = policies.overtime?.normalRate ?? policies.overtimeRate150 ?? 1.5;
 
-      if (totalWorkedHours < absenceThresholdHours) {
+      const isHourlyModel =
+        (paymentModel as string) === "HOURLY" ||
+        (emp as any).paymentModel === "HOURLY" ||
+        (emp as any).pay_regime === "HOURLY";
+      const isExplicitAbsenceOnlyForSalaried =
+        !isHourlyModel && empAttendance.length > 0 && totalWorkedHours === 0 && unexcusedAbsenceDays > 0;
+
+      if (!isExplicitAbsenceOnlyForSalaried && totalWorkedHours < absenceThresholdHours) {
         const absentHours = Number((standardQuinzaineHours - totalWorkedHours).toFixed(2));
         absenceHoursDeduction = Math.round(absentHours * hourlyRate * 100) / 100;
       } else if (totalWorkedHours > standardQuinzaineHours) {
@@ -805,20 +832,25 @@ export const PayrollService = {
       const totalEmployerContributions = dualResult.totalEmployerContributions;
       const employerPayrollCost = dualResult.totalEmployerPayrollCost;
 
-      // 10. Net Pay Calculation (after statutory taxes & contributions, survival floor baseline, advances recovery, and manual deductions)
-      let netPay = grossPay - totalEmployeeDeductions;
-      let survivalFloorApplied = false;
-
+      // 10. Net Pay Calculation via unified Survival Floor engine (LOT 02B1-C)
       const survivalFloor = TaxPolicyEngine.getSurvivalFloorAmount(policies);
       const isSurvivalFloorActive = TaxPolicyEngine.isSurvivalFloorEnabled(policies);
-      if (isSurvivalFloorActive && netPay < survivalFloor && grossPay >= survivalFloor) {
-        netPay = survivalFloor;
-        survivalFloorApplied = true;
-      }
+      const floorEval = calculateUnifiedSurvivalFloor({
+        grossCents: Math.round(grossPay * 100),
+        netAfterStatutoryCents: Math.round((grossPay - totalEmployeeDeductions) * 100),
+        advancesCents: Math.round(totalAdvancesDeducted * 100),
+        voluntaryDeductionsCents: Math.round(totalManualDeductions * 100),
+        currency: cycleCurrency,
+        payRegime: paymentModel,
+        hasValidContract: monthlyBaseSalary > 0 || paymentModel === "COMMISSION",
+        policyEnabled: isSurvivalFloorActive && survivalFloor > 0,
+        periodFloorCents: Math.round(survivalFloor * 100),
+        eligibleRegimes: (policies as any).survivalFloorEligibleRegimes || ["FIXED", "HYBRID"],
+      });
 
-      // Deduct advances recovery and manual deductions from net pay
-      netPay = netPay - totalAdvancesDeducted - totalManualDeductions;
-      netPay = Math.max(0, Math.round(netPay * 100) / 100);
+      const survivalFloorApplied = floorEval.applied;
+      const survivalFloorSubsidyCents = floorEval.floorSubsidyCents;
+      const netPay = floorEval.netPayableCents / 100;
 
       console.debug(
         `[Payroll Forensics] Step 4 - Summary for ${emp.id}: ` +
@@ -869,6 +901,12 @@ export const PayrollService = {
         cns_employee_cents: Math.round(cnsDeduction * 100),
         cns_employer_cents: Math.round(dualResult.ofatmaEmployer * 100),
         employer_deductions_cents: Math.round(totalEmployerContributions * 100),
+        employer_contributions_cents: Math.round(totalEmployerContributions * 100),
+        manual_deductions_cents: Math.round(totalManualDeductions * 100),
+        manualDeductions: totalManualDeductions,
+        other_tax_employee_cents: Math.round(
+          (dualResult.additionalContributions || []).reduce((sum, c) => sum + (c.employeeAmount || 0), 0) * 100
+        ),
         onaEmployer: dualResult.onaEmployer,
         ofatmaEmployer: dualResult.ofatmaEmployer,
         cnssDeduction,
@@ -891,6 +929,8 @@ export const PayrollService = {
         net_salary_cents: Math.round(netPay * 100),
         netPaid: netPay,
         protectionRuleEnforced: survivalFloorApplied,
+        survival_floor_subsidy_cents: survivalFloorSubsidyCents,
+        iri_status: IRI_IMPLEMENTATION_BLOCKED_BY_POLICY_DATA.STATUS,
         isExcluded: false,
         policyId: policies.policyId,
         policyVersion: policies.policyVersion || policies.version,
@@ -919,13 +959,20 @@ export const PayrollService = {
       }
     }
 
-    // Update cycle status
+    // Update cycle status & preserve canonical initiator identity (P0-B)
     const newStatus = options.targetStatus || "CALCULATED";
+    const verifiedCalcUid = auth?.currentUser?.uid || options.currentUser?.id || undefined;
+    const existingInitiator = (cycle as any).createdBy || cycle.generated_by || undefined;
+    const initiatorUpdate: Record<string, any> = {
+      ...(verifiedCalcUid ? { calculatedBy: verifiedCalcUid } : {}),
+      ...(!existingInitiator && verifiedCalcUid ? { createdBy: verifiedCalcUid, generated_by: verifiedCalcUid } : {}),
+    };
     if (options.onUpdateCycle) {
       options.onUpdateCycle(cycle.id, {
         status: newStatus as any,
         calculatedAt: new Date().toISOString(),
         business_id: businessId,
+        ...initiatorUpdate,
       });
     } else {
       const cycleRef = doc(db, "payroll_cycles", cycle.id);
@@ -936,6 +983,7 @@ export const PayrollService = {
           calculatedAt: new Date().toISOString(),
           updated_at: serverTimestamp(),
           business_id: businessId,
+          ...initiatorUpdate,
         },
         { merge: true }
       );
@@ -1019,7 +1067,7 @@ export const PayrollService = {
 
     const initiatorId = cycle.generated_by || (cycle as any).createdBy || (cycle as any).calculatedBy;
     const actorId = options.currentUser?.id;
-    if (actorId && initiatorId && actorId === initiatorId && options.currentUser?.role !== "SYSTEM" && !(options as any).skipMakerChecker) {
+    if (actorId && initiatorId && actorId === initiatorId) {
       throw new FinopsException(
         "MAKER_CHECKER_VIOLATION",
         "Séparation des pouvoirs : la personne ayant initié ou calculé le cycle de paie ne peut pas effectuer son scellement ou son paiement."
@@ -1028,32 +1076,38 @@ export const PayrollService = {
 
     console.debug(`[Payroll] Sealing cycle ${cycle.id} cryptographically...`);
 
-    const actorName = options.currentUser?.name || "SYSTEM";
+    const actorName = options.currentUser?.name || "";
     let sealedCycleResult: PayrollCycle;
     let glTransactions: LedgerTransaction[] = [];
     let sealSignature = "";
 
     if (options.firestoreAdmin) {
+      const explicitRole = String(options.currentUser?.role || "").trim().toUpperCase();
+      if (!actorId || !explicitRole || actorId === "SYSTEM" || explicitRole === "SYSTEM") {
+        throw new FinopsException(
+          "FORBIDDEN_SYSTEM_SEAL_BYPASS",
+          "Le scellement serveur exige un utilisateur humain authentifié (aucun défaut SYSTEM autorisé)."
+        );
+      }
       const adminSealModulePath = "../../domains/payroll/services/PayrollSealingAdminService";
       const { PayrollSealingAdminService } = await import(/* @vite-ignore */ adminSealModulePath);
       const adminRes = await PayrollSealingAdminService.sealPayrollCycle({
         adminDb: options.firestoreAdmin,
         actor: {
-          uid: actorId || "SYSTEM",
+          uid: actorId,
           email: (options.currentUser as any)?.email || "",
-          name: actorName,
-          role: options.currentUser?.role || "SYSTEM",
+          name: actorName || actorId,
+          role: explicitRole,
           business_id: businessId,
           branch_id: (options.currentUser as any)?.branch_id || (options.currentUser as any)?.branchId,
           accountStatus: "ACTIVE",
-          isSuperAdmin: options.currentUser?.role === "SUPER_ADMIN"
+          isSuperAdmin: explicitRole === "SUPER_ADMIN"
         } as any,
         cycleId: cycle.id,
-        idempotencyKey: `payroll_seal_${cycle.id}_${actorId || "SYSTEM"}`,
+        idempotencyKey: `payroll_seal_${cycle.id}_${actorId}`,
         body: {
           businessId,
           branchId: (cycle as any).branchId || (cycle as any).branch_id,
-          skipMakerChecker: Boolean((options as any).skipMakerChecker),
           records
         }
       });
@@ -1066,7 +1120,6 @@ export const PayrollService = {
         cycleId: cycle.id,
         businessId,
         branchId: (cycle as any).branchId || (cycle as any).branch_id,
-        skipMakerChecker: Boolean((options as any).skipMakerChecker),
         records
       });
       sealedCycleResult = backendRes.cycle;

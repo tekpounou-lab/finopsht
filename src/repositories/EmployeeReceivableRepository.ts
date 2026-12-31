@@ -5,19 +5,15 @@ import {
   getDocs,
   doc,
   getDoc,
-  setDoc,
-  updateDoc,
-  serverTimestamp,
 } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "../lib/firebase";
-import { LedgerRepository } from "./LedgerRepository";
+import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
+import { safeFetchJson } from "../utils/safeFetch";
 import {
   EmployeeReceivable,
   EmployeeReceivableRepayment,
   LedgerTransaction,
 } from "../types";
 import {
-  EmployeeReceivableService,
   ApproveProposalParams,
   RecordRepaymentParams,
   resolveReceivableTenantId,
@@ -104,76 +100,137 @@ export const EmployeeReceivableRepository = {
   },
 
   /**
-   * Saves or updates an employee receivable in Firestore.
-   */
-  async saveReceivable(receivable: EmployeeReceivable): Promise<void> {
-    if (!receivable.id) {
-      throw new FinopsException("INVALID_RECEIVABLE_ID", "ID de créance requis pour la persistance.");
-    }
-    const docRef = doc(db, COLLECTION, receivable.id);
-    try {
-      await setDoc(docRef, { ...receivable, updatedAt: new Date().toISOString() }, { merge: true });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${COLLECTION}/${receivable.id}`);
-    }
-  },
-
-  /**
-   * Approves an overpayment recovery proposal with Maker-Checker validation and persists the result.
+   * P0-A2 / P1-B2 / P1-B3: Approves an overpayment recovery proposal via server Admin SDK route
+   * POST /api/payroll/receivables/approve using safeFetchJson (Bearer + CSRF + FTDS + idempotency).
+   * Direct Client SDK writes (saveReceivable) have been removed.
    */
   async approveProposal(
     receivableId: string,
-    params: ApproveProposalParams,
-    existingProposal?: EmployeeReceivable
+    params: ApproveProposalParams & { idempotencyKey?: string },
+    _existingProposal?: EmployeeReceivable
   ): Promise<{
     approvedReceivable: EmployeeReceivable;
     ledgerTransactions: LedgerTransaction[];
   }> {
-    const proposal = existingProposal || (await this.getReceivableById(receivableId));
-    if (!proposal) {
-      throw new FinopsException("RECEIVABLE_NOT_FOUND", `Proposition de recouvrement ${receivableId} introuvable.`);
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new FinopsException(
+        "UNAUTHENTICATED",
+        "Authentification requise pour approuver une proposition de recouvrement."
+      );
     }
 
-    // Call domain service for validation, Maker-Checker rules, GL balance checks
-    const { approvedReceivable, journalEntry, ledgerTransactions } =
-      EmployeeReceivableService.approveProposal(proposal, params);
+    const idempotencyKey =
+      params.idempotencyKey && params.idempotencyKey.trim().length >= 8
+        ? params.idempotencyKey.trim()
+        : `rec_approve_${receivableId}_${currentUser.uid}`;
 
-    // Persist approved receivable
-    await this.saveReceivable(approvedReceivable);
+    try {
+      const data = await safeFetchJson<{
+        approvedReceivable: EmployeeReceivable;
+        ledgerTransactions?: LedgerTransaction[];
+      }>("/api/payroll/receivables/approve", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "x-idempotency-key": idempotencyKey,
+        },
+        body: JSON.stringify({
+          receivableId,
+          businessId: params.businessId,
+          approvalReason: params.approvalReason,
+        }),
+      });
 
-    // Persist resulting ledger transactions via backend-owned LedgerRepository
-    if (ledgerTransactions.length > 0) {
-      await LedgerRepository.batchSave(ledgerTransactions);
+      return {
+        approvedReceivable: data.approvedReceivable,
+        ledgerTransactions: data.ledgerTransactions || [],
+      };
+    } catch (err: any) {
+      if (err instanceof FinopsException) throw err;
+      throw new FinopsException(
+        err?.code || "RECEIVABLE_APPROVAL_FAILED",
+        err?.message || "Échec d'approbation de la créance."
+      );
     }
-
-    return { approvedReceivable, ledgerTransactions };
   },
 
   /**
-   * Records an employee repayment against an approved receivable and persists repayment & GL entries.
+   * LOT R2-C1: Generates a unique per-user-operation idempotency key that callers MUST store
+   * for the duration of a single submission attempt (reused on retries of the same attempt,
+   * regenerated for a distinct subsequent partial repayment of the same amount).
+   */
+  createOperationIdempotencyKey(
+    operation: "approve" | "repayment",
+    receivableId: string
+  ): string {
+    const rand =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    return `rec_${operation}_${receivableId}_${rand}`;
+  },
+
+  /**
+   * LOT R2-C1 / P0-A2 / P1-B2: Records an employee repayment via server Admin SDK route
+   * POST /api/payroll/receivables/repayment using safeFetchJson (Bearer + CSRF + FTDS + idempotency).
+   * Requires an explicit per-operation `idempotencyKey` (no deterministic amount-based fallback
+   * that would block a legitimate second partial repayment of the same amount).
    */
   async recordRepayment(
     receivableId: string,
-    params: RecordRepaymentParams,
-    existingReceivable?: EmployeeReceivable
+    params: RecordRepaymentParams & { idempotencyKey: string },
+    _existingReceivable?: EmployeeReceivable
   ): Promise<{
     updatedReceivable: EmployeeReceivable;
     repayment: EmployeeReceivableRepayment;
   }> {
-    const receivable = existingReceivable || (await this.getReceivableById(receivableId));
-    if (!receivable) {
-      throw new FinopsException("RECEIVABLE_NOT_FOUND", `Créance employé ${receivableId} introuvable.`);
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new FinopsException(
+        "UNAUTHENTICATED",
+        "Authentification requise pour enregistrer un remboursement salarial."
+      );
     }
 
-    // Call domain service to execute repayment reconciliation and create GL entries
-    const { updatedReceivable, repayment, journalEntry } = EmployeeReceivableService.recordRepayment(
-      receivable,
-      params
-    );
+    const idempotencyKey =
+      typeof params.idempotencyKey === "string" ? params.idempotencyKey.trim() : "";
+    if (idempotencyKey.length < 8 || idempotencyKey.length > 128) {
+      throw new FinopsException(
+        "MISSING_IDEMPOTENCY_KEY",
+        "Une clé d'idempotence par opération (8 à 128 caractères) est obligatoire pour enregistrer un remboursement."
+      );
+    }
 
-    // Persist updated receivable state with repayment record
-    await this.saveReceivable(updatedReceivable);
+    try {
+      const data = await safeFetchJson<{
+        updatedReceivable: EmployeeReceivable;
+        repayment: EmployeeReceivableRepayment;
+      }>("/api/payroll/receivables/repayment", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "x-idempotency-key": idempotencyKey,
+        },
+        body: JSON.stringify({
+          receivableId,
+          businessId: params.businessId,
+          amount: params.amount,
+          paymentMethod: params.paymentMethod,
+          notes: params.notes,
+        }),
+      });
 
-    return { updatedReceivable, repayment };
+      return {
+        updatedReceivable: data.updatedReceivable,
+        repayment: data.repayment,
+      };
+    } catch (err: any) {
+      if (err instanceof FinopsException) throw err;
+      throw new FinopsException(
+        err?.code || "RECEIVABLE_REPAYMENT_FAILED",
+        err?.message || "Échec d'enregistrement du remboursement."
+      );
+    }
   },
 };

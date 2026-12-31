@@ -340,7 +340,7 @@ describe("FINOPS Gate 10 — P0/P1/P2 Security & Payroll Integrity Remediation",
 
       // Auditor must NOT have client write privileges
       const ledgerBlock = extractMatchBlock("ledger_transactions/");
-      expect(ledgerBlock).toContain("isTenantAuditor(getBusinessId(resource.data))");
+      expect(ledgerBlock).toContain("canReadLedgerTransaction(resource.data)");
       expect(ledgerBlock).toContain("allow create, update, delete: if false");
     });
 

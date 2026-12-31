@@ -3288,90 +3288,52 @@ export async function createApp() {
   app.post("/api/payroll/receivables/approve", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
     try {
       const { receivableId, businessId: bodyBizId, approver, approvalReason } = req.body || {};
-      if (!receivableId || typeof receivableId !== "string") {
-        return res.status(400).json({ error: "MISSING_RECEIVABLE_ID", message: "Missing receivableId." });
-      }
-
       const businessId = resolveServerRouteTenant(req, res, bodyBizId);
       if (!businessId) return;
 
-      const userRole = (req.user!.role || "").toUpperCase();
-      if (!req.user!.isSuperAdmin && !RECEIVABLE_APPROVE_ROLES.has(userRole)) {
-        return res.status(403).json({
-          error: "FORBIDDEN_ROLE",
-          message: `Role '${req.user!.role}' is not authorized to approve employee receivable proposals.`
-        });
-      }
-
-      if (approver?.id && approver.id !== req.user!.uid) {
-        return res.status(403).json({
-          error: "IDENTITY_SPOOFING_DETECTED",
-          message: "approver.id must match the authenticated user."
-        });
-      }
-
-      const verifiedApprover = {
-        id: req.user!.uid,
-        name: req.user!.email || req.user!.uid,
-        role: req.user!.isSuperAdmin ? "SUPER_ADMIN" : userRole
-      };
-
-      const { EmployeeReceivableService } = await import("./src/services/payroll/EmployeeReceivableService");
-      const { FinopsException } = await import("./src/modules/runtime/FinopsException");
-      const firestore = getAdminFirestore();
-
-      const result = await firestore.runTransaction(async (transaction) => {
-        const recRef = firestore.collection("employee_receivables").doc(receivableId);
-        const recSnap = await transaction.get(recRef);
-        if (!recSnap.exists) {
-          throw new FinopsException("RECEIVABLE_NOT_FOUND", `Proposition de recouvrement ${receivableId} introuvable.`);
-        }
-        const proposal = { id: recSnap.id, ...recSnap.data() } as any;
-        const proposalBizId = resolveReceivableTenantId(proposal);
-        if (!proposalBizId || proposalBizId !== businessId) {
-          throw new FinopsException(
-            "TENANT_ISOLATION_VIOLATION",
-            `La créance (${receivableId}) n'appartient pas à l'entreprise (${businessId}).`
-          );
-        }
-
-        const approved = EmployeeReceivableService.approveProposal(proposal, {
-          receivableId,
-          businessId,
-          approver: verifiedApprover,
-          approvalReason
-        });
-
-        transaction.set(recRef, approved.approvedReceivable, { merge: true });
-        if (approved.journalEntry) {
-          transaction.set(
-            firestore.collection("journal_entries").doc(approved.journalEntry.id),
-            approved.journalEntry,
-            { merge: true }
-          );
-        }
-        for (const tx of approved.ledgerTransactions) {
-          transaction.set(firestore.collection("ledger_transactions").doc(tx.id), tx, { merge: true });
-        }
-        return approved;
+      const { EmployeeReceivableAdminService } = await import("./src/domains/payroll/services/EmployeeReceivableAdminService");
+      const result = await EmployeeReceivableAdminService.approveProposalWithAdmin({
+        adminDb: getAdminFirestore(),
+        actor: {
+          uid: req.user!.uid,
+          email: req.user!.email,
+          role: req.user!.role || "",
+          isSuperAdmin: Boolean(req.user!.isSuperAdmin),
+          business_id: req.user!.business_id,
+        },
+        businessId,
+        receivableId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        approverClaimedId: approver?.id,
+        approvalReason,
       });
 
       res.json({ success: true, ...result });
     } catch (error: any) {
       console.error("[Receivables API] Approval error:", error);
       const code = error?.code || "";
+      if (code === "IDEMPOTENCY_KEY_CONFLICT") {
+        return res.status(409).json({ error: code, message: error?.message || "Idempotency key conflict." });
+      }
       if (
         code === "TENANT_ISOLATION_VIOLATION" ||
         code === "SEGREGATION_OF_DUTIES_VIOLATION" ||
-        code === "UNAUTHORIZED_APPROVER"
+        code === "UNAUTHORIZED_APPROVER" ||
+        code === "FORBIDDEN_ROLE" ||
+        code === "IDENTITY_SPOOFING_DETECTED"
       ) {
         return res.status(403).json({ error: code, message: "Approval forbidden by security policy." });
       }
       if (code === "RECEIVABLE_NOT_FOUND") {
         return res.status(404).json({ error: code, message: "Receivable proposal not found." });
       }
-      if (code === "INVALID_STATUS_TRANSITION" || code === "INVALID_ACCOUNT_MAPPING") {
-        return res.status(400).json({ error: code, message: "Invalid receivable status or account mapping." });
+      if (
+        code === "MISSING_IDEMPOTENCY_KEY" ||
+        code === "MISSING_RECEIVABLE_ID" ||
+        code === "INVALID_STATUS_TRANSITION" ||
+        code === "INVALID_ACCOUNT_MAPPING"
+      ) {
+        return res.status(400).json({ error: code, message: error?.message || "Invalid receivable approval request." });
       }
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to approve receivable proposal." });
     }
@@ -3386,96 +3348,55 @@ export async function createApp() {
           : amountCents !== undefined
             ? Number(amountCents) / 100
             : NaN;
-      if (!receivableId || typeof receivableId !== "string" || !Number.isFinite(numericAmount) || numericAmount <= 0) {
-        return res.status(400).json({ error: "MISSING_REPAYMENT_PARAMS", message: "Valid receivableId and positive amount are required." });
-      }
 
       const businessId = resolveServerRouteTenant(req, res, bodyBizId);
       if (!businessId) return;
 
-      const userRole = (req.user!.role || "").toUpperCase();
-      if (!req.user!.isSuperAdmin && !RECEIVABLE_REPAYMENT_ROLES.has(userRole)) {
-        return res.status(403).json({
-          error: "FORBIDDEN_ROLE",
-          message: `Role '${req.user!.role}' is not authorized to record employee receivable repayments.`
-        });
-      }
-
-      if (recordedBy?.id && recordedBy.id !== req.user!.uid) {
-        return res.status(403).json({
-          error: "IDENTITY_SPOOFING_DETECTED",
-          message: "recordedBy.id must match the authenticated user."
-        });
-      }
-
-      const verifiedRecorder = {
-        id: req.user!.uid,
-        name: req.user!.email || req.user!.uid,
-        role: req.user!.isSuperAdmin ? "SUPER_ADMIN" : userRole
-      };
-
-      const { EmployeeReceivableService } = await import("./src/services/payroll/EmployeeReceivableService");
-      const { FinopsException } = await import("./src/modules/runtime/FinopsException");
-      const firestore = getAdminFirestore();
-
-      const result = await firestore.runTransaction(async (transaction) => {
-        const recRef = firestore.collection("employee_receivables").doc(receivableId);
-        const recSnap = await transaction.get(recRef);
-        if (!recSnap.exists) {
-          throw new FinopsException("RECEIVABLE_NOT_FOUND", `Créance employé ${receivableId} introuvable.`);
-        }
-        const existingReceivable = { id: recSnap.id, ...recSnap.data() } as any;
-        const recBizId = resolveReceivableTenantId(existingReceivable);
-        if (!recBizId || recBizId !== businessId) {
-          throw new FinopsException(
-            "TENANT_ISOLATION_VIOLATION",
-            `La créance (${receivableId}) n'appartient pas à l'entreprise (${businessId}).`
-          );
-        }
-
-        const reconciled = EmployeeReceivableService.recordRepayment(existingReceivable, {
-          receivableId,
-          businessId,
-          amount: numericAmount,
-          paymentMethod: paymentMethod || method || "BANK",
-          recordedBy: verifiedRecorder,
-          notes
-        });
-
-        transaction.set(recRef, reconciled.updatedReceivable, { merge: true });
-        if (reconciled.journalEntry) {
-          transaction.set(
-            firestore.collection("journal_entries").doc(reconciled.journalEntry.id),
-            reconciled.journalEntry,
-            { merge: true }
-          );
-        }
-        if (reconciled.ledgerTransaction) {
-          transaction.set(
-            firestore.collection("ledger_transactions").doc(reconciled.ledgerTransaction.id),
-            reconciled.ledgerTransaction,
-            { merge: true }
-          );
-        }
-        return reconciled;
+      const { EmployeeReceivableAdminService } = await import("./src/domains/payroll/services/EmployeeReceivableAdminService");
+      const result = await EmployeeReceivableAdminService.recordRepaymentWithAdmin({
+        adminDb: getAdminFirestore(),
+        actor: {
+          uid: req.user!.uid,
+          email: req.user!.email,
+          role: req.user!.role || "",
+          isSuperAdmin: Boolean(req.user!.isSuperAdmin),
+          business_id: req.user!.business_id,
+        },
+        businessId,
+        receivableId,
+        amount: numericAmount,
+        paymentMethod: paymentMethod || method || "BANK",
+        notes,
+        recordedByClaimedId: recordedBy?.id,
+        idempotencyKey: resolveIdempotencyKey(req),
       });
 
       res.json({ success: true, ...result });
     } catch (error: any) {
       console.error("[Receivables API] Repayment error:", error);
       const code = error?.code || "";
-      if (code === "TENANT_ISOLATION_VIOLATION" || code === "FORBIDDEN_ROLE") {
+      if (code === "IDEMPOTENCY_KEY_CONFLICT") {
+        return res.status(409).json({ error: code, message: error?.message || "Idempotency key conflict." });
+      }
+      if (
+        code === "TENANT_ISOLATION_VIOLATION" ||
+        code === "FORBIDDEN_ROLE" ||
+        code === "IDENTITY_SPOOFING_DETECTED"
+      ) {
         return res.status(403).json({ error: code, message: "Repayment forbidden by security policy." });
       }
       if (code === "RECEIVABLE_NOT_FOUND") {
         return res.status(404).json({ error: code, message: "Receivable not found." });
       }
       if (
+        code === "MISSING_IDEMPOTENCY_KEY" ||
+        code === "MISSING_REPAYMENT_PARAMS" ||
         code === "RECEIVABLE_NOT_ACTIVE" ||
         code === "INVALID_REPAYMENT_AMOUNT" ||
-        code === "OVERPAYMENT_REJECTED"
+        code === "OVERPAYMENT_REJECTED" ||
+        code === "INVALID_STATUS_TRANSITION"
       ) {
-        return res.status(400).json({ error: code, message: "Invalid repayment parameters or state." });
+        return res.status(400).json({ error: code, message: error?.message || "Invalid repayment parameters or state." });
       }
       res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "Failed to record repayment." });
     }
@@ -4212,6 +4133,89 @@ export async function createApp() {
         error: code,
         code,
         message: error?.message || "Failed to revoke employee badge."
+      });
+    }
+  });
+
+  // LOT R2-A2: Backend-owned Atomic Payroll Cycle Creation with transactional period locks
+  app.post("/api/payroll/cycles", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body || {};
+      const businessId = resolveServerRouteTenant(req, res, body.businessId ?? body.business_id);
+      if (!businessId) return;
+
+      const { PayrollCycleAdminService } = await import("./src/domains/payroll/services/PayrollCycleAdminService");
+      const result = await PayrollCycleAdminService.createCycleWithAdmin({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        businessId,
+        idempotencyKey: resolveIdempotencyKey(req),
+        body,
+      });
+      return res.status(result.replayed ? 200 : 201).json({
+        success: true,
+        ...result,
+      });
+    } catch (error: any) {
+      const code = error?.code || "PAYROLL_CYCLE_CREATE_FAILED";
+      const status =
+        code === "PAYROLL_PERIOD_OVERLAP" || code === "IDEMPOTENCY_KEY_CONFLICT" || code === "DUPLICATE_CYCLE_ID"
+          ? 409
+          : code === "FORBIDDEN_ROLE" || code === "FORBIDDEN_TENANT_ACCESS" || code === "ROLE_SPOOFING_DETECTED"
+            ? 403
+            : code === "INVALID_PAYROLL_PERIOD" || code === "INVALID_CURRENCY" || code === "PAYROLL_PERIOD_TOO_LONG" || code === "MISSING_BUSINESS_ID"
+              ? 400
+              : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to create payroll cycle.",
+      });
+    }
+  });
+
+  // LOT R3-D: Backend-owned Authoritative Immutable Payroll Snapshot Creation
+  app.post("/api/payroll/cycles/:cycleId/snapshot", authenticateToken, requireActiveUniqueSession, requireTrustedOperationalDevice, requireModuleEntitlement("payroll"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body || {};
+      const businessId = resolveServerRouteTenant(req, res, body.businessId ?? body.business_id);
+      if (!businessId) return;
+
+      const { PayrollSnapshotAdminService } = await import("./src/domains/payroll/services/PayrollSnapshotAdminService");
+      const result = await PayrollSnapshotAdminService.createAuthoritativeSnapshotWithAdmin({
+        adminDb: getAdminFirestore(),
+        actor: req.user,
+        businessId,
+        cycleId: req.params.cycleId,
+      });
+      return res.status(result.replayed ? 200 : 201).json({
+        success: true,
+        ...result,
+      });
+    } catch (error: any) {
+      const code = error?.code || "PAYROLL_SNAPSHOT_CREATE_FAILED";
+      const status =
+        code === "PAYROLL_CYCLE_NOT_FOUND"
+          ? 404
+          : code === "SNAPSHOT_CONFLICT"
+            ? 409
+            : code === "FORBIDDEN_ROLE" || code === "FORBIDDEN_TENANT_ACCESS"
+              ? 403
+              : code === "EMPTY_PAYROLL_RECORDS" ||
+                  code === "INVALID_PAYROLL_PERIOD" ||
+                  code === "INVALID_CURRENCY" ||
+                  code === "INVALID_CYCLE_STATUS" ||
+                  code === "INVALID_SNAPSHOT_NUMERIC" ||
+                  code === "PAYROLL_TX_LIMIT_EXCEEDED" ||
+                  code === "MISSING_SNAPSHOT_PARAMS"
+                ? 400
+                : mapLedgerErrorToStatus(code);
+      return res.status(status).json({
+        success: false,
+        error: code,
+        code,
+        message: error?.message || "Failed to create authoritative payroll snapshot.",
       });
     }
   });

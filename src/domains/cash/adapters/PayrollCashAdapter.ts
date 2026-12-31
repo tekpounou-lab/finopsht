@@ -82,39 +82,37 @@ export class PayrollCashAdapter {
       };
     }
 
-    // Document-level Exclusion: emp_legacy_002 has unresolved identity mismatch and must not be processed
-    const employeeId = record.employeeId || (record as any).employee_id;
-    if (employeeId === "emp_legacy_002") {
+    // Tenant-scoped explicit exclusion flag (no global hardcoded employee IDs)
+    if (Boolean((record as any).cashExcluded) || Boolean((record as any).identityConflict)) {
       return {
         status: "INVALID",
         sourceModule: "PAYROLL",
         sourceId,
-        rejectionReason: "Excluded employee: emp_legacy_002 has an unresolved identity conflict and is excluded from cash processing",
-        errors: ["emp_legacy_002 identity conflict unresolved"],
+        rejectionReason: "Excluded record: tenant-scoped cash exclusion or unresolved identity conflict flag is set",
+        errors: ["record excluded from cash processing by tenant flag"],
       };
     }
 
-    // 2. Status & Settlement Verification
-    // A payroll record is considered paid only if its status is PAID or SEALED,
-    // or if the parent cycle is PAID / SEALED with a disbursement execution.
-    const isRecordPaid = record.status === "PAID" || record.status === "SEALED";
-    const isCyclePaid = options.cycle?.status === "PAID" || options.cycle?.status === "SEALED" || !!options.cycle?.disbursedAt;
+    // 2. Status & Settlement Verification (P0-E: SEALED is accrual recognition ONLY, NEVER cash paid)
+    // A payroll record is considered disbursed ONLY when explicitly PAID or when the parent cycle has an executed disbursement (PAID / disbursedAt).
+    const isRecordPaid = record.status === "PAID";
+    const isCyclePaid = options.cycle?.status === "PAID" || Boolean(options.cycle?.disbursedAt);
 
     if (!isRecordPaid && !isCyclePaid) {
       return {
         status: "IGNORED",
         sourceModule: "PAYROLL",
         sourceId,
-        rejectionReason: `Payroll record not disbursed (record.status: "${record.status}", cycle.status: "${options.cycle?.status || 'NONE'}"). Accrual payroll does not impact Cash Basis.`,
+        rejectionReason: `Payroll record not disbursed (record.status: "${record.status}", cycle.status: "${options.cycle?.status || 'NONE'}"). SEALED/accrual payroll does not impact Cash Basis until explicitly PAID.`,
       };
     }
 
-    // 3. Date Determination (Strict: No Silent Fallback to period endDate)
+    // 3. Date Determination (Strict: No Silent Fallback to period endDate or accrual SEALED date)
     // Priority:
     // a) record.paidAt
-    // b) record.paymentDate (when record itself is explicitly settled PAID/SEALED)
+    // b) record.paymentDate (when record itself is explicitly PAID)
     // c) cycle.disbursedAt
-    // d) cycle.effectiveAccountingDate (only if cycle is actually PAID/SEALED)
+    // d) cycle.effectiveAccountingDate (only if cycle is actually PAID)
     const recPaidDate =
       extractDateOnly((record as any).paidAt) ||
       extractDateOnly((record as any).paymentDate);

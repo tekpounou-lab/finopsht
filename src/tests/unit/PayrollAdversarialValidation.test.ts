@@ -225,20 +225,72 @@ describe("FINOPS P1-4F: Adversarial Payroll Audit & Validation Suite", () => {
       expect(records[0].employeeId).toBe("emp_active");
     });
 
-    it("C2: Salaried worker with 0 worked hours/pointages is automatically excluded per attendance rule", async () => {
+    it("C2: Salaried worker with 0 worked hours (non-ABSENT, e.g. UNPAID_LEAVE) is excluded, while explicit ABSENT is retained for absence penalty calculation", async () => {
       const salariedEmp = makeEmployee({ id: "emp_fixed", paymentModel: "FIXED", salaryBaseHtg: 24000, workedHours: 0 });
       
-      const records = await PayrollService.processPayrollCycle(
+      // 1. Zero-hour non-ABSENT status (UNPAID_LEAVE) -> excluded
+      const recordsUnpaid = await PayrollService.processPayrollCycle(
         makeCycle(),
         [salariedEmp],
         tenant,
         {
-          policies: { enableTaxes: false, enableSurvivalFloor: false },
-          attendanceRecords: [{ id: "att_1", employeeId: "emp_fixed", date: "2026-08-05", realHours: 0, status: "ABSENT" } as any],
+          policies: { requireAttendanceForPayroll: true, enableTaxes: false, enableSurvivalFloor: false },
+          attendanceRecords: [{ id: "att_unpaid", employeeId: "emp_fixed", date: "2026-08-05", realHours: 0, status: "UNPAID_LEAVE" } as any],
         }
       );
+      expect(recordsUnpaid.length).toBe(0);
 
-      expect(records.length).toBe(0); // Automatically excluded (0 worked days / pointages)
+      // 2. Explicit ABSENT status -> retained in cycle with statutory or custom absence penalty
+      const recordsAbsentDefault = await PayrollService.processPayrollCycle(
+        makeCycle(),
+        [salariedEmp],
+        tenant,
+        {
+          policies: { requireAttendanceForPayroll: true, absencePenaltyCents: 0, enableTaxes: false, enableSurvivalFloor: false },
+          attendanceRecords: [{ id: "att_abs_1", employeeId: "emp_fixed", date: "2026-08-05", realHours: 0, status: "ABSENT" } as any],
+        }
+      );
+      expect(recordsAbsentDefault.length).toBe(1);
+      expect(recordsAbsentDefault[0].penalties).toBe(1000); // 1 day statutory daily rate (125 * 8)
+
+      const recordsAbsentCustom = await PayrollService.processPayrollCycle(
+        makeCycle(),
+        [salariedEmp],
+        tenant,
+        {
+          policies: { requireAttendanceForPayroll: true, absencePenaltyCents: 200000, enableTaxes: false, enableSurvivalFloor: false },
+          attendanceRecords: [{ id: "att_abs_2", employeeId: "emp_fixed", date: "2026-08-05", realHours: 0, status: "ABSENT" } as any],
+        }
+      );
+      expect(recordsAbsentCustom.length).toBe(1);
+      expect(recordsAbsentCustom[0].penalties).toBe(2000); // 2,000 HTG custom absence penalty
+
+      // 3. Normal attendance remains unchanged
+      const recordsNormal = await PayrollService.processPayrollCycle(
+        makeCycle(),
+        [salariedEmp],
+        tenant,
+        {
+          policies: { requireAttendanceForPayroll: true, enableTaxes: false, enableSurvivalFloor: false },
+          attendanceRecords: [{ id: "att_norm_1", employeeId: "emp_fixed", date: "2026-08-05", realHours: 96, status: "NORMAL" } as any],
+        }
+      );
+      expect(recordsNormal.length).toBe(1);
+      expect(recordsNormal[0].penalties).toBe(0);
+      expect(recordsNormal[0].grossSalary).toBe(12000);
+
+      // 4. Blocking anomaly status (INCOMPLETE) remains fail-closed
+      await expect(
+        PayrollService.processPayrollCycle(
+          makeCycle(),
+          [salariedEmp],
+          tenant,
+          {
+            policies: { requireAttendanceForPayroll: true, enableTaxes: false, enableSurvivalFloor: false },
+            attendanceRecords: [{ id: "att_inc_1", employeeId: "emp_fixed", date: "2026-08-05", realHours: 8, status: "INCOMPLETE" } as any],
+          }
+        )
+      ).rejects.toMatchObject({ code: "ATTENDANCE_INTEGRITY_BLOCKED" });
     });
 
     it("C3: Hourly worker with unrecorded attendance is excluded when requireAttendanceForPayroll is true", async () => {
@@ -357,7 +409,7 @@ describe("FINOPS P1-4F: Adversarial Payroll Audit & Validation Suite", () => {
     it("D5: Survival floor subsidy is correctly added when net pay is below 15,000 HTG minimum", () => {
       const result = calculateEmployeePayrollItem(
         {
-          baseSalaryHTG: 10000,
+          baseSalaryHTG: 16000,
           overtimeHours150: 0,
           overtimeHours200: 0,
           hourlyRateHTG: 0,
@@ -489,12 +541,14 @@ describe("FINOPS P1-4F: Adversarial Payroll Audit & Validation Suite", () => {
         business_id: tenant,
         employeeId: "emp_floor",
         employeeName: "Floor Worker",
-        grossSalary: 5000,
-        cnssDeduction: 300,
-        cnsDeduction: 100,
-        netPaid: 15000, // 15,000 HTG protected net
-        survivalFloorSubsidy: 10400,
+        grossSalary: 16000,
+        cnssDeduction: 960,
+        cnsDeduction: 320,
+        netPaid: 15000, // 15,000 HTG protected net (+280 HTG statutory floor subsidy)
+        survival_floor_subsidy_cents: 28000,
+        survivalFloorSubsidy: 280,
         survivalFloorApplied: true,
+        protectionRuleEnforced: true,
       } as any;
 
       const { transactions, journalEntry } = AccountingEngine.createPayrollJournalEntry(cycle, [record], tenant, undefined, { isAccrualOnly: true });

@@ -1,6 +1,7 @@
 import { Firestore, Transaction, FieldValue } from "firebase-admin/firestore";
 import { sealPayrollCycleWithAdmin } from "../../../services/payroll/PayrollAdminSealer";
 import { ApprovalHashingService } from "./ApprovalHashingService";
+import { resolveCanonicalCents } from "../../../domains/payroll/services/PayrollSnapshotAdminService";
 import { ApprovalInstance, PayrollSourceSnapshot } from "./types";
 import { PayrollCycle, PayrollRecord } from "../../../types";
 
@@ -139,24 +140,15 @@ export class ApprovalExecutionWorker {
         cycleId,
         business_id: businessId,
         totalGrossCents: records.reduce(
-          (acc, r: any) =>
-            acc +
-            (r.gross_salary_cents ??
-              Math.round((r.grossSalary ?? 0) * 100)),
+          (acc, r: any) => acc + resolveCanonicalCents(r.gross_salary_cents, r.grossSalary, `worker[${r.id}].gross`),
           0
         ),
         totalNetCents: records.reduce(
-          (acc, r: any) =>
-            acc +
-            (r.net_salary_cents ??
-              Math.round((r.netPaid ?? r.netSalary ?? 0) * 100)),
+          (acc, r: any) => acc + resolveCanonicalCents(r.net_salary_cents, r.netPaid ?? r.netSalary, `worker[${r.id}].net`),
           0
         ),
         totalEmployerDeductionsCents: records.reduce(
-          (acc, r: any) =>
-            acc +
-            (r.employer_deductions_cents ??
-              Math.round((r.employerTaxes ?? r.employerDeductions ?? 0) * 100)),
+          (acc, r: any) => acc + resolveCanonicalCents(r.employer_deductions_cents, r.employerTaxes ?? r.employerDeductions, `worker[${r.id}].employerTaxes`),
           0
         ),
         currency: (cycle as any).currency || "HTG",
@@ -167,38 +159,83 @@ export class ApprovalExecutionWorker {
         employees: records.map((r: any) => ({
           employeeId: r.employeeId || r.employee_id || r.id,
           employeeName: r.employeeName || r.employee_name || "Employee",
-          grossCents:
-            r.gross_salary_cents ??
-            Math.round((r.grossSalary ?? 0) * 100),
-          netCents:
-            r.net_salary_cents ??
-            Math.round((r.netPaid ?? r.netSalary ?? 0) * 100),
-          employerTaxesCents:
-            r.employer_deductions_cents ??
-            Math.round((r.employerTaxes ?? r.employerDeductions ?? 0) * 100),
-          employeeDeductionsCents:
-            r.employee_deductions_cents ??
-            Math.round((r.employeeDeductions ?? 0) * 100),
-          advancesCents:
-            r.advances_cents ?? Math.round((r.advances ?? 0) * 100),
+          grossCents: resolveCanonicalCents(r.gross_salary_cents, r.grossSalary, `worker[${r.id}].gross`),
+          netCents: resolveCanonicalCents(r.net_salary_cents, r.netPaid ?? r.netSalary, `worker[${r.id}].net`),
+          employerTaxesCents: resolveCanonicalCents(r.employer_deductions_cents, r.employerTaxes ?? r.employerDeductions, `worker[${r.id}].employerTaxes`),
+          employeeDeductionsCents: resolveCanonicalCents(r.employee_deductions_cents, r.employeeDeductions, `worker[${r.id}].employeeDeductions`),
+          advancesCents: resolveCanonicalCents(r.advances_cents, r.advances, `worker[${r.id}].advances`),
         })),
       };
 
       const currentHash = ApprovalHashingService.computePayrollSourceHash(currentSnapshot);
-      const expectedHash = claimedInstance.sourceHash || (claimedInstance as any).payload_hash;
-      if (expectedHash && currentHash !== expectedHash) {
+      const expectedHash = String(claimedInstance.sourceHash || (claimedInstance as any).payload_hash || "").trim();
+      if (!expectedHash) {
+        throw new Error("MISSING_SOURCE_HASH: Approval instance lacks a server-verified sourceHash.");
+      }
+      if (currentHash !== expectedHash) {
         throw new Error("PAYLOAD_MUTATION_DETECTED: Fingerprint mismatch during execution attempt.");
       }
 
-      // 5. Delegate to Authoritative Server Payroll Sealing Path (Admin SDK only)
-      await sealPayrollCycleWithAdmin(cycle, records, businessId, {
+      // 5. LOT R3-A / R4-A1: Verify ALL required approval steps are strictly APPROVED with
+      // server-verified human approvers (actedBy + actedByRole). Never trust roleRequired fallback or SYSTEM.
+      const declaredSteps = Array.isArray(claimedInstance.steps) ? claimedInstance.steps : [];
+      if (declaredSteps.length === 0) {
+        throw new Error("MISSING_APPROVAL_STEPS: Approval instance has no declared approval steps.");
+      }
+      const requiredPolicyLevels = Number(claimedInstance.policySnapshot?.minLevels || declaredSteps.length);
+      const approvedSteps = declaredSteps.filter((s: any) => s && s.status === "APPROVED");
+      if (approvedSteps.length !== declaredSteps.length || approvedSteps.length < requiredPolicyLevels) {
+        throw new Error(
+          `INCOMPLETE_APPROVAL_STEPS: Only ${approvedSteps.length}/${declaredSteps.length} steps approved (required: ${requiredPolicyLevels}).`
+        );
+      }
+
+      const initiatorIds = [
+        claimedInstance.requesterId,
+        claimedInstance.initiatorId,
+        (cycle as any).createdBy,
+        cycle.generated_by,
+        (cycle as any).calculatedBy
+      ]
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter(Boolean);
+
+      for (const step of approvedSteps as any[]) {
+        const stepUid = String(step?.actedBy || "").trim();
+        const stepRole = String(step?.actedByRole || "").trim().toUpperCase();
+        if (!stepUid || !stepRole || stepUid === "SYSTEM" || stepRole === "SYSTEM") {
+          throw new Error("MISSING_VERIFIED_HUMAN_APPROVER: Every approved step requires server-verified actedBy and actedByRole.");
+        }
+        if (initiatorIds.includes(stepUid)) {
+          throw new Error("MAKER_CHECKER_VIOLATION: Approver cannot be the cycle creator, calculator, or requester.");
+        }
+      }
+
+      const finalStep: any = approvedSteps[approvedSteps.length - 1];
+      const approverUid = String(finalStep.actedBy).trim();
+      const approverRole = String(finalStep.actedByRole).trim().toUpperCase();
+
+      // LOT R4-A2: Verify authoritative snapshot bound to this approval instance (fail-closed)
+      const expectedSnapshotId = String((claimedInstance as any).authoritativeSnapshotId || "").trim();
+      const expectedSnapshotHash = String((claimedInstance as any).authoritativeSnapshotHash || "").trim();
+      if (!expectedSnapshotId || !expectedSnapshotHash) {
+        throw new Error(
+          "MISSING_AUTHORITATIVE_SNAPSHOT: Approval instance is not bound to a server-verified authoritative snapshot."
+        );
+      }
+
+      const sealResult = await sealPayrollCycleWithAdmin(cycle, records, businessId, {
         currentUser: {
-          id: `worker_${workerId}`,
-          name: "Trusted Approval Execution Worker",
-          role: "SYSTEM"
+          id: approverUid,
+          name: approverUid,
+          role: approverRole
         },
-        firestoreAdmin: this.firestore
+        firestoreAdmin: this.firestore,
+        idempotencyKey: `approval_exec_${instanceId}_${cycleId}`,
+        expectedAuthoritativeSnapshotId: expectedSnapshotId,
+        expectedAuthoritativeSnapshotHash: expectedSnapshotHash
       });
+      void sealResult;
 
       // 6. Transition Terminal State to EXECUTED
       await this.markExecuted(instanceId, businessId, cycleId);

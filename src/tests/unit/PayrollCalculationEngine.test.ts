@@ -45,7 +45,8 @@ describe("PayrollCalculationEngine Unit Tests", () => {
       lineItem,
       "biz_tenant_1",
       "emp_001",
-      "2026-07"
+      "2026-07",
+      { enableSurvivalFloor: true } as any
     );
     
     // Gross = 50000 (Base) + 25000 (Commission) = 75000
@@ -71,15 +72,15 @@ describe("PayrollCalculationEngine Unit Tests", () => {
       lineItem,
       "biz_tenant_1",
       "emp_001",
-      "2026-07"
+      "2026-07",
+      { enableSurvivalFloor: true } as any
     );
 
     // Gross = 16000
-    // Deductions = 6% + 2% = 8% = 1280
-    // Raw Net = 16000 - 1280 - 2000 = 12720 (< 15,000)
-    // Survival Floor applied -> Net set to 15,000
+    // Deductions = 6% + 2% = 8% = 1280 -> Net after statutory = 14720 (< 15,000 floor)
+    // LOT 02B1-C: Floor applied AFTER statutory deductions (+280 subsidy -> 15,000), BEFORE advances (-2,000 -> 13,000)
     expect(result.survivalFloorApplied).toBe(true);
-    expect(result.finalPayout).toBe(15000);
+    expect(result.finalPayout).toBe(13000);
     expect(result.integritySeal).toContain("SHA256::");
   });
 
@@ -167,11 +168,10 @@ describe("PayrollCalculationEngine Unit Tests", () => {
 
       // Gross = 15000
       // 2025 Rates: CNSS (4%) + CNS (1%) = 5% = 750 HTG deductions
-      // Net before advance = 15000 - 750 = 14250 HTG
-      // Proposed deduction: 4500 HTG. Remaining Net = 14250 - 4500 = 9750 HTG
-      // 2025 Floor is 10,000 HTG. 9750 < 10000 -> Raised to survival floor (10,000 HTG)
-      expect(result2025.survivalFloorApplied).toBe(true);
-      expect(result2025.finalPayout).toBe(10000);
+      // Net after statutory = 15000 - 750 = 14250 HTG (>= 10,000 floor -> NO subsidy under LOT 02B1-C)
+      // Advances deducted after: 14250 - 4500 = 9750 HTG
+      expect(result2025.survivalFloorApplied).toBe(false);
+      expect(result2025.finalPayout).toBe(9750);
     });
   });
 });

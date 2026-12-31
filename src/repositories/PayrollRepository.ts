@@ -13,6 +13,12 @@ import {
   writeBatch 
 } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
+import { safeFetchJson } from "../utils/safeFetch";
+import { PayrollInputSnapshotRepository } from "./PayrollInputSnapshotRepository";
+import {
+  periodsOverlapInclusive,
+  isCycleActiveForOverlap,
+} from "../domains/payroll/services/PayrollGovernanceEngine";
 import { PayrollCycle, Payslip, LedgerTransaction, ForensicLog, Employee, PayrollRecord } from "../types";
 import { MessageQueue } from "../modules/runtime/EnterpriseMessageQueue";
 import { RuntimeEvent } from "../modules/runtime/types";
@@ -193,12 +199,53 @@ export const PayrollRepository = {
     };
 
     try {
+      // LOT R2-A1 / R2-A2: Fix non-existent this.getCycles() -> listCyclesByBusiness(),
+      // and route browser creations through authoritative POST /api/payroll/cycles (transactional server locks).
+      if (typeof window !== "undefined" && auth?.currentUser) {
+        const idempotencyKey = `cyc_create_${cycle.business_id}_${cycle.id}`;
+        await safeFetchJson("/api/payroll/cycles", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "x-idempotency-key": idempotencyKey,
+          },
+          body: JSON.stringify({
+            ...cycle,
+            businessId: cycle.business_id,
+          }),
+        });
+        PayrollLockService.invalidateBusiness(cycle.business_id);
+        return;
+      }
+
+      if (cycle.startDate && cycle.endDate) {
+        const existingCycles = await this.listCyclesByBusiness(cycle.business_id);
+        const overlapping = existingCycles.find(
+          (c) =>
+            c.id !== cycle.id &&
+            isCycleActiveForOverlap(c) &&
+            c.startDate &&
+            c.endDate &&
+            String((c as any).currency || "HTG").toUpperCase() ===
+              String((cycle as any).currency || "HTG").toUpperCase() &&
+            periodsOverlapInclusive(cycle.startDate, cycle.endDate, c.startDate, c.endDate)
+        );
+        if (overlapping) {
+          throw new Error(
+            `PAYROLL_PERIOD_OVERLAP: La période ${cycle.startDate}..${cycle.endDate} chevauche le cycle actif ${overlapping.id} (${overlapping.startDate}..${overlapping.endDate}).`
+          );
+        }
+      }
+
       await MessageQueue.persistAndPublishWithBatch(
         cycle.business_id,
         (batch) => {
+          const verifiedUid = auth?.currentUser?.uid || undefined;
+          const canonicalInitiator = verifiedUid || (cycle as any).createdBy || cycle.generated_by || undefined;
           const ref = doc(db, "payroll_cycles", cycle.id);
           batch.set(ref, {
             ...cycle,
+            ...(canonicalInitiator ? { createdBy: canonicalInitiator, generated_by: canonicalInitiator } : {}),
             created_at: serverTimestamp(),
             updated_at: serverTimestamp()
           });
@@ -681,9 +728,14 @@ export const PayrollRepository = {
 
     activeEmployees.forEach(emp => {
       const contract = contractsMap ? contractsMap[emp.id] : (emp as any).contract;
-      const baseSalary = contract?.baseSalary ?? emp.baseSalary ?? emp.salaryBaseHtg ?? (emp as any).base_salary_cents ? ((emp as any).base_salary_cents / 100) : 0;
+      const baseSalary =
+        contract?.baseSalary ??
+        (typeof contract?.baseSalaryCents === "number" ? contract.baseSalaryCents / 100 : undefined) ??
+        emp.baseSalary ??
+        emp.salaryBaseHtg ??
+        (typeof (emp as any).base_salary_cents === "number" ? (emp as any).base_salary_cents / 100 : 0);
 
-      if (!baseSalary || baseSalary <= 0) {
+      if (!Number.isFinite(baseSalary) || baseSalary <= 0) {
         errors.push(`Validation Paie Impossible: L'employé ${emp.name} (${emp.id}) n'a pas de salaire de base ou contrat valide configuré.`);
       }
     });
@@ -740,73 +792,9 @@ export const PayrollRepository = {
     };
 
     if (params.firestoreAdmin) {
-      try {
-        const batch = params.firestoreAdmin.batch();
-
-        // 1. Update cycle status to SEALED
-        const cycleRef = params.firestoreAdmin.collection("payroll_cycles").doc(cycle.id);
-        batch.set(
-          cycleRef,
-          {
-            ...cycle,
-            status: "SEALED",
-            sealedAt: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          },
-          { merge: true }
-        );
-
-        // 2. Persist Payslips
-        payslips.forEach((payslip) => {
-          const psId = payslip.id || `ps_${cycle.id}_${payslip.employeeId}`;
-          const payslipRef = params.firestoreAdmin.collection("payslips").doc(psId);
-          batch.set(
-            payslipRef,
-            {
-              ...payslip,
-              business_id: businessId,
-              payroll_cycle_id: cycle.id,
-              status: "SEALED",
-              updated_at: new Date().toISOString(),
-            },
-            { merge: true }
-          );
-        });
-
-        // 3. Persist General Ledger Transactions (Balanced Double-Entry)
-        ledgerTransactions.forEach((tx) => {
-          const txRef = params.firestoreAdmin.collection("ledger_transactions").doc(tx.id);
-          batch.set(
-            txRef,
-            {
-              ...tx,
-              business_id: businessId,
-              businessId,
-              payroll_cycle_id: cycle.id,
-              payrollCycleId: cycle.id,
-              date: cycle.effectiveAccountingDate || cycle.endDate || tx.date,
-              status: "POSTED",
-              updatedAt: new Date().toISOString(),
-            },
-            { merge: true }
-          );
-        });
-
-        // 4. Persist Forensic Audit Trail Log
-        const logRef = params.firestoreAdmin.collection("forensic_logs").doc(forensicLog.id);
-        batch.set(logRef, {
-          ...forensicLog,
-          business_id: businessId,
-          _server_timestamp: new Date().toISOString(),
-        });
-
-        await batch.commit();
-        PayrollLockService.invalidateBusiness(businessId);
-        return;
-      } catch (error) {
-        console.error("[PayrollRepository] Admin batch seal failed:", error);
-        throw error;
-      }
+      throw new Error(
+        "DIRECT_BATCH_SEAL_DISABLED: PayrollRepository.sealCycleAtomic(firestoreAdmin) is disabled. Use PayrollSealingAdminService.sealPayrollCycle()."
+      );
     }
 
     // P0-2.12: Browser client contexts delegate exclusively to backend atomic sealing endpoint
@@ -897,14 +885,13 @@ export const PayrollRepository = {
   },
 
   /**
-   * P0-2.12: Backend-owned atomic sealing of a payroll cycle (no Client SDK writes).
+   * P0-2.12 / P1-B2: Backend-owned atomic sealing of a payroll cycle via safeFetchJson (no Client SDK writes).
    */
   async sealCycleBackend(params: {
     cycleId: string;
     businessId: string;
     branchId?: string;
     records?: PayrollRecord[];
-    skipMakerChecker?: boolean;
     idempotencyKey?: string;
   }): Promise<{
     replayed: boolean;
@@ -917,29 +904,39 @@ export const PayrollRepository = {
     if (!currentUser) {
       throw new Error("Authentification requise pour sceller un cycle de paie.");
     }
-    const token = await currentUser.getIdToken();
+
+    // LOT R4-A2 (P0-2): Create or idempotently verify the server-authoritative immutable snapshot
+    // via POST /api/payroll/cycles/:cycleId/snapshot BEFORE attempting sealing.
+    // Fail-closed: if the snapshot API rejects, sealing MUST NOT proceed.
+    const snapshotResult = await PayrollInputSnapshotRepository.createAuthoritativeSnapshotViaApi(
+      params.businessId,
+      params.cycleId
+    );
+    const snapshot = snapshotResult?.snapshot;
+    if (!snapshot?.id || !snapshot?.integrityHash) {
+      throw new Error("MISSING_AUTHORITATIVE_SNAPSHOT: Le serveur n'a pas retourné d'empreinte autoritaire valide.");
+    }
+
     const idempotencyKey =
       params.idempotencyKey || `payroll_seal_${params.cycleId}_${currentUser.uid}`;
 
-    const response = await fetch(`/api/payroll/cycles/${encodeURIComponent(params.cycleId)}/seal`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`,
-        "x-idempotency-key": idempotencyKey
-      },
-      body: JSON.stringify({
-        businessId: params.businessId,
-        ...(params.branchId ? { branchId: params.branchId } : {}),
-        ...(params.skipMakerChecker ? { skipMakerChecker: true } : {}),
-        records: params.records
-      })
-    });
+    const data = await safeFetchJson<any>(
+      `/api/payroll/cycles/${encodeURIComponent(params.cycleId)}/seal`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "x-idempotency-key": idempotencyKey
+        },
+        body: JSON.stringify({
+          businessId: params.businessId,
+          ...(params.branchId ? { branchId: params.branchId } : {}),
+          expectedAuthoritativeSnapshotId: snapshot.id,
+          expectedAuthoritativeSnapshotHash: snapshot.integrityHash
+        })
+      }
+    );
 
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(data?.message || `Échec scellement paie (${response.status})`);
-    }
     PayrollLockService.invalidateBusiness(params.businessId);
     return {
       replayed: Boolean(data.replayed),
@@ -951,7 +948,7 @@ export const PayrollRepository = {
   },
 
   /**
-   * P0-2.11: Backend-owned atomic reversal of a SEALED payroll cycle (no Client SDK fallback).
+   * P0-2.11 / P1-B2: Backend-owned atomic reversal of a SEALED payroll cycle via safeFetchJson.
    */
   async reverseCycleBackend(params: {
     cycleId: string;
@@ -972,30 +969,25 @@ export const PayrollRepository = {
     if (!currentUser) {
       throw new Error("Authentification requise pour effectuer une contre-passation de paie.");
     }
-    const token = await currentUser.getIdToken();
     const idempotencyKey =
       params.idempotencyKey || `payroll_rev_${params.cycleId}_${currentUser.uid}`;
 
-    const response = await fetch(`/api/payroll/cycles/${encodeURIComponent(params.cycleId)}/reverse`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`,
-        "x-idempotency-key": idempotencyKey
-      },
-      body: JSON.stringify({
-        businessId: params.businessId,
-        ...(params.branchId ? { branchId: params.branchId } : {}),
-        reason: params.reason,
-        records: params.records,
-        ledgerTransactions: params.ledgerTransactions
-      })
-    });
+    const data = await safeFetchJson<any>(
+      `/api/payroll/cycles/${encodeURIComponent(params.cycleId)}/reverse`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "x-idempotency-key": idempotencyKey
+        },
+        body: JSON.stringify({
+          businessId: params.businessId,
+          ...(params.branchId ? { branchId: params.branchId } : {}),
+          reason: params.reason
+        })
+      }
+    );
 
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(data?.message || `Échec contre-passation paie (${response.status})`);
-    }
     PayrollLockService.invalidateBusiness(params.businessId);
     return {
       replayed: Boolean(data.replayed),

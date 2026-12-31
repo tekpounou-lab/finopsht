@@ -1,6 +1,7 @@
 import { collection, query, where, getDocs, limit } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../../lib/firebase";
 import { PerformanceService } from "../performance/PerformanceService";
+import { extractCanonicalYear } from "../../domains/payroll/services/PayrollGovernanceEngine";
 
 export interface PayrollCycleQueryOptions {
   year?: number;
@@ -42,7 +43,7 @@ export class PayrollQueryService {
         if (options.year) {
           return cycles.filter((c: any) => {
             if (!c.startDate && !c.start_date) return true;
-            const cycleYear = new Date(c.startDate || c.start_date).getFullYear();
+            const cycleYear = extractCanonicalYear(c.startDate || c.start_date);
             return cycleYear === options.year;
           });
         }

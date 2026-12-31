@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from "react";
+import { STATUTORY_TAX_RATES } from "../../../constants/finance";
 import { 
   DollarSign, 
   Download, 
@@ -145,18 +146,18 @@ export const MyPayrollSection: React.FC<MyPayrollSectionProps> = ({
 
     const penaltiesVal = record.penalties_cents ? record.penalties_cents / 100 : 0;
 
-    // 7. TAXES (ONA 6% / OFATMA 2%)
+    // 7. TAXES (SSOT STATUTORY_TAX_RATES)
     const isTaxActive = TaxPolicyEngine.isSocialTaxEnabled(businessSettings);
     const onaVal = isTaxActive
       ? (typeof record.cnssDeduction === "number"
           ? record.cnssDeduction
-          : (typeof record.cnss_employee_cents === "number" ? record.cnss_employee_cents / 100 : Math.round(totalGrossCalculated * 0.06)))
+          : (typeof record.cnss_employee_cents === "number" ? record.cnss_employee_cents / 100 : Math.round(totalGrossCalculated * STATUTORY_TAX_RATES.ONA.EMPLOYEE_RATE)))
       : 0;
 
     const ofatmaVal = isTaxActive
       ? (typeof record.cnsDeduction === "number"
           ? record.cnsDeduction
-          : (typeof record.cns_employee_cents === "number" ? record.cns_employee_cents / 100 : Math.round(totalGrossCalculated * 0.02)))
+          : (typeof record.cns_employee_cents === "number" ? record.cns_employee_cents / 100 : Math.round(totalGrossCalculated * STATUTORY_TAX_RATES.OFATMA.EMPLOYEE_RATE)))
       : 0;
 
     const totalDeductionsCalculated = onaVal + ofatmaVal + advancesVal + penaltiesVal;
@@ -192,8 +193,8 @@ export const MyPayrollSection: React.FC<MyPayrollSectionProps> = ({
       netPercentage,
       deductionPercentage,
       taxesExemptedOrOff,
-      employerOna: isTaxActive ? (record.cnss_employer_cents ? record.cnss_employer_cents / 100 : Math.round(totalGrossCalculated * 0.06)) : 0,
-      employerOfatma: isTaxActive ? (record.ofatma_employer_cents ? record.ofatma_employer_cents / 100 : Math.round(totalGrossCalculated * 0.03)) : 0,
+      employerOna: isTaxActive ? (record.cnss_employer_cents ? record.cnss_employer_cents / 100 : Math.round(totalGrossCalculated * STATUTORY_TAX_RATES.ONA.EMPLOYER_RATE)) : 0,
+      employerOfatma: isTaxActive ? (record.ofatma_employer_cents ? record.ofatma_employer_cents / 100 : Math.round(totalGrossCalculated * STATUTORY_TAX_RATES.OFATMA.EMPLOYER_RATE_DEFAULT)) : 0,
     };
   };
 
@@ -206,11 +207,13 @@ export const MyPayrollSection: React.FC<MyPayrollSectionProps> = ({
     employeeName: employee.name,
     grossSalary: employee.baseSalary || 0,
     pay_profile: ((employee.paymentModel as unknown as string) === "FIXE" ? "FIXED" : employee.paymentModel) || "FIXED",
-    cnssDeduction: TaxPolicyEngine.isSocialTaxEnabled(businessSettings) ? Math.round((employee.baseSalary || 0) * 0.06) : 0,
-    cnsDeduction: TaxPolicyEngine.isSocialTaxEnabled(businessSettings) ? Math.round((employee.baseSalary || 0) * 0.02) : 0,
+    cnssDeduction: TaxPolicyEngine.isSocialTaxEnabled(businessSettings) ? Math.round((employee.baseSalary || 0) * STATUTORY_TAX_RATES.ONA.EMPLOYEE_RATE) : 0,
+    cnsDeduction: TaxPolicyEngine.isSocialTaxEnabled(businessSettings) ? Math.round((employee.baseSalary || 0) * STATUTORY_TAX_RATES.OFATMA.EMPLOYEE_RATE) : 0,
     commissions: 0,
     advancesTreated: 0,
-    netPaid: TaxPolicyEngine.isSocialTaxEnabled(businessSettings) ? Math.round((employee.baseSalary || 0) * 0.92) : (employee.baseSalary || 0),
+    netPaid: TaxPolicyEngine.isSocialTaxEnabled(businessSettings)
+      ? Math.round((employee.baseSalary || 0) * (1 - STATUTORY_TAX_RATES.ONA.EMPLOYEE_RATE - STATUTORY_TAX_RATES.OFATMA.EMPLOYEE_RATE))
+      : (employee.baseSalary || 0),
     status: "DRAFT",
     hashSignature: "SIMULATION_SSOT_LIVE_ENGINE"
   };

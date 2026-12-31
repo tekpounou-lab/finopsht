@@ -8,8 +8,8 @@ import EmployeeLedgerViewer from "./staff/EmployeeLedgerViewer";
 import { CommissionEngine } from "../services/CommissionEngine";
 import { TaxPolicyEngine } from "../services/payroll/TaxPolicyEngine";
 import { useBusinessContext } from "../contexts/BusinessContext";
-import { BusinessAdministrationRepository as BusinessAdminService } from "../services/business/BusinessAdministrationRepository";
-import { BusinessAdministrationRepository as BusinessAdminRepo } from "../repositories/BusinessAdministrationRepository";
+import { PayrollPolicyRepository } from "../repositories/PayrollPolicyRepository";
+import { canRolePerformPayrollAction } from "../domains/payroll/services/PayrollGovernanceEngine";
 import { UserEmailSyncClient } from "../services/identity/UserEmailSyncClient";
 import { toast } from "sonner";
 import { 
@@ -123,49 +123,34 @@ export default function EmployeeTechnicalSheet({
   const totalEmployerTaxes = cnssEmployerShare + ofatmaEmployerShare;
   const totalCompanyCost = baseSalary + totalEmployerTaxes;
 
-  const canToggleTaxes = currentRole === "OWNER" || currentRole === "MANAGER" || currentRole === "SUPER_ADMIN" || !currentRole;
+  // LOT R3-C: Strictly enforce PAYROLL_RBAC_MATRIX CONFIG_TAX_POLICY (OWNER/OWNER_ADMIN/ADMIN only; denies MANAGER & empty role)
+  const canToggleTaxes = Boolean(currentRole) && canRolePerformPayrollAction(currentRole, "CONFIG_TAX_POLICY");
 
   const handleToggleCompanyTaxes = async () => {
-    if (!currentBusiness?.id || isTogglingTax) return;
+    if (!currentBusiness?.id || isTogglingTax || !canToggleTaxes) return;
     setIsTogglingTax(true);
     try {
       const nextVal = !isCompanyTaxEnabled;
-      await BusinessAdminService.updateSettings(currentBusiness.id, {
-        ...businessSettings,
-        payroll: {
-          ...(businessSettings?.payroll || {}),
-          enable_social_taxes: nextVal,
-          enableTaxes: nextVal,
-          taxes: {
-            ...(businessSettings?.payroll?.taxes || {}),
-            enabled: nextVal
-          }
-        },
-        payroll_policies: {
-          ...(businessSettings?.payroll_policies || {}),
-          enableTaxes: nextVal,
-          enable_social_taxes: nextVal
-        },
-        tax_config: {
-          ...(businessSettings?.tax_config || {}),
-          enableTaxes: nextVal,
-          enabled: nextVal,
-          enable_social_taxes: nextVal
-        }
+      await PayrollPolicyRepository.saveTaxPolicyViaApi({
+        businessId: currentBusiness.id,
+        effectiveFrom: new Date().toISOString().split("T")[0],
+        masterEnabled: nextVal,
+        onaEnabled: nextVal,
+        ofatmaEnabled: nextVal,
+        onaEmployeeRate: cnssEmpRate,
+        onaEmployerRate: cnssEmployerRate,
+        ofatmaEmployeeRate: cnsEmpRate,
+        ofatmaEmployerRate: ofatmaEmployerRate,
+        reason: `Activation/désactivation des cotisations sociales (${nextVal ? "ON" : "OFF"}) via fiche technique employé`,
       });
-      await BusinessAdminRepo.updateTaxConfiguration(
-        currentBusiness.id,
-        {
-          enableTaxes: nextVal,
-          cnssRateEmployee: nextVal ? cnssEmpRate : 0,
-          cnssRateEmployer: nextVal ? cnssEmployerRate : 0,
-          cnsRateEmployee: nextVal ? cnsEmpRate : 0,
-          cnsRateEmployer: nextVal ? ofatmaEmployerRate : 0,
-        },
-        "usr_admin"
+      toast.success(
+        nextVal
+          ? "Cotisations sociales activées via la gouvernance fiscale serveur."
+          : "Cotisations sociales désactivées via la gouvernance fiscale serveur."
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error("[EmployeeTechnicalSheet] Failed to toggle company taxes:", err);
+      toast.error(err?.message || "Impossible de modifier la configuration fiscale.");
     } finally {
       setIsTogglingTax(false);
     }

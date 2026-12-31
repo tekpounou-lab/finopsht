@@ -54,6 +54,7 @@ export const SalaryStructureModal: React.FC<SalaryStructureModalProps> = ({
               <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Salaire de Base (En Gourdes / USD)</label>
               <input
                 type="number"
+                min={0}
                 value={editingStructure.base_salary_cents ? editingStructure.base_salary_cents / 100 : ""}
                 onChange={(e) => setEditingStructure({ ...editingStructure, base_salary_cents: toCents(Number(e.target.value)) })}
                 placeholder="Ex: 25000"
@@ -69,7 +70,7 @@ export const SalaryStructureModal: React.FC<SalaryStructureModalProps> = ({
                 className="w-full bg-slate-950 border border-slate-850 rounded p-2 text-xs text-slate-200 font-semibold"
               >
                 <option value="HTG">HTG (Gourdes Haïtiennes)</option>
-                <option value="USD">USD (Dollar Américain, Auto exchange 135)</option>
+                <option value="USD">USD (Dollar Américain — devise native)</option>
               </select>
             </div>
           </div>

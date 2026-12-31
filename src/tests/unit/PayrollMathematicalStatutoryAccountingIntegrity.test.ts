@@ -636,7 +636,7 @@ describe("FINOPS P1-4E: Mathematical, Statutory, and Accounting Integrity Suite"
         employeeContext: { overrides: { commission_rate: 0.12 } },
       });
 
-      expect(resGlobal.value).toBe(0.05); // Global standard
+      expect(resGlobal.value).toBe(0); // LOT 02B1-A: No synthetic 5% global commission fallback
       expect(resOverride.value).toBe(0.12); // Individual override
       expect(resOverride.source).toBe("EMPLOYEE_OVERRIDE");
     });
@@ -767,6 +767,8 @@ describe("FINOPS P1-4E: Mathematical, Statutory, and Accounting Integrity Suite"
       const recordWithFloor = {
         grossSalary: 16000,
         netPaid: 15000, // 280 HTG subsidy
+        protectionRuleEnforced: true,
+        survival_floor_subsidy_cents: 28000,
         cnssDeduction: 960,
         cnsDeduction: 320,
         onaEmployer: 960,

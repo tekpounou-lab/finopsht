@@ -1,7 +1,58 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { PayrollService } from "../../services/payroll/PayrollService";
+import { PayrollRepository } from "../../repositories/PayrollRepository";
+import { PayrollReversalAdminService } from "../../domains/payroll/services/PayrollReversalAdminService";
 import { AccountingEngine, createPayrollJournalEntry, createPayrollSettlementEntry } from "../../services/AccountingEngine";
 import { PayrollCycle, PayrollRecord, LedgerTransaction, User } from "../../types";
+
+function createEng05InMemoryAdminDb(cycle: PayrollCycle, records: PayrollRecord[]) {
+  const store = new Map<string, Record<string, any>>();
+  store.set(`payroll_cycles/${cycle.id}`, { ...cycle });
+  for (const r of records) {
+    store.set(`payroll_records/${r.id}`, { ...r });
+  }
+  const makeQuery = (colName: string, filters: Array<{ field: string; op: string; val: any }> = [], maxDocs?: number) => ({
+    __isQuery: true,
+    where: (field: string, op: string, val: any) => makeQuery(colName, [...filters, { field, op, val }], maxDocs),
+    limit: (n: number) => makeQuery(colName, filters, n),
+    get: async () => {
+      const docs: any[] = [];
+      for (const [k, v] of store.entries()) {
+        if (!k.startsWith(`${colName}/`)) continue;
+        const id = k.slice(colName.length + 1);
+        if (filters.every((f) => f.op === "==" && v?.[f.field] === f.val)) {
+          docs.push({ id, data: () => ({ ...v }) });
+        }
+      }
+      return { docs: typeof maxDocs === "number" ? docs.slice(0, maxDocs) : docs };
+    }
+  });
+  return {
+    store,
+    collection: (colName: string) => ({
+      doc: (docId?: string) => ({ id: docId || `auto_${store.size + 1}`, path: `${colName}/${docId || `auto_${store.size + 1}`}` }),
+      where: (field: string, op: string, val: any) => makeQuery(colName, [{ field, op, val }])
+    }),
+    runTransaction: async (fn: (tx: any) => Promise<any>) => {
+      const staged: Array<{ path: string; data: Record<string, any>; merge: boolean }> = [];
+      const tx = {
+        get: async (refOrQuery: any) => {
+          if (refOrQuery?.__isQuery) return refOrQuery.get();
+          const data = store.get(refOrQuery.path);
+          return { exists: !!data, id: refOrQuery.id, data: () => (data ? { ...data } : undefined) };
+        },
+        set: (ref: any, data: Record<string, any>, setOpts?: { merge?: boolean }) => {
+          staged.push({ path: ref.path, data: { ...data }, merge: !!setOpts?.merge });
+        }
+      };
+      const res = await fn(tx);
+      for (const op of staged) {
+        store.set(op.path, op.merge && store.has(op.path) ? { ...store.get(op.path)!, ...op.data } : op.data);
+      }
+      return res;
+    }
+  };
+}
 
 describe("ENG-05: Complete Payroll Reversal & Accounting Integrity Test Suite", () => {
   const businessId = "tenant_eng05_test";
@@ -39,11 +90,33 @@ describe("ENG-05: Complete Payroll Reversal & Accounting Integrity Test Suite", 
   };
 
   beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.FORENSIC_HMAC_SECRET_V2 = "unit-test-hmac-secret-eng05-32-chars-min";
     sampleCycle.isReversed = false;
     delete (sampleCycle as any).reversalCycleId;
     delete (sampleCycle as any).reversedAt;
     delete (sampleCycle as any).reversedBy;
     delete (sampleCycle as any).reversalReason;
+
+    // Wire PayrollRepository.reverseCycleBackend to real server-side PayrollReversalAdminService
+    // using an isolated in-memory Admin Firestore store (aligns test with P0-2.11 backend-only reversal contract).
+    vi.spyOn(PayrollRepository, "reverseCycleBackend").mockImplementation(async (params) => {
+      const adminDb = createEng05InMemoryAdminDb(sampleCycle, sampleRecords);
+      return PayrollReversalAdminService.reversePayrollCycle({
+        adminDb,
+        actor: {
+          uid: mockUserAdmin.id,
+          email: mockUserAdmin.email,
+          name: mockUserAdmin.name,
+          role: mockUserAdmin.role,
+          business_id: businessId,
+          isSuperAdmin: false
+        } as any,
+        cycleId: params.cycleId,
+        idempotencyKey: params.idempotencyKey || `idem_eng05_${Date.now()}`,
+        body: { businessId: params.businessId, reason: params.reason }
+      });
+    });
   });
 
   const sampleRecords: PayrollRecord[] = [

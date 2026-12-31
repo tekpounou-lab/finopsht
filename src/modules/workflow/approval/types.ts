@@ -18,6 +18,8 @@ export interface ApprovalStep {
   assignedTo?: string[]; // Specific user IDs if applicable
   status: "PENDING" | "APPROVED" | "REJECTED";
   actedBy?: string;
+  actedByRole?: string;
+  decidedBy?: string;
   actedAt?: string;
   comment?: string;
 }
@@ -79,6 +81,8 @@ export interface ApprovalInstance {
   sourceDocPath?: string;
   sourceVersion?: string;
   sourceHash?: string;
+  authoritativeSnapshotId?: string;
+  authoritativeSnapshotHash?: string;
   amount_cents?: number;
   currency?: string;
   accountingDimensions?: {

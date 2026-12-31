@@ -10,6 +10,12 @@ import {
   PayrollSnapshotEmployee
 } from "./types";
 import { ServerAttendanceService } from "../../../domains/attendance/ServerAttendanceService";
+import {
+  AUTHORITATIVE_SNAPSHOT_COLLECTION,
+  buildAuthoritativeSnapshotId,
+  resolveCanonicalCents,
+  verifyAuthoritativeSnapshotForSealing
+} from "../../../domains/payroll/services/PayrollSnapshotAdminService";
 
 export interface InitiateResult {
   instanceId: string;
@@ -71,17 +77,31 @@ export class ServerApprovalGateway {
         .limit(500);
       const recordsSnap = await t.get(recordsQuery);
 
-      const employees: PayrollSnapshotEmployee[] = recordsSnap.docs
+      const rawRecords = recordsSnap.docs
         .map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }))
-        .filter((r: any) => !r.deleted)
+        .filter((r: any) => !r.deleted);
+
+      // LOT R4-A2 (P0-2): Verify a server-authoritative immutable snapshot exists and matches
+      // the current cycle & records BEFORE initiating any payroll approval (fail-closed).
+      const expectedSnapId = buildAuthoritativeSnapshotId(businessId, cycleId);
+      const authSnapRef = this.firestore.collection(AUTHORITATIVE_SNAPSHOT_COLLECTION).doc(expectedSnapId);
+      const authSnapDoc = await t.get(authSnapRef);
+      const authoritativeSnapshot = verifyAuthoritativeSnapshotForSealing({
+        snapshot: authSnapDoc.exists ? { id: authSnapDoc.id, ...(authSnapDoc.data() || {}) } : null,
+        businessId,
+        cycle: { id: cycleId, ...cycle } as any,
+        records: rawRecords as any
+      });
+
+      const employees: PayrollSnapshotEmployee[] = rawRecords
         .map((r: any) => ({
           employeeId: r.employeeId || r.employee_id || r.id,
           employeeName: r.employeeName || r.employee_name || "Employee",
-          grossCents: Math.round((r.grossSalary ?? (r.gross_salary_cents ? r.gross_salary_cents / 100 : 0)) * 100),
-          netCents: Math.round((r.netPaid ?? (r.net_salary_cents ? r.net_salary_cents / 100 : 0)) * 100),
-          employerTaxesCents: Math.round((r.employerTaxes ?? (r.employer_deductions_cents ? r.employer_deductions_cents / 100 : 0)) * 100),
-          employeeDeductionsCents: Math.round((r.employeeDeductions ?? (r.employee_deductions_cents ? r.employee_deductions_cents / 100 : 0)) * 100),
-          advancesCents: Math.round((r.advances ?? 0) * 100)
+          grossCents: resolveCanonicalCents(r.gross_salary_cents, r.grossSalary, `approval[${r.id}].gross`),
+          netCents: resolveCanonicalCents(r.net_salary_cents, r.netPaid ?? r.netSalary, `approval[${r.id}].net`),
+          employerTaxesCents: resolveCanonicalCents(r.employer_deductions_cents, r.employerTaxes ?? r.employerDeductions, `approval[${r.id}].employerTaxes`),
+          employeeDeductionsCents: resolveCanonicalCents(r.employee_deductions_cents, r.employeeDeductions, `approval[${r.id}].employeeDeductions`),
+          advancesCents: resolveCanonicalCents(r.advances_cents, r.advances, `approval[${r.id}].advances`)
         }));
 
       const totalGrossCents = employees.reduce((acc, e) => acc + e.grossCents, 0);
@@ -187,6 +207,8 @@ export class ServerApprovalGateway {
         sourceDocPath: `payroll_cycles/${cycleId}`,
         sourceVersion,
         sourceHash,
+        authoritativeSnapshotId: authoritativeSnapshot.id,
+        authoritativeSnapshotHash: authoritativeSnapshot.integrityHash,
         amount_cents: totalNetCents,
         currency: cycle.currency || "HTG",
         policyId,
@@ -290,9 +312,15 @@ export class ServerApprovalGateway {
         }
       }
 
-      // Role check: Actor role must match required role (or be SUPER_ADMIN / OWNER)
-      const allowedRoles = [currentStep.roleRequired, "SUPER_ADMIN", "OWNER"];
-      if (!allowedRoles.includes(actorRole)) {
+      // Role check: LOT R2-B1 — PAYROLL approvals follow PAYROLL_RBAC_MATRIX (no implicit SUPER_ADMIN ordinary approval)
+      const normalizedActorRole = String(actorRole || "").trim().toUpperCase();
+      const allowedRoles =
+        instance.entityType === "PAYROLL"
+          ? [String(currentStep.roleRequired || "").toUpperCase(), "OWNER", "OWNER_ADMIN", "ADMIN"].filter(
+              (r) => r && r !== "SUPER_ADMIN"
+            )
+          : [String(currentStep.roleRequired || "").toUpperCase(), "SUPER_ADMIN", "OWNER"];
+      if (!allowedRoles.includes(normalizedActorRole)) {
         throw new Error(`ROLE_UNAUTHORIZED: Required ${currentStep.roleRequired}, actor has ${actorRole}`);
       }
 
@@ -304,6 +332,21 @@ export class ServerApprovalGateway {
       }
 
       const cycle = cycleDoc.data()!;
+      // LOT R2-B1/B4: Enforce Maker-Checker against underlying cycle initiators (blocks Owner A creates -> User B submits -> Owner A approves)
+      const underlyingInitiators = [
+        cycle.createdBy,
+        cycle.generated_by,
+        cycle.calculatedBy,
+        instance.requesterId,
+        instance.initiatorId
+      ]
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter(Boolean);
+      if (underlyingInitiators.includes(actorUid)) {
+        throw new Error(
+          "MAKER_CHECKER_VIOLATION: Actor who created, calculated, or submitted the payroll cycle cannot approve it."
+        );
+      }
       const recordsQuery = this.firestore
         .collection("payroll_records")
         .where("payroll_cycle_id", "==", instance.entityId)
@@ -311,17 +354,34 @@ export class ServerApprovalGateway {
         .limit(500);
       const recordsSnap = await t.get(recordsQuery);
 
-      const employees: PayrollSnapshotEmployee[] = recordsSnap.docs
+      const rawRecords = recordsSnap.docs
         .map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }))
-        .filter((r: any) => !r.deleted)
+        .filter((r: any) => !r.deleted);
+
+      // LOT R4-A2 (P0-2): Re-verify the server-authoritative immutable snapshot bound to this
+      // approval instance on every step decision (fail-closed against post-snapshot tampering).
+      const decisionCycleId = instance.entityId;
+      const expectedSnapId = buildAuthoritativeSnapshotId(businessId, decisionCycleId);
+      const authSnapRef = this.firestore.collection(AUTHORITATIVE_SNAPSHOT_COLLECTION).doc(expectedSnapId);
+      const authSnapDoc = await t.get(authSnapRef);
+      verifyAuthoritativeSnapshotForSealing({
+        snapshot: authSnapDoc.exists ? { id: authSnapDoc.id, ...(authSnapDoc.data() || {}) } : null,
+        businessId,
+        cycle: { id: decisionCycleId, ...cycle } as any,
+        records: rawRecords as any,
+        expectedSnapshotId: instance.authoritativeSnapshotId,
+        expectedSnapshotHash: instance.authoritativeSnapshotHash
+      });
+
+      const employees: PayrollSnapshotEmployee[] = rawRecords
         .map((r: any) => ({
           employeeId: r.employeeId || r.employee_id || r.id,
           employeeName: r.employeeName || r.employee_name || "Employee",
-          grossCents: Math.round((r.grossSalary ?? (r.gross_salary_cents ? r.gross_salary_cents / 100 : 0)) * 100),
-          netCents: Math.round((r.netPaid ?? (r.net_salary_cents ? r.net_salary_cents / 100 : 0)) * 100),
-          employerTaxesCents: Math.round((r.employerTaxes ?? (r.employer_deductions_cents ? r.employer_deductions_cents / 100 : 0)) * 100),
-          employeeDeductionsCents: Math.round((r.employeeDeductions ?? (r.employee_deductions_cents ? r.employee_deductions_cents / 100 : 0)) * 100),
-          advancesCents: Math.round((r.advances ?? 0) * 100)
+          grossCents: resolveCanonicalCents(r.gross_salary_cents, r.grossSalary, `approval[${r.id}].gross`),
+          netCents: resolveCanonicalCents(r.net_salary_cents, r.netPaid ?? r.netSalary, `approval[${r.id}].net`),
+          employerTaxesCents: resolveCanonicalCents(r.employer_deductions_cents, r.employerTaxes ?? r.employerDeductions, `approval[${r.id}].employerTaxes`),
+          employeeDeductionsCents: resolveCanonicalCents(r.employee_deductions_cents, r.employeeDeductions, `approval[${r.id}].employeeDeductions`),
+          advancesCents: resolveCanonicalCents(r.advances_cents, r.advances, `approval[${r.id}].advances`)
         }));
 
       const currentSnapshot: PayrollSourceSnapshot = {
@@ -387,14 +447,15 @@ export class ServerApprovalGateway {
         };
       }
 
-      // Action is APPROVE
+      // Action is APPROVE — LOT R3-A: canonical server-verified human approver contract (actedBy + actedByRole)
       updatedSteps[stepIndex] = {
         ...currentStep,
         status: "APPROVED",
         actedBy: actorUid,
+        actedByRole: normalizedActorRole,
         actedAt: now,
         comment
-      };
+      } as any;
 
       const isFinalLevel = currentLevel >= instance.steps.length;
 
